@@ -11,8 +11,17 @@ enum Graphite {
     static let success = UIColor(hex: "5ad394")
     static let palette = ["#4c9aff", "#ff9f43", "#3dd6c6", "#b48cff", "#ff6b8a", "#7ed957", "#f0b14c", "#8e8e93"]
 
+    private static let fontLock = NSLock()
+    private static var fontCache: [Int: UIFont] = [:]
+
     static func font(_ size: CGFloat, bold: Bool = false) -> UIFont {
-        UIFont(name: bold ? "RedHatMono-Bold" : "RedHatMono-Regular", size: size) ?? .monospacedSystemFont(ofSize: size, weight: bold ? .bold : .regular)
+        let key = Int((size * 100).rounded()) * 2 + (bold ? 1 : 0)
+        fontLock.lock()
+        if let cached = fontCache[key] { fontLock.unlock(); return cached }
+        let resolved = UIFont(name: bold ? "RedHatMono-Bold" : "RedHatMono-Regular", size: size) ?? .monospacedSystemFont(ofSize: size, weight: bold ? .bold : .regular)
+        fontCache[key] = resolved
+        fontLock.unlock()
+        return resolved
     }
 }
 

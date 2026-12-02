@@ -22,8 +22,12 @@ final class WorkspaceViewController: UIViewController, UITextViewDelegate {
     private let truncated = label("Results truncated at 1,000 rows", size: 11, color: Graphite.muted)
     private let pageLabel = label(size: 11)
     private var previousPage: UIButton!, nextPage: UIButton!
+    private struct TabsSignature: Equatable { let redis: Bool; let showingTable: Bool; let selectedTable: String?; let colorHex: String }
+    private struct TableBarSignature: Equatable { let redis: Bool; let schema: String; let table: String; let colorHex: String }
     private weak var explorer: UIViewController?
     private var shownActive: String?, shownShowingTable = false, wide = false
+    private var shownTabs: TabsSignature?
+    private var shownTableBar: TableBarSignature?
 
     init(model: AppModel) { self.model = model; super.init(nibName: nil, bundle: nil) }
     required init?(coder: NSCoder) { fatalError() }
@@ -117,7 +121,8 @@ final class WorkspaceViewController: UIViewController, UITextViewDelegate {
     }
 
     private func render() {
-        let color = UIColor(hex: model.active?.color ?? "#4c9aff")
+        let colorHex = model.active?.color ?? "#4c9aff"
+        let color = UIColor(hex: colorHex)
         let redis = model.active?.engine == .redis
         colorDot.backgroundColor = color
         titleLabel.text = model.active?.name ?? "Anybase"
@@ -125,10 +130,14 @@ final class WorkspaceViewController: UIViewController, UITextViewDelegate {
         if model.active?.id != shownActive || (model.showingTable && !shownShowingTable) { explorer?.dismiss(animated: true) }
         shownActive = model.active?.id; shownShowingTable = model.showingTable
 
-        tabs.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        tabs.addArrangedSubview(tab(redis ? "Redis" : "SQL", icon: "chevron.left.forwardslash.chevron.right", active: !model.showingTable, color: color) { [weak self] in self?.model.showQuery() })
-        if let table = model.selectedTable {
-            tabs.addArrangedSubview(tab(table.table, icon: redis ? "key" : "tablecells", active: model.showingTable, color: color) { [weak self] in self?.model.showTable() })
+        let tabsKey = TabsSignature(redis: redis, showingTable: model.showingTable, selectedTable: model.selectedTable?.table, colorHex: colorHex)
+        if tabsKey != shownTabs {
+            shownTabs = tabsKey
+            tabs.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            tabs.addArrangedSubview(tab(redis ? "Redis" : "SQL", icon: "chevron.left.forwardslash.chevron.right", active: !model.showingTable, color: color) { [weak self] in self?.model.showQuery() })
+            if let table = model.selectedTable {
+                tabs.addArrangedSubview(tab(table.table, icon: redis ? "key" : "tablecells", active: model.showingTable, color: color) { [weak self] in self?.model.showTable() })
+            }
         }
 
         queryBar.isHidden = model.showingTable; editorBox.isHidden = model.showingTable
@@ -139,8 +148,14 @@ final class WorkspaceViewController: UIViewController, UITextViewDelegate {
         if editor.text != model.sql { editor.text = model.sql }
         editor.accessibilityLabel = redis ? "Redis command editor" : "SQL editor"
         if let table = model.selectedTable {
-            tableIcon.image = UIImage(systemName: redis ? "key" : "tablecells"); tableIcon.tintColor = color
-            tableTitle.text = "\(table.schema).\(table.table)"
+            let tableBarKey = TableBarSignature(redis: redis, schema: table.schema, table: table.table, colorHex: colorHex)
+            if tableBarKey != shownTableBar {
+                shownTableBar = tableBarKey
+                tableIcon.image = UIImage(systemName: redis ? "key" : "tablecells"); tableIcon.tintColor = color
+                tableTitle.text = "\(table.schema).\(table.table)"
+            }
+        } else {
+            shownTableBar = nil
         }
 
         let data = model.grid
@@ -192,7 +207,35 @@ final class SourceListView: UIView {
     private let tree = vstack([], spacing: 2)
     private let schemaTitle = label(size: 11, bold: true, color: Graphite.muted)
     private var refreshSchema: UIButton!, addConnection: UIButton!
+    private struct ProfilesSignature: Equatable { let profiles: [Profile]; let activeID: String?; let loading: Bool }
+    private struct DatabasesSignature: Equatable { let databases: [String]; let database: String }
+    private struct TreeSignature: Equatable {
+        let schemaRevision: Int
+        let filter: String
+        let expanded: Set<SchemaItem.ID>
+        let selectedSchema: String?
+        let selectedTable: String?
+        let showingTable: Bool
+        let activeColor: String?
+        let activeEngine: Engine?
+        let loading: Bool
+    }
     private var expanded: Set<SchemaItem.ID> = []
+    private var needsRender = false
+    private var shownProfiles: ProfilesSignature?
+    private var shownDatabases: DatabasesSignature?
+    private var shownTree: TreeSignature?
+
+    override var isHidden: Bool {
+        didSet {
+            if !isHidden && needsRender { render() }
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil && !isHidden && needsRender { render() }
+    }
 
     init(model: AppModel, close: (() -> Void)?) {
         self.model = model; self.close = close
@@ -243,17 +286,30 @@ final class SourceListView: UIView {
     private func sectionLabel(_ text: String) -> UIView { label(text, size: 11, bold: true, color: Graphite.muted).padded(.init(top: 5, left: 12, bottom: 5, right: 12)) }
 
     private func render() {
+        if isHidden {
+            needsRender = true
+            return
+        }
+        needsRender = false
         let active = model.active
-        for stack in [activeRow, otherRows] { stack.arrangedSubviews.forEach { $0.removeFromSuperview() } }
-        for profile in model.profiles { (profile.id == active?.id ? activeRow : otherRows).addArrangedSubview(row(profile)) }
+        let profilesKey = ProfilesSignature(profiles: model.profiles, activeID: active?.id, loading: model.loading)
+        if profilesKey != shownProfiles {
+            shownProfiles = profilesKey
+            for stack in [activeRow, otherRows] { stack.arrangedSubviews.forEach { $0.removeFromSuperview() } }
+            for profile in model.profiles { (profile.id == active?.id ? activeRow : otherRows).addArrangedSubview(row(profile)) }
+        }
         activeSection.isHidden = active == nil
         schemaTitle.text = active?.engine == .redis ? "Keys" : "Schema"
-        var picker = databasePicker.configuration
-        picker?.attributedTitle = AttributedString(model.database, attributes: AttributeContainer([.font: Graphite.font(13)]))
-        databasePicker.configuration = picker
-        databasePicker.menu = UIMenu(children: model.databases.map { name in
-            UIAction(title: name, state: name == model.database ? .on : .off) { [weak self] _ in self?.model.switchDatabase(name) }
-        })
+        let databasesKey = DatabasesSignature(databases: model.databases, database: model.database)
+        if databasesKey != shownDatabases {
+            shownDatabases = databasesKey
+            var picker = databasePicker.configuration
+            picker?.attributedTitle = AttributedString(model.database, attributes: AttributeContainer([.font: Graphite.font(13)]))
+            databasePicker.configuration = picker
+            databasePicker.menu = UIMenu(children: model.databases.map { name in
+                UIAction(title: name, state: name == model.database ? .on : .off) { [weak self] _ in self?.model.switchDatabase(name) }
+            })
+        }
         refreshSchema.isEnabled = !model.loading; addConnection.isEnabled = !model.loading
         databasePicker.isEnabled = !model.loading; filter.isEnabled = !model.loading
         renderTree()
@@ -276,8 +332,22 @@ final class SourceListView: UIView {
     }
 
     private func renderTree() {
+        let filterText = filter.text ?? ""
+        let key = TreeSignature(
+            schemaRevision: model.schemaRevision,
+            filter: filterText,
+            expanded: expanded,
+            selectedSchema: model.selectedTable?.schema,
+            selectedTable: model.selectedTable?.table,
+            showingTable: model.showingTable,
+            activeColor: model.active?.color,
+            activeEngine: model.active?.engine,
+            loading: model.loading
+        )
+        guard key != shownTree else { return }
+        shownTree = key
         tree.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        add(model.schema, depth: 0, filter: filter.text ?? "")
+        add(model.schema, depth: 0, filter: filterText)
     }
 
     private func add(_ items: [SchemaItem], depth: Int, filter: String) {
@@ -333,6 +403,7 @@ final class GridView: UIView {
     private let empty = vstack([symbol("tablecells"), label("No results"), label("Run a query or choose a table.", size: 11, color: Graphite.faint)], spacing: 10, alignment: .center)
     private var width: NSLayoutConstraint!
     private var columns: [String] = []
+    private var shownGridID: UUID?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -364,6 +435,8 @@ final class GridView: UIView {
     required init?(coder: NSCoder) { fatalError() }
 
     func show(_ data: GridData) {
+        guard shownGridID != data.id else { return }
+        shownGridID = data.id
         empty.isHidden = !data.columns.isEmpty; horizontal.isHidden = data.columns.isEmpty
         if columns != data.columns {
             columns = data.columns
@@ -382,11 +455,14 @@ final class GridView: UIView {
 
 final class RowsView: UIScrollView {
     private var data = GridData()
+    private var shownID: UUID?
     private var visible: [Int: RowView] = [:]
     private var pool: [RowView] = []
 
     func show(_ data: GridData) {
-        let reset = data.offset != self.data.offset || data.rows.count != self.data.rows.count || data.columns != self.data.columns
+        guard shownID != data.id else { return }
+        let reset = shownID == nil || data.offset != self.data.offset || data.rows.count != self.data.rows.count || data.columns != self.data.columns
+        shownID = data.id
         self.data = data
         visible.values.forEach { $0.removeFromSuperview(); pool.append($0) }
         visible = [:]
@@ -410,13 +486,21 @@ final class RowsView: UIScrollView {
             view.frame = CGRect(x: 0, y: CGFloat(index) * GridView.rowHeight, width: bounds.width, height: GridView.rowHeight)
             addSubview(view); visible[index] = view
         }
-        for (index, view) in visible { view.frame.size.width = bounds.width; view.frame.origin.y = CGFloat(index) * GridView.rowHeight }
+        for (index, view) in visible {
+            let targetY = CGFloat(index) * GridView.rowHeight
+            if view.frame.size.width != bounds.width || view.frame.origin.y != targetY {
+                view.frame = CGRect(x: 0, y: targetY, width: bounds.width, height: GridView.rowHeight)
+            }
+        }
     }
 }
 
 /// One result row: one label per column, read by VoiceOver as a single element.
 final class RowView: UIView {
     private var labels: [UILabel] = []
+    private var rowIndex = 0
+    private var rowValues: [Any] = []
+    private var rowColumns: [String] = []
     override init(frame: CGRect) {
         super.init(frame: frame)
         isAccessibilityElement = true
@@ -425,7 +509,23 @@ final class RowView: UIView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    override var accessibilityLabel: String? {
+        get {
+            var parts: [String] = []
+            parts.reserveCapacity(rowColumns.count + 1)
+            parts.append("Row \(rowIndex + 1)")
+            for (offset, column) in rowColumns.enumerated() {
+                parts.append("\(column): \(offset < rowValues.count ? cellText(rowValues[offset]) : "")")
+            }
+            return parts.joined(separator: ", ")
+        }
+        set { super.accessibilityLabel = newValue }
+    }
+
     func configure(index: Int, row: [Any], columns: [String]) {
+        rowIndex = index
+        rowValues = row
+        rowColumns = columns
         while labels.count < columns.count {
             let cell = label(size: 12); cell.frame = CGRect(x: CGFloat(labels.count) * GridView.columnWidth + 8, y: 0, width: GridView.columnWidth - 16, height: GridView.rowHeight)
             addSubview(cell); labels.append(cell)
@@ -438,7 +538,6 @@ final class RowView: UIView {
             cell.textColor = value is NSNull ? Graphite.faint : Graphite.text
         }
         accessibilityIdentifier = "result-row-\(index + 1)"
-        accessibilityLabel = (["Row \(index + 1)"] + columns.enumerated().map { "\($0.element): \($0.offset < row.count ? cellText(row[$0.offset]) : "")" }).joined(separator: ", ")
     }
 }
 

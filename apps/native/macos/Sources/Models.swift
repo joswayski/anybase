@@ -15,8 +15,21 @@ func jsonKey(_ value: Any) -> String {
     return String(describing: value)
 }
 
+func jsonValuesEqual(_ left: Any, _ right: Any) -> Bool {
+    if left is NSNull { return right is NSNull }
+    if right is NSNull { return false }
+    if let l = left as? String, let r = right as? String { return l == r }
+    if let l = left as? NSNumber, let r = right as? NSNumber {
+        let lBool = CFGetTypeID(l) == CFBooleanGetTypeID()
+        let rBool = CFGetTypeID(r) == CFBooleanGetTypeID()
+        if lBool != rBool { return false }
+        return lBool ? l.boolValue == r.boolValue : l.isEqual(to: r)
+    }
+    return jsonKey(left) == jsonKey(right)
+}
+
 func jsonEqual(_ left: [Any], _ right: [Any]) -> Bool {
-    left.count == right.count && zip(left, right).allSatisfy { jsonKey($0) == jsonKey($1) }
+    left.count == right.count && zip(left, right).allSatisfy(jsonValuesEqual)
 }
 
 /// Grid text: NULL, raw strings, JSON for everything else.
@@ -100,6 +113,10 @@ final class SchemaNode {
         self.raw = raw
         children = array(raw["children"]).map(SchemaNode.init)
     }
+    private init(raw: [String: Any], children: [SchemaNode]) {
+        self.raw = raw
+        self.children = children
+    }
     var name: String { string(raw["name"]) }
     var kind: String { string(raw["kind"]) }
     var schema: String? { raw["schema"] as? String }
@@ -110,28 +127,43 @@ final class SchemaNode {
     static func filter(_ nodes: [SchemaNode], _ query: String) -> [SchemaNode] {
         let query = query.trimmingCharacters(in: .whitespaces).lowercased()
         guard !query.isEmpty else { return nodes }
-        return nodes.compactMap { node in
+        return filterNormalized(nodes, query)
+    }
+
+    private static func filterNormalized(_ nodes: [SchemaNode], _ query: String) -> [SchemaNode] {
+        nodes.compactMap { node in
             if node.name.lowercased().contains(query) { return node }
-            let children = filter(node.children, query)
+            let children = filterNormalized(node.children, query)
             guard !children.isEmpty else { return nil }
-            var raw = node.raw
-            raw["children"] = children.map(\.raw)
-            return SchemaNode(raw)
+            return SchemaNode(raw: node.raw, children: children)
         }
     }
 }
 
 struct Column {
+    private static let numericNames: Set<String> = [
+        "smallint", "integer", "bigint", "tinyint", "mediumint", "bigserial", "smallserial",
+        "numeric", "decimal", "real", "double", "money",
+    ]
     let raw: [String: Any]
-    var name: String { string(raw["name"]) }
-    var dataType: String { string(raw["dataType"]) }
-    var nullable: Bool { bool(raw["nullable"]) }
+    let name: String
+    let dataType: String
+    let nullable: Bool
+    let numeric: Bool
 
-    var numeric: Bool {
+    init(raw: [String: Any]) {
+        self.raw = raw
+        let name = string(raw["name"])
+        let dataType = string(raw["dataType"])
+        self.name = name
+        self.dataType = dataType
+        self.nullable = bool(raw["nullable"])
+        self.numeric = Self.isNumeric(dataType)
+    }
+
+    private static func isNumeric(_ dataType: String) -> Bool {
         let word = dataType.lowercased().split(whereSeparator: { !($0.isLetter || $0.isNumber || $0 == "_") }).first.map(String.init) ?? ""
-        let names: Set<String> = ["smallint", "integer", "bigint", "tinyint", "mediumint", "bigserial", "smallserial",
-                                  "numeric", "decimal", "real", "double", "money"]
-        if names.contains(word) { return true }
+        if numericNames.contains(word) { return true }
         for base in ["int", "serial", "float"] where word == base || (word.hasPrefix(base) && word.count == base.count + 1 && word.last!.isNumber) {
             return true
         }
@@ -219,10 +251,11 @@ final class TableState {
     var applied: [[String: Any]] = []
     var order: (column: String, descending: Bool)?
     var selected = IndexSet()
-    var pending: [Int: PendingRow] = [:]
+    var pending: [Int: PendingRow] = [:] { didSet { dataRevision &+= 1 } }
+    private(set) var dataRevision: UInt64 = 0
     var inspectorOpen = true
     /// Column indexes collapsed to a narrow strip.
-    var collapsedColumns = Set<Int>()
+    var collapsedColumns = Set<Int>() { didSet { if collapsedColumns != oldValue { dataRevision &+= 1 } } }
     /// A column was dragged away from its default width.
     var columnsResized = false
     /// Inline error, notice, or export result above the grid.
@@ -253,6 +286,7 @@ final class TableState {
         requested = nil
         selected = IndexSet()
         self.page = page
+        dataRevision &+= 1
     }
 
     func restoreLoaded() {
@@ -300,6 +334,15 @@ final class TableState {
         pending[row]?.changes ?? page.map { Array($0.rows[row].prefix($0.columns.count)) } ?? []
     }
 
+    func value(row: Int, column: Int) -> Any {
+        if let changes = pending[row]?.changes {
+            return changes.indices.contains(column) ? changes[column] : NSNull()
+        }
+        guard let page, page.rows.indices.contains(row), column < page.columns.count,
+              page.rows[row].indices.contains(column) else { return NSNull() }
+        return page.rows[row][column]
+    }
+
     func stage(row: Int, column: Int, text: String) {
         guard let page, page.rows.indices.contains(row) else { return }
         let pendingRow = pending[row] ?? PendingRow(page: page, row: page.rows[row])
@@ -310,6 +353,7 @@ final class TableState {
         } else {
             pending[row] = pendingRow
         }
+        dataRevision &+= 1
     }
 
     /// Stages deletion of `rows`, or restores them when all are already staged.
@@ -319,6 +363,7 @@ final class TableState {
         guard let pendingRow = pending[row] else { return }
         if pendingRow.deleted, !jsonEqual(pendingRow.changes, pendingRow.original) {
             pendingRow.deleted = false
+            dataRevision &+= 1
         } else {
             pending[row] = nil
         }
@@ -338,6 +383,13 @@ final class TableState {
                 pending[row] = pendingRow
             }
         }
+        dataRevision &+= 1
+    }
+
+    var copyableRowCount: Int {
+        let count = page?.rows.count ?? 0
+        let deleted = pending.reduce(0) { $0 + ($1.key < count && $1.value.deleted ? 1 : 0) }
+        return max(0, count - deleted)
     }
 
     var copyableRows: [Int] {
@@ -441,9 +493,10 @@ enum Helpers {
         return value
     }
 
+    /// Matches `dbm_core::cell_values::editable_text` locally without an FFI roundtrip.
     static func editableText(_ value: Any) -> String {
-        guard case .success(let text) = Bridge.helper(["command": "editableText", "value": value]) else { return displayValue(value) }
-        return string(text)
+        if value is NSNull { return "" }
+        return displayValue(value)
     }
 
     /// Match the core CSV format locally: a loaded query result can exceed

@@ -9,7 +9,8 @@ final class AppModel: ObservableObject {
     @Published var active: Profile?
     @Published var databases: [String] = []
     @Published var database = ""
-    @Published var schema: [SchemaItem] = []
+    @Published var schema: [SchemaItem] = [] { didSet { schemaRevision &+= 1 } }
+    private(set) var schemaRevision = 0
     @Published var sql = ""
     @Published private(set) var lastExecuted: String?
     @Published var queryGrid = GridData()

@@ -56,14 +56,50 @@ enum Graphite {
         }
     }
 
+    private static var fontCache: [String: NSFont] = [:]
+
     static func ui(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
         let name = weight.rawValue >= NSFont.Weight.semibold.rawValue ? "RedHatMono-Bold" : "RedHatMono-Regular"
-        return NSFont(name: name, size: size) ?? .monospacedSystemFont(ofSize: size, weight: weight)
+        let key = "\(name):\(size)"
+        if let cached = fontCache[key] { return cached }
+        let font = NSFont(name: name, size: size) ?? .monospacedSystemFont(ofSize: size, weight: weight)
+        fontCache[key] = font
+        return font
     }
 
     static func mono(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
         ui(size, weight)
     }
+
+    static func italicMono(_ size: CGFloat) -> NSFont {
+        let key = "RedHatMono-Italic:\(size)"
+        if let cached = fontCache[key] { return cached }
+        let font = NSFont(name: "RedHatMono-Italic", size: size)
+            ?? NSFontManager.shared.convert(ui(size), toHaveTrait: .italicFontMask)
+        fontCache[key] = font
+        return font
+    }
+
+    static let truncateLeft: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle()
+        p.lineBreakMode = .byTruncatingTail
+        p.alignment = .left
+        return p
+    }()
+
+    static let truncateRight: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle()
+        p.lineBreakMode = .byTruncatingTail
+        p.alignment = .right
+        return p
+    }()
+
+    static let truncateCenter: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle()
+        p.lineBreakMode = .byTruncatingTail
+        p.alignment = .center
+        return p
+    }()
 }
 
 extension NSColor {
@@ -105,6 +141,7 @@ class PanelView: NSView {
     var outline: NSColor? { didSet { needsDisplay = true } }
     /// Hairline edges or an inset rounded fill, below every subview's layer.
     private let backgroundLayer = CAShapeLayer()
+    private var lastLaidOutSize: CGSize = .zero
 
     init(fill: NSColor?, edges: Edges = []) {
         self.fill = fill
@@ -162,7 +199,10 @@ class PanelView: NSView {
 
     override func layout() {
         super.layout()
-        if backgroundLayer.superlayer != nil { needsDisplay = true }
+        if backgroundLayer.superlayer != nil, bounds.size != lastLaidOutSize {
+            lastLaidOutSize = bounds.size
+            needsDisplay = true
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {

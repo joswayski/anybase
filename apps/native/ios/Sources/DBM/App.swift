@@ -67,7 +67,7 @@ final class RootViewController: UIViewController {
         view.backgroundColor = Graphite.bg
         loadingBox.backgroundColor = Graphite.control.withAlphaComponent(0.85); loadingBox.layer.cornerRadius = 12
         loadingBox.addSubview(spinner); spinner.pin(to: loadingBox, insets: .init(top: 20, left: 20, bottom: 20, right: 20))
-        spinner.color = Graphite.text; spinner.startAnimating()
+        spinner.color = Graphite.text
         loadingBox.isAccessibilityElement = true; loadingBox.accessibilityLabel = "Loading"
         view.addSubview(loadingBox); loadingBox.translatesAutoresizingMaskIntoConstraints = false
         loadingBox.centerXAnchor.constraint(equalTo: view.centerXAnchor).isActive = true
@@ -87,6 +87,11 @@ final class RootViewController: UIViewController {
         }
         content?.view.isUserInteractionEnabled = !model.loading
         loadingBox.isHidden = !model.loading
+        if model.loading {
+            if !spinner.isAnimating { spinner.startAnimating() }
+        } else if spinner.isAnimating {
+            spinner.stopAnimating()
+        }
         if let message = model.error, alert == nil {
             let alert = UIAlertController(title: "Anybase", message: message, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in self?.model.error = nil })

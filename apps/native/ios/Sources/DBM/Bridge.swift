@@ -62,8 +62,8 @@ final class Bridge: @unchecked Sendable {
                 }
                 guard let pointer else { throw BridgeError.message("The database core returned no response.") }
                 defer { dbm_bridge_response_free(pointer) }
-                guard let response = String(validatingUTF8: pointer)?.data(using: .utf8),
-                      let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else {
+                let response = Data(bytesNoCopy: pointer, count: strlen(pointer), deallocator: .none)
+                guard let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else {
                     throw BridgeError.message("The database core returned an invalid response.")
                 }
                 if object["ok"] as? Bool == true { finish(.success(object["value"] ?? NSNull()), completion) }

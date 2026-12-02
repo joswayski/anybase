@@ -80,6 +80,7 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
     private var bodyBelowMessage: NSLayoutConstraint?
     private var overlayTimer: Timer?
     private var columnSignature = ""
+    private var loadedRevision: UInt64 = .max
     private var editor: GTextField?
     private var editingCell: (row: Int, column: Int)?
 
@@ -284,6 +285,18 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
 
     // MARK: State → views
 
+    func updateExportProgress() {
+        let page = state.page
+        let exporting = host?.isExporting(tab) ?? false
+        if exporting {
+            let done = host?.exportProgress(tab) ?? 0
+            exportButton.title = "Exporting \(formatCount(done))\(page?.total.map { " / \(formatCount($0))" } ?? "")…"
+        } else {
+            exportButton.title = "Export all\(page?.total.map { " (\(formatCount($0)))" } ?? "")"
+        }
+        exportButton.isEnabled = page != nil && !state.loading && !exporting
+    }
+
     func reload() {
         let state = self.state
         let page = state.page
@@ -297,16 +310,9 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         state.loading ? spinner.startAnimation(nil) : spinner.stopAnimation(nil)
         refreshButton.title = state.loading ? "Refreshing…" : "Refresh"
         refreshButton.isEnabled = !state.loading
-        copyButton.title = "Copy visible (\(state.copyableRows.count))"
+        copyButton.title = "Copy visible (\(state.copyableRowCount))"
         copyButton.isEnabled = page != nil && !state.loading
-        let exporting = host?.isExporting(tab) ?? false
-        if exporting {
-            let done = host?.exportProgress(tab) ?? 0
-            exportButton.title = "Exporting \(formatCount(done))\(page?.total.map { " / \(formatCount($0))" } ?? "")…"
-        } else {
-            exportButton.title = "Export all\(page?.total.map { " (\(formatCount($0)))" } ?? "")"
-        }
-        exportButton.isEnabled = page != nil && !state.loading && !exporting
+        updateExportProgress()
         selectionButton.title = "\(state.selected.count) selected"
         selectionButton.isHidden = state.selected.isEmpty
         inspectorButton.isOn = state.inspectorOpen
@@ -319,7 +325,10 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         if state.loading { endEditingOverlay() }
         reloadFilters()
         reloadGridColumns()
-        if editor == nil { grid.reloadData() }
+        if editor == nil, loadedRevision != state.dataRevision {
+            loadedRevision = state.dataRevision
+            grid.reloadData()
+        }
         if grid.selectedRowIndexes != state.selected {
             grid.selectRowIndexes(state.selected, byExtendingSelection: false)
         }
@@ -333,7 +342,9 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         if let row = changePreview.row, state.pending[row] == nil { changePreview.close() }
         messageView.show(state.message)
         layoutMessage()
-        inspector.show(tab: tab, host: host, editable: editable, interactive: interactive) { [weak self] in self?.stagedFromInspector() }
+        if state.inspectorOpen {
+            inspector.show(tab: tab, host: host, editable: editable, interactive: interactive) { [weak self] in self?.stagedFromInspector() }
+        }
 
         let pendingCount = state.pending.count
         let deleted = state.pending.values.filter(\.deleted).count
@@ -534,7 +545,6 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
     private func discardPending(_ row: Int) {
         guard !state.loading, !(host?.isSaving(tab) ?? false) else { return }
         state.discardPending(row)
-        grid.reloadData()
         reload()
     }
 
@@ -547,6 +557,10 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         if state.collapsedColumns.contains(column) { state.collapsedColumns.remove(column) } else { state.collapsedColumns.insert(column) }
         reloadGridColumns()
         reloadFilters()
+        if editor == nil {
+            loadedRevision = state.dataRevision
+            grid.reloadData()
+        }
     }
 
     private func resetColumns() {
@@ -560,6 +574,10 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         }
         adjustingColumns = false
         reloadFilters()
+        if editor == nil {
+            loadedRevision = state.dataRevision
+            grid.reloadData()
+        }
     }
 
     func tableViewColumnDidResize(_ notification: Notification) {
@@ -577,11 +595,10 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
             return view
         }()
         let pending = state.pending[row]
-        let values = state.values(row)
         cell.rightAligned = page.columns[index].numeric
         cell.deleted = pending?.deleted ?? false
-        cell.modified = pending.map { jsonKey($0.changes[index]) != jsonKey($0.original[index]) } ?? false
-        cell.value = values.indices.contains(index) ? values[index] : NSNull()
+        cell.modified = pending.map { !jsonValuesEqual($0.changes[index], $0.original[index]) } ?? false
+        cell.value = state.value(row: row, column: index)
         cell.collapsed = state.collapsedColumns.contains(index)
         cell.columnAction = actionColumn.map { $0 == index ? GridCellView.ColumnAction.target : .dimmed } ?? GridCellView.ColumnAction.none
         return cell
@@ -605,7 +622,12 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard state.selected != grid.selectedRowIndexes else { return }
         state.selected = grid.selectedRowIndexes
-        reload()
+        selectionButton.title = "\(state.selected.count) selected"
+        selectionButton.isHidden = state.selected.isEmpty
+        if state.inspectorOpen {
+            let interactive = !state.loading && !(host?.isSaving(tab) ?? false)
+            inspector.show(tab: tab, host: host, editable: editable, interactive: interactive) { [weak self] in self?.stagedFromInspector() }
+        }
     }
 
     func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
@@ -626,7 +648,7 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         guard row >= 0, column >= 0, editable, let page = state.page,
               !page.primaryKey.contains(page.columns[column].name), state.pending[row]?.deleted != true,
               !state.collapsedColumns.contains(column) else { return }
-        if let size = largeValueSize(state.values(row)[column]) {
+        if let size = largeValueSize(state.value(row: row, column: column)) {
             showMessage(.error("This \(size) value is too large to edit in the grid; update it with a query."))
             return
         }
@@ -635,7 +657,7 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
 
     private func beginEditing(row: Int, column: Int) {
         endEditingOverlay()
-        let field = GTextField(Helpers.editableText(state.values(row)[column]), mono: true, height: Graphite.rowHeight)
+        let field = GTextField(Helpers.editableText(state.value(row: row, column: column)), mono: true, height: Graphite.rowHeight)
         if let cell = field.cell as? GTextFieldCell {
             cell.gridEditor = true
             cell.leftInset = 10
@@ -652,7 +674,6 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
             guard self.tab.tableState === editingState, !editingState.loading else { self.endEditingOverlay(); return }
             self.state.stage(row: row, column: column, text: text)
             self.endEditingOverlay()
-            self.grid.reloadData()
             self.reload()
         }
         field.onCancel = { [weak self] in self?.endEditingOverlay() }
@@ -672,7 +693,6 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
     }
 
     private func stagedFromInspector() {
-        grid.reloadData()
         reload()
     }
 
@@ -682,7 +702,6 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         // can still arrive; staging then would be lost or land on other rows.
         guard !state.loading, !(host?.isSaving(tab) ?? false) else { return }
         state.toggleDelete(Array(state.selected))
-        grid.reloadData()
         reload()
     }
 
@@ -870,7 +889,6 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         // The "save or discard first" errors no longer apply.
         if let text = state.message?.text, text == pendingRefreshError || text == pendingExportError { state.message = nil }
         endEditingOverlay()
-        grid.reloadData()
         reload()
     }
 
@@ -982,16 +1000,15 @@ final class InspectorView: PanelView {
         deleteButton.tint = deleted ? nil : Graphite.danger
         deleteButton.isEnabled = interactive
 
-        let values = state.values(row)
-        let signature = "\(row)|\(page.columns.map(\.name))|\(editable)|\(deleted)"
-        if signature != shownSignature || shownRow != row {
+        let rowChanged = shownRow != row
+        shownRow = row
+        let signature = "\(page.columns.map(\.name))|\(editable)|\(deleted)"
+        if signature != shownSignature {
             shownSignature = signature
-            shownRow = row
             fields.arrangedSubviews.forEach { $0.removeFromSuperview() }
             editors = []
             notes = []
             for (index, column) in page.columns.enumerated() {
-                let isKey = page.primaryKey.contains(column.name)
                 // `.inspector-field`: mono name and type, a note, a 26 pt input.
                 let name = label(column.name, font: Graphite.mono(11.5), color: Graphite.secondary)
                 let type = label(column.dataType, font: Graphite.mono(11), color: NSColor(hex: 0x6f6f76))
@@ -999,16 +1016,9 @@ final class InspectorView: PanelView {
                 note.alignment = .right
                 let header = hstack([name, type, spacer(), note], spacing: 6)
                 let field = GTextField("", mono: true, height: 26)
-                let large = largeValueSize(values[index])
-                let readOnly = !editable || isKey || deleted || large != nil
-                field.isEditable = !readOnly
+                if let cell = field.cell as? GTextFieldCell { cell.leftInset = 6 }
                 field.isSelectable = true
-                if let cell = field.cell as? GTextFieldCell {
-                    cell.leftInset = 6
-                    cell.plain = readOnly
-                }
-                if readOnly { field.textColor = Graphite.muted }
-                field.onCommit = { [weak self] text in self?.commit(row: row, column: index, text: text) }
+                field.onCommit = { [weak self] text in self?.commit(column: index, text: text) }
                 let group = vstack([header, field], spacing: 5)
                 header.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
                 field.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
@@ -1020,31 +1030,44 @@ final class InspectorView: PanelView {
         }
         for (index, column) in page.columns.enumerated() where editors.indices.contains(index) {
             let field = editors[index]
+            let isKey = page.primaryKey.contains(column.name)
             let original = page.rows[row][index]
-            let current = values[index]
-            let changed = !deleted && jsonKey(current) != jsonKey(original)
+            let current = state.value(row: row, column: index)
+            let changed = !deleted && pending != nil && !jsonValuesEqual(current, original)
             let large = largeValueSize(current)
-            notes[index].stringValue = page.primaryKey.contains(column.name) ? "Primary key"
-                : large.map { "\($0) — too large to edit here" } ?? (changed ? "was \(displayValue(original))" : "")
-            notes[index].textColor = changed ? Graphite.modified : Graphite.faint
-            if let cell = field.cell as? GTextFieldCell, !cell.plain {
-                cell.fillOverride = changed ? Graphite.modifiedSoft : NSColor(hex: 0x232326)
-                cell.strokeOverride = changed ? NSColor(hex: 0xf0b14c, alpha: 0.45) : Graphite.borderStrong
+            let readOnly = !editable || isKey || deleted || large != nil
+            field.isEditable = !readOnly
+            field.textColor = readOnly ? Graphite.muted : Graphite.text
+            if let cell = field.cell as? GTextFieldCell {
+                cell.plain = readOnly
+                if !readOnly {
+                    cell.fillOverride = changed ? Graphite.modifiedSoft : NSColor(hex: 0x232326)
+                    cell.strokeOverride = changed ? NSColor(hex: 0xf0b14c, alpha: 0.45) : Graphite.borderStrong
+                } else {
+                    cell.fillOverride = nil
+                    cell.strokeOverride = nil
+                }
                 field.needsDisplay = true
             }
-            if let large, field.currentEditor() == nil {
-                field.stringValue = String((current as? String ?? "").prefix(160)) + "…"
-                field.toolTip = "This \(large) value is too large to edit here; update it with a query."
-            } else if field.currentEditor() == nil {
-                field.stringValue = Helpers.editableText(current)
-                field.setPlaceholder(current is NSNull ? "NULL" : "")
+            notes[index].stringValue = isKey ? "Primary key"
+                : large.map { "\($0) — too large to edit here" } ?? (changed ? "was \(displayValue(original))" : "")
+            notes[index].textColor = changed ? Graphite.modified : Graphite.faint
+            if rowChanged || field.currentEditor() == nil {
+                if let large {
+                    field.stringValue = String((current as? String ?? "").prefix(160)) + "…"
+                    field.toolTip = "This \(large) value is too large to edit here; update it with a query."
+                } else {
+                    field.stringValue = Helpers.editableText(current)
+                    field.toolTip = nil
+                    field.setPlaceholder(current is NSNull ? "NULL" : "")
+                }
             }
             field.isEnabled = interactive
         }
     }
 
-    private func commit(row: Int, column: Int, text: String) {
-        guard let state = tab?.tableState, state.selected.first == row else { return }
+    private func commit(column: Int, text: String) {
+        guard let row = shownRow, let state = tab?.tableState, state.selected.first == row else { return }
         state.stage(row: row, column: column, text: text)
         onStaged?()
     }
@@ -1148,9 +1171,21 @@ final class GridSkeleton: NSView {
         isHidden = true
     }
 
+    override var isHidden: Bool {
+        didSet { updatePulse() }
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard window != nil, layer?.animation(forKey: "pulse") == nil else { return }
+        updatePulse()
+    }
+
+    private func updatePulse() {
+        guard !isHidden, window != nil else {
+            layer?.removeAnimation(forKey: "pulse")
+            return
+        }
+        guard layer?.animation(forKey: "pulse") == nil else { return }
         let pulse = CABasicAnimation(keyPath: "opacity")
         pulse.fromValue = 0.8
         pulse.toValue = 0.45

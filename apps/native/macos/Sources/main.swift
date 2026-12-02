@@ -803,7 +803,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 state.message = .error(error.localizedDescription)
             }
             self.reloadPane(tab)
-            self.sidebar.reload()
         }
     }
 
@@ -894,6 +893,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
     }
 
+    private func updateExportProgress(_ tab: WorkTab) {
+        if let pane = panes[tab.id] as? TablePane {
+            pane.updateExportProgress()
+        } else if let pane = panes[tab.id] as? QueryPane {
+            pane.embeddedPane?.updateExportProgress()
+        }
+    }
+
     private func chooseExportDestination(_ tab: WorkTab, target: (schema: String, table: String), page: TablePage, request: [String: Any]) {
         let panel = NSSavePanel()
         let safe = { (value: String) in String(value.map { "\\/:*?\"<>|".contains($0) ? "_" : $0 }) }
@@ -911,8 +918,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 // Stops itself once the export ends or its connection closes.
                 guard let self, self.exporting.contains(tab.id) else { timer.invalidate(); return }
                 if case .success(let rows) = Bridge.helper(["command": "exportProgress", "path": url.path]), !(rows is NSNull) {
-                    self.exportRows[tab.id] = int(rows)
-                    self.reloadPane(tab)
+                    let nextRows = int(rows)
+                    if self.exportRows[tab.id] != nextRows {
+                        self.exportRows[tab.id] = nextRows
+                        self.updateExportProgress(tab)
+                    }
                 }
             }
             let command: [String: Any] = ["command": "exportCsv", "request": request, "columns": page.columns.map(\.name), "path": url.path]

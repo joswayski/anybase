@@ -16,6 +16,7 @@ final class SQLTextView: NSTextView {
     var onChange: (() -> Void)?
     private(set) var activeRange: NSRange?
     private var completing = false
+    private var cachedCompletion: (range: NSRange, items: [String])?
 
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -32,10 +33,15 @@ final class SQLTextView: NSTextView {
             let range = rangeForUserCompletion
             let prefix = range.location == NSNotFound ? "" : (string as NSString).substring(with: range)
             // Only open the list when something matches, so typing never beeps.
-            if range.length >= 2, !completing, !Helpers.completions(engine: engine, prefix: prefix).isEmpty {
-                completing = true
-                complete(nil)
-                completing = false
+            if range.length >= 2, !completing {
+                let items = Helpers.completions(engine: engine, prefix: prefix)
+                if !items.isEmpty {
+                    cachedCompletion = (range, items)
+                    completing = true
+                    complete(nil)
+                    completing = false
+                    cachedCompletion = nil
+                }
             }
         }
     }
@@ -157,14 +163,16 @@ final class SQLTextView: NSTextView {
 
     override func completions(forPartialWordRange charRange: NSRange, indexOfSelectedItem index: UnsafeMutablePointer<Int>) -> [String]? {
         index.pointee = -1
+        if let cached = cachedCompletion, NSEqualRanges(cached.range, charRange) {
+            return cached.items
+        }
         return Helpers.completions(engine: engine, prefix: (string as NSString).substring(with: charRange))
     }
 
     func rehighlight() {
-        guard let storage = textStorage else { return }
+        guard let storage = textStorage, let layoutManager else { return }
         let full = NSRange(location: 0, length: storage.length)
-        storage.beginEditing()
-        storage.setAttributes([.font: Graphite.mono(12.5), .foregroundColor: Graphite.text], range: full)
+        layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: full)
         for (range, kind) in Helpers.highlight(engine: engine, text: string) where NSMaxRange(range) <= storage.length {
             let color: NSColor
             switch kind {
@@ -174,9 +182,8 @@ final class SQLTextView: NSTextView {
             case "comment": color = Graphite.faint
             default: color = Graphite.accentText
             }
-            storage.addAttribute(.foregroundColor, value: color, range: range)
+            layoutManager.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: range)
         }
-        storage.endEditing()
         typingAttributes = [.font: Graphite.mono(12.5), .foregroundColor: Graphite.text]
     }
 
@@ -199,14 +206,12 @@ final class SQLTextView: NSTextView {
             NSColor(white: 1, alpha: 0.025).setFill()
             line.fill()
         }
-        guard let activeRange, let layoutManager, let textContainer else { return }
+        guard let activeRange, let layoutManager else { return }
         let glyphs = layoutManager.glyphRange(forCharacterRange: activeRange, actualCharacterRange: nil)
-        var union = NSRect.null
-        layoutManager.enumerateLineFragments(forGlyphRange: glyphs) { lineRect, _, _, _, _ in
-            union = union.union(lineRect)
-        }
-        guard !union.isNull else { return }
-        _ = textContainer
+        guard glyphs.length > 0 else { return }
+        let first = layoutManager.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+        let last = layoutManager.lineFragmentRect(forGlyphAt: NSMaxRange(glyphs) - 1, effectiveRange: nil)
+        let union = first.union(last)
         let origin = textContainerOrigin
         let band = NSRect(x: 0, y: union.minY + origin.y, width: bounds.width, height: union.height)
         // `.cm-active-sql-line`: a faint band, a left bar, and hairlines above
@@ -224,6 +229,8 @@ final class SQLTextView: NSTextView {
 /// Line numbers beside the editor.
 final class LineNumberRuler: NSRulerView {
     private weak var editor: NSTextView?
+    private var newlineOffsets: [Int] = []
+    private var linesValid = false
 
     init(editor: NSTextView) {
         self.editor = editor
@@ -233,6 +240,32 @@ final class LineNumberRuler: NSRulerView {
     }
 
     required init(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func invalidateLineCache() {
+        linesValid = false
+        needsDisplay = true
+    }
+
+    private func lineNumber(at utf16Location: Int, in text: NSString) -> Int {
+        if !linesValid {
+            newlineOffsets.removeAll(keepingCapacity: true)
+            let len = text.length
+            var pos = 0
+            while pos < len {
+                let found = text.range(of: "\n", options: .literal, range: NSRange(location: pos, length: len - pos))
+                if found.location == NSNotFound { break }
+                newlineOffsets.append(found.location)
+                pos = found.location + 1
+            }
+            linesValid = true
+        }
+        var lo = 0, hi = newlineOffsets.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if newlineOffsets[mid] < utf16Location { lo = mid + 1 } else { hi = mid }
+        }
+        return lo + 1
+    }
 
     override func drawHashMarksAndLabels(in rect: NSRect) {
         Graphite.bg.setFill()
@@ -250,7 +283,7 @@ final class LineNumberRuler: NSRulerView {
         let visible = editor.visibleRect
         let glyphs = layoutManager.glyphRange(forBoundingRect: visible, in: container)
         let characters = layoutManager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-        var line = text.substring(to: characters.location).components(separatedBy: "\n").count
+        var line = lineNumber(at: characters.location, in: text)
         let attributes: [NSAttributedString.Key: Any] = [.font: Graphite.mono(11.5), .foregroundColor: NSColor(hex: 0x5c5c62)]
         let yOffset = convert(NSPoint.zero, from: editor).y
         var index = characters.location
@@ -275,21 +308,31 @@ final class LineNumberRuler: NSRulerView {
 }
 
 final class HistoryRow: NSView {
-    private let entry: [String: Any]
+    private let sql: String
+    private let preview: NSString
+    private let timeLabel: NSString
+    private let success: Bool
     private let onPick: (String) -> Void
     private var hovering = false
 
     init(entry: [String: Any], onPick: @escaping (String) -> Void) {
-        self.entry = entry
+        let sql = string(entry["sql"])
+        self.sql = sql
+        self.success = bool(entry["success"])
+        let previewText = String(sql.prefix(400)).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        self.preview = previewText as NSString
+        let raw = string(entry["executedAt"])
+        let date = HistoryRow.executedAtFractional.date(from: raw) ?? HistoryRow.executedAtPlain.date(from: raw)
+        self.timeLabel = (date.map { HistoryRow.timeFormat.string(from: $0) } ?? "") as NSString
         self.onPick = onPick
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         heightAnchor.constraint(equalToConstant: 50).isActive = true
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self, userInfo: nil))
-        toolTip = "\(int(entry["durationMs"])) ms\n\n\(string(entry["sql"]))"
+        toolTip = "\(int(entry["durationMs"])) ms\n\n\(String(sql.prefix(2000)))"
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
-        setAccessibilityLabel(string(entry["sql"]))
+        setAccessibilityLabel(sql)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -301,9 +344,9 @@ final class HistoryRow: NSView {
     override func mouseDown(with event: NSEvent) {}
     override func mouseUp(with event: NSEvent) {
         guard bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
-        onPick(string(entry["sql"]))
+        onPick(sql)
     }
-    override func accessibilityPerformPress() -> Bool { onPick(string(entry["sql"])); return true }
+    override func accessibilityPerformPress() -> Bool { onPick(sql); return true }
 
     static let timeFormat: DateFormatter = {
         let formatter = DateFormatter()
@@ -322,19 +365,12 @@ final class HistoryRow: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         if hovering { Graphite.hoverWash.setFill(); NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill() }
-        let success = bool(entry["success"])
         (success ? Icon.check : Icon.alert).draw(in: NSRect(x: 14, y: 11, width: 12, height: 12),
                                                  color: success ? Graphite.success : Graphite.danger)
-        let sql = string(entry["sql"]).split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byTruncatingTail
-        (sql as NSString).draw(with: NSRect(x: 34, y: 9, width: bounds.width - 44, height: 16),
-                               options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-                               attributes: [.font: Graphite.mono(12), .foregroundColor: hovering ? Graphite.text : Graphite.secondary, .paragraphStyle: paragraph])
-        let raw = string(entry["executedAt"])
-        let date = HistoryRow.executedAtFractional.date(from: raw) ?? HistoryRow.executedAtPlain.date(from: raw)
-        let time = date.map { HistoryRow.timeFormat.string(from: $0) } ?? ""
-        (time as NSString).draw(at: NSPoint(x: 34, y: 29), withAttributes: [.font: Graphite.ui(11), .foregroundColor: Graphite.faint])
+        preview.draw(with: NSRect(x: 34, y: 9, width: bounds.width - 44, height: 16),
+                     options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                     attributes: [.font: Graphite.mono(12), .foregroundColor: hovering ? Graphite.text : Graphite.secondary, .paragraphStyle: Graphite.truncateLeft])
+        timeLabel.draw(at: NSPoint(x: 34, y: 29), withAttributes: [.font: Graphite.ui(11), .foregroundColor: Graphite.faint])
     }
 }
 
@@ -439,6 +475,7 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
         editor.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         editor.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         editor.font = Graphite.mono(12.5)
+        editor.textColor = Graphite.text
         editor.string = tab.sql
         editor.setAccessibilityLabel(engine == .redis ? "Redis command editor" : "SQL editor")
         editor.onRun = { [weak self] in self?.runFromEditor() }
@@ -607,8 +644,7 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
 
     // MARK: State → views
 
-    func reload() {
-        titleLabel.stringValue = tab.title
+    private func updateEditorActions() {
         let running = host?.isRunning(tab)
         let target = editor.updateActiveStatement()
         let engine = host?.engine(of: tab) ?? .postgres
@@ -618,6 +654,13 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
         runButton.isEnabled = running == nil && !exporting && target != nil
         selectionRunButton.isHidden = target?.selection != true
         selectionRunButton.isEnabled = running == nil && !exporting
+    }
+
+    func reload() {
+        titleLabel.stringValue = tab.title
+        let running = host?.isRunning(tab)
+        let exporting = host?.isExporting(tab) ?? false
+        updateEditorActions()
         refreshButton.title = running == "refresh" ? "Refreshing…" : "Refresh"
         refreshButton.isEnabled = running == nil && !exporting && tab.lastExecuted != nil && !(embeddedPane?.tab.dirty ?? false)
         refreshButton.toolTip = tab.lastExecuted != nil
@@ -654,13 +697,15 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
         errorView.show(tab.queryError)
         defer { layoutError() }
         guard let result = tab.result else {
-            resultGrid.show(columns: [], rows: [])
-            [queryStatus, resultCard].forEach { $0.isHidden = true }
-            embeddedPane?.removeFromSuperview()
-            embeddedPane = nil
-            placeholder.stringValue = "Results will appear here."
-            placeholder.isHidden = false
-            shownResult = nil
+            if shownResult != nil || embeddedPane != nil || placeholder.isHidden {
+                resultGrid.show(columns: [], rows: [])
+                [queryStatus, resultCard].forEach { $0.isHidden = true }
+                embeddedPane?.removeFromSuperview()
+                embeddedPane = nil
+                placeholder.stringValue = "Results will appear here."
+                placeholder.isHidden = false
+                shownResult = nil
+            }
             return
         }
         placeholder.isHidden = true
@@ -685,13 +730,13 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
         embeddedPane?.removeFromSuperview()
         embeddedPane = nil
         let columns = array(result["columns"])
-        let rows = result["rows"] as? [[Any]] ?? []
+        let rowCount = (result["rows"] as? NSArray)?.count ?? 0
         let affected = optionalInt(result["affectedRows"]).map { " · \($0) affected" } ?? ""
         // Server notices, such as the next SCAN cursor.
         let notices = (result["notices"] as? [String] ?? []).map { " · \($0)" }.joined()
         queryStatus.stringValue += " · \(int(result["rowCount"])) rows\(affected)\(notices)"
         queryStatus.toolTip = queryStatus.stringValue
-        exportHint.stringValue = "Showing first \(rows.count.formatted()) rows."
+        exportHint.stringValue = "Showing first \(rowCount.formatted()) rows."
         exportHint.isHidden = !bool(result["truncated"])
         resultCard.isHidden = columns.isEmpty
         if columns.isEmpty {
@@ -700,6 +745,7 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
         }
         if shownResult != tab.resultID {
             shownResult = tab.resultID
+            let rows = result["rows"] as? [[Any]] ?? []
             resultGrid.show(columns: columns, rows: rows)
         }
     }
@@ -708,13 +754,14 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
 
     func textDidChange(_ notification: Notification) {
         tab.sql = editor.string
+        (editorScroll.verticalRulerView as? LineNumberRuler)?.invalidateLineCache()
         editor.rehighlight()
-        reload()
+        updateEditorActions()
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
         tab.selection = editor.selectedRange()
-        reload()
+        updateEditorActions()
     }
 
     func textView(_ textView: NSTextView, completions words: [String], forPartialWordRange charRange: NSRange,
@@ -725,10 +772,11 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
     private func load(sql: String) {
         editor.string = sql
         tab.sql = sql
+        (editorScroll.verticalRulerView as? LineNumberRuler)?.invalidateLineCache()
         editor.rehighlight()
         editor.setSelectedRange(NSRange(location: (sql as NSString).length, length: 0))
         window?.makeFirstResponder(editor)
-        reload()
+        updateEditorActions()
     }
 
     private func runFromEditor() {

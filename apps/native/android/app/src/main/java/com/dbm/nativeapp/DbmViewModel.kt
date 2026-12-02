@@ -36,9 +36,15 @@ class DbmViewModel(application: Application, val demo: Boolean = false) : Androi
         checkEpoch(expected)
         return value
     }
+    private suspend inline fun <reified T> decode(expected: Long, request: JsonObject): T {
+        checkEpoch(expected)
+        val value: T = bridge.decode(request)
+        checkEpoch(expected)
+        return value
+    }
     private fun checkEpoch(expected: Long) { if (expected != epoch) throw CancellationException("Session changed") }
     private suspend fun profiles(expected: Long) {
-        val values: List<ProfileSummary> = bridge.json.decodeFromJsonElement(call(expected, command("listProfiles")))
+        val values: List<ProfileSummary> = decode(expected, command("listProfiles"))
         state = state.copy(profiles = values.map { it.profile })
     }
     fun add(importing: Boolean = false) { formReturnScreen = state.screen; state = state.copy(screen = Screen.Form, draft = ProfileDraft(focusUrl = importing)) }
@@ -48,7 +54,7 @@ class DbmViewModel(application: Application, val demo: Boolean = false) : Androi
         if (text.isEmpty()) return
         launch { expected ->
             val imported: ImportedConnection = try {
-                bridge.json.decodeFromJsonElement(call(expected, buildJsonObject { put("command", "parseConnectionUrl"); put("url", text) }))
+                decode(expected, buildJsonObject { put("command", "parseConnectionUrl"); put("url", text) })
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 state = state.copy(draft = state.draft.copy(urlFeedback = e.message ?: "Enter a valid connection URL.", urlFailed = true)); return@launch
             }
@@ -80,7 +86,7 @@ class DbmViewModel(application: Application, val demo: Boolean = false) : Androi
     }
     fun test() = launch { expected -> call(expected, buildJsonObject { put("command", "testProfile"); put("input", input()) }); state = state.copy(message = "Connection succeeded") }
     fun save(connectAfter: Boolean = false) = launch { expected ->
-        val profile: Profile = bridge.json.decodeFromJsonElement(call(expected, buildJsonObject { put("command", "saveProfile"); put("input", input()) }))
+        val profile: Profile = decode(expected, buildJsonObject { put("command", "saveProfile"); put("input", input()) })
         state = state.copy(screen = formReturnScreen, draft = ProfileDraft())
         profiles(expected)
         if (connectAfter) connect(expected, profile)
@@ -88,14 +94,14 @@ class DbmViewModel(application: Application, val demo: Boolean = false) : Androi
     fun delete(id: String) = launch { expected -> call(expected, command("deleteProfile", id)); profiles(expected) }
     fun connect(profile: Profile) = launch { expected -> connect(expected, profile) }
     private suspend fun connect(expected: Long, profile: Profile) {
-        val workspace: Workspace = bridge.json.decodeFromJsonElement(call(expected, command("connect", profile.id)))
+        val workspace: Workspace = decode(expected, command("connect", profile.id))
         state = state.copy(screen = Screen.Query, active = workspace.profile, databases = workspace.databases,
             database = workspace.profile.defaultDatabase, sql = if (profile.engine == "redis") "PING" else "SELECT 1",
             lastExecuted = null, queryColumns = emptyList(), queryRows = emptyList(), columns = emptyList(), rows = emptyList(), table = null)
         loadSchema(expected, profile.id)
     }
     private suspend fun loadSchema(expected: Long, id: String) {
-        val tree: List<SchemaNode> = bridge.json.decodeFromJsonElement(call(expected, command("loadSchemaTree", id)))
+        val tree: List<SchemaNode> = decode(expected, command("loadSchemaTree", id))
         state = state.copy(tree = tree)
     }
     fun refreshSchema() = launch { expected -> state.active?.let { loadSchema(expected, it.id) } }
@@ -113,13 +119,13 @@ class DbmViewModel(application: Application, val demo: Boolean = false) : Androi
     private fun query(sql: String) = launch { expected ->
         val p = state.active ?: return@launch
         if (sql.isBlank()) return@launch
-        val result: QueryResult = bridge.json.decodeFromJsonElement(call(expected, buildJsonObject { put("command", "query"); putJsonObject("request") { put("profileId", p.id); put("sql", sql); put("maxRows", 1000) } }))
+        val result: QueryResult = decode(expected, buildJsonObject { put("command", "query"); putJsonObject("request") { put("profileId", p.id); put("sql", sql); put("maxRows", 1000) } })
         state = state.copy(lastExecuted = sql, queryColumns = result.columns.map { it.name }, queryRows = result.rows,
             message = if (result.truncated) "Results truncated at 1,000 rows" else "${result.rows.size} rows · ${result.durationMs} ms")
     }
     fun browse(schema: String, table: String, offset: Int = 0) = launch { expected ->
         val p = state.active ?: return@launch
-        val page: TablePage = bridge.json.decodeFromJsonElement(call(expected, buildJsonObject { put("command", "loadTablePage"); putJsonObject("request") { put("profileId", p.id); put("schema", schema); put("table", table); put("offset", offset); put("limit", TABLE_PAGE_SIZE); putJsonArray("filters") {}; put("orderBy", JsonNull); put("includeTotal", false) } }))
+        val page: TablePage = decode(expected, buildJsonObject { put("command", "loadTablePage"); putJsonObject("request") { put("profileId", p.id); put("schema", schema); put("table", table); put("offset", offset); put("limit", TABLE_PAGE_SIZE); putJsonArray("filters") {}; put("orderBy", JsonNull); put("includeTotal", false) } })
         state = state.copy(screen = Screen.Browse, table = schema to table, columns = page.columns, rows = page.rows, offset = page.offset, hasMore = page.hasMore)
     }
     fun backToQuery() { state = state.copy(screen = Screen.Query) }

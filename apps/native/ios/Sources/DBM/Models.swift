@@ -58,13 +58,20 @@ struct ProfileDraft {
 }
 
 struct SchemaItem: Identifiable {
-    var id: [String?] { [kind, schema, table, name] }
+    struct ID: Hashable {
+        let kind: String
+        let schema: String?
+        let table: String?
+        let name: String
+    }
+    let id: ID
     let name, kind: String
     let schema, table: String?
     let children: [SchemaItem]?
     init(_ json: [String: Any]) {
         name = json["name"] as? String ?? ""; kind = json["kind"] as? String ?? ""
         schema = json["schema"] as? String; table = json["table"] as? String
+        id = ID(kind: kind, schema: schema, table: table, name: name)
         let items = (json["children"] as? [[String: Any]] ?? []).map(Self.init)
         children = items.isEmpty ? nil : items
     }
@@ -72,6 +79,7 @@ struct SchemaItem: Identifiable {
 
 struct GridData {
     static let pageSize = 25
+    let id = UUID()
     var columns: [String] = [], rows: [[Any]] = [], offset = 0, limit = GridData.pageSize, hasMore = false, truncated = false
     init() {}
     init(query json: [String: Any]) {
@@ -91,6 +99,10 @@ struct GridData {
 func display(_ value: Any) -> String {
     if value is NSNull { return "NULL" }
     if let string = value as? String { return string }
+    if let number = value as? NSNumber {
+        if CFGetTypeID(number) == CFBooleanGetTypeID() { return number.boolValue ? "true" : "false" }
+        return number.stringValue
+    }
     if let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys]), let text = String(data: data, encoding: .utf8) { return text }
     return String(describing: value)
 }

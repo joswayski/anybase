@@ -89,7 +89,7 @@ final class Bridge {
             throw BridgeFailure(message: "The database bridge returned no response. A submitted write may have completed; check before retrying.")
         }
         defer { dbm_bridge_response_free(pointer) }
-        let data = Data(bytes: pointer, count: strlen(pointer))
+        let data = Data(bytesNoCopy: pointer, count: strlen(pointer), deallocator: .none)
         guard let reply = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) as? [String: Any],
               let ok = reply["ok"] as? Bool else {
             throw BridgeFailure(message: "Invalid database bridge response.")

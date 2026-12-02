@@ -71,13 +71,11 @@ final class ConnectionRow: RowControl {
             ring.stroke()
         }
         let width = bounds.width - 26 - trailingInset
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byTruncatingTail
         NSAttributedString(string: profile.name, attributes: [
-            .font: Graphite.ui(13, .medium), .foregroundColor: Graphite.text, .paragraphStyle: paragraph,
+            .font: Graphite.ui(13, .medium), .foregroundColor: Graphite.text, .paragraphStyle: Graphite.truncateLeft,
         ]).draw(with: NSRect(x: 26, y: 6, width: width, height: 17), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
         NSAttributedString(string: profile.subtitle, attributes: [
-            .font: Graphite.ui(11), .foregroundColor: Graphite.faint, .paragraphStyle: paragraph,
+            .font: Graphite.ui(11), .foregroundColor: Graphite.faint, .paragraphStyle: Graphite.truncateLeft,
         ]).draw(with: NSRect(x: 26, y: 24, width: width, height: 15), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
     }
 }
@@ -119,11 +117,9 @@ final class TreeRow: RowControl {
             : node.kind == "schema" ? Graphite.muted : Graphite.faint
         icon.draw(in: NSRect(x: x, y: bounds.midY - 6.5, width: 13, height: 13), color: iconColor)
         x += 20
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byTruncatingTail
         let text = NSAttributedString(string: node.name, attributes: [
             .font: Graphite.ui(12.5, selected ? .medium : .regular),
-            .foregroundColor: selected ? NSColor.white : hovering ? Graphite.text : Graphite.secondary, .paragraphStyle: paragraph,
+            .foregroundColor: selected ? NSColor.white : hovering ? Graphite.text : Graphite.secondary, .paragraphStyle: Graphite.truncateLeft,
         ])
         let height = text.size().height
         text.draw(with: NSRect(x: x, y: bounds.midY - height / 2, width: bounds.width - x - 6, height: height),
@@ -182,10 +178,14 @@ final class SidebarView: PanelView {
         pin(collapsedBar)
         collapsedBar.isHidden = true
 
-        let grip = ResizeHandle { [weak self] delta in self?.resize(by: delta) } reset: { [weak self] in
-            self?.widthConstraint.constant = Self.defaultWidth
-            UserDefaults.standard.set(Self.defaultWidth, forKey: "dbm.sidebarWidth")
-        }
+        let grip = ResizeHandle(
+            onDrag: { [weak self] delta in self?.resize(by: delta) },
+            onEnd: { [weak self] in self?.saveWidth() },
+            reset: { [weak self] in
+                self?.widthConstraint.constant = Self.defaultWidth
+                self?.saveWidth()
+            }
+        )
         handle = grip
         addSubview(grip)
         NSLayoutConstraint.activate([
@@ -219,6 +219,10 @@ final class SidebarView: PanelView {
     private func resize(by delta: CGFloat) {
         guard !expandedContent.isHidden else { return }
         widthConstraint.constant = min(480, max(220, widthConstraint.constant + delta))
+    }
+
+    private func saveWidth() {
+        guard !expandedContent.isHidden else { return }
         UserDefaults.standard.set(Double(widthConstraint.constant), forKey: "dbm.sidebarWidth")
     }
 
@@ -395,13 +399,15 @@ final class SidebarView: PanelView {
 /// hover and while dragging; after a click, arrow keys resize by 10 pt.
 final class ResizeHandle: NSView {
     private let onDrag: (CGFloat) -> Void
+    private let onEnd: () -> Void
     private let onReset: () -> Void
     private var last: CGFloat = 0
     private var hovering = false { didSet { needsDisplay = true } }
     private var dragging = false { didSet { needsDisplay = true } }
 
-    init(onDrag: @escaping (CGFloat) -> Void, reset: @escaping () -> Void) {
+    init(onDrag: @escaping (CGFloat) -> Void, onEnd: @escaping () -> Void, reset: @escaping () -> Void) {
         self.onDrag = onDrag
+        self.onEnd = onEnd
         self.onReset = reset
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
@@ -431,11 +437,14 @@ final class ResizeHandle: NSView {
         onDrag(event.locationInWindow.x - last)
         last = event.locationInWindow.x
     }
-    override func mouseUp(with event: NSEvent) { dragging = false }
+    override func mouseUp(with event: NSEvent) {
+        dragging = false
+        onEnd()
+    }
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
-        case 123: onDrag(-10)
-        case 124: onDrag(10)
+        case 123: onDrag(-10); onEnd()
+        case 124: onDrag(10); onEnd()
         default: super.keyDown(with: event)
         }
     }

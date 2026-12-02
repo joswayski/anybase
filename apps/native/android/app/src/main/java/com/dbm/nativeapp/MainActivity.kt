@@ -10,6 +10,7 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -53,6 +54,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,6 +71,7 @@ class MainActivity : ComponentActivity() {
 
 private val Bg = Color(0xff161618); private val Chrome = Color(0xff1c1c1e)
 private val Sidebar = Color(0xff1f1f21); private val GridHeader = Color(0xff1a1a1c)
+private val GridRowBorder = Color(0xff202023)
 private val Control = Color(0xff2a2a2d); private val ControlActive = Color(0xff3a3a3d)
 private val Border = Color(0xff2a2a2d); private val BorderStrong = Color(0xff353538)
 private val TextStrong = Color(0xfff5f5f7); private val Text = Color(0xffe8e8ea)
@@ -83,20 +86,9 @@ private val UiFont = FontFamily(
     Font(R.font.red_hat_mono_bold_italic, FontWeight.Bold, FontStyle.Italic),
 )
 private val MonoFont = UiFont
-private fun profileColor(value: String?) = runCatching { Color(android.graphics.Color.parseColor(value ?: "#4c9aff")) }.getOrDefault(Accent)
-private fun engineTitle(value: String) = when(value) { "postgres" -> "PostgreSQL"; "mysql" -> "MySQL"; else -> "Redis" }
-
-@Composable fun DbmApp(vm: DbmViewModel = viewModel()) {
-    val owner = LocalLifecycleOwner.current
-    DisposableEffect(owner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) vm.background()
-            if (event == Lifecycle.Event.ON_START) vm.foreground()
-        }
-        owner.lifecycle.addObserver(observer); onDispose { owner.lifecycle.removeObserver(observer) }
-    }
-    val defaults = Typography()
-    val typography = defaults.copy(
+private val AppColorScheme = darkColorScheme(background = Bg, surface = Chrome, primary = Accent, onPrimary = Color.White, onSurface = Text, error = Danger)
+private val AppTypography = Typography().let { defaults ->
+    defaults.copy(
         displayLarge = defaults.displayLarge.copy(fontFamily = UiFont),
         displayMedium = defaults.displayMedium.copy(fontFamily = UiFont),
         displaySmall = defaults.displaySmall.copy(fontFamily = UiFont),
@@ -113,7 +105,24 @@ private fun engineTitle(value: String) = when(value) { "postgres" -> "PostgreSQL
         titleMedium = TextStyle(fontFamily = UiFont, fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
         headlineSmall = TextStyle(fontFamily = UiFont, fontSize = 17.sp, fontWeight = FontWeight.SemiBold),
     )
-    MaterialTheme(colorScheme = darkColorScheme(background = Bg, surface = Chrome, primary = Accent, onPrimary = Color.White, onSurface = Text, error = Danger), typography = typography) {
+}
+private val ProfileColorCache = ConcurrentHashMap<String, Color>()
+private fun profileColor(value: String?): Color {
+    val key = value ?: return Accent
+    return ProfileColorCache.computeIfAbsent(key) { runCatching { Color(android.graphics.Color.parseColor(it)) }.getOrDefault(Accent) }
+}
+private fun engineTitle(value: String) = when(value) { "postgres" -> "PostgreSQL"; "mysql" -> "MySQL"; else -> "Redis" }
+
+@Composable fun DbmApp(vm: DbmViewModel = viewModel()) {
+    val owner = LocalLifecycleOwner.current
+    DisposableEffect(owner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) vm.background()
+            if (event == Lifecycle.Event.ON_START) vm.foreground()
+        }
+        owner.lifecycle.addObserver(observer); onDispose { owner.lifecycle.removeObserver(observer) }
+    }
+    MaterialTheme(colorScheme = AppColorScheme, typography = AppTypography) {
         Surface(Modifier.fillMaxSize(), color = Bg) { Column(Modifier.safeDrawingPadding()) {
             if (vm.demo) Text("DEMO — local Rust fixture", Modifier.fillMaxWidth().background(Control).padding(horizontal = 12.dp, vertical = 4.dp), color = Muted, fontSize = 11.sp)
             if (vm.state.busy) LinearProgressIndicator(Modifier.fillMaxWidth().height(1.dp).testTag("loading"), color = Accent, trackColor = Border)
@@ -194,13 +203,15 @@ private fun engineTitle(value: String) = when(value) { "postgres" -> "PostgreSQL
 
 @Composable private fun SourceList(vm: DbmViewModel, modifier: Modifier = Modifier, onNavigate: () -> Unit = {}) {
     var filter by remember { mutableStateOf("") }; var databaseMenu by remember { mutableStateOf(false) }; val s = vm.state
+    val activeId = s.active?.id
+    val orderedProfiles = remember(s.profiles, activeId) { s.profiles.sortedBy { it.id != activeId } }
     Column(modifier.fillMaxHeight().background(Sidebar).border(0.5.dp, Border)) {
         Row(Modifier.height(48.dp).fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) { DbIcon(Icon.Database, Accent); Spacer(Modifier.width(8.dp)); Text("Anybase", color = TextStrong, fontWeight = FontWeight.SemiBold) }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).testTag("schema")) {
         Text("Connections", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
-        s.profiles.sortedBy { it.id != s.active?.id }.forEach { p ->
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp).clip(RoundedCornerShape(6.dp)).background(if(s.active?.id == p.id) Color.White.copy(alpha = .06f) else Color.Transparent).clickable(enabled = !s.busy) { if(s.active?.id != p.id) vm.select(p); onNavigate() }.padding(10.dp).testTag("source-profile-${p.id}"), verticalAlignment = Alignment.CenterVertically) { Dot(profileColor(p.color), false); Spacer(Modifier.width(9.dp)); Column(Modifier.weight(1f)) { Text(p.name, color = Text, fontWeight = FontWeight.Medium, maxLines = 1); Text("${engineTitle(p.engine)}  ${p.host}:${p.port}", color = Faint, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) } }
-            if(s.active?.id == p.id) {
+        orderedProfiles.forEach { p ->
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp).clip(RoundedCornerShape(6.dp)).background(if(activeId == p.id) Color.White.copy(alpha = .06f) else Color.Transparent).clickable(enabled = !s.busy) { if(activeId != p.id) vm.select(p); onNavigate() }.padding(10.dp).testTag("source-profile-${p.id}"), verticalAlignment = Alignment.CenterVertically) { Dot(profileColor(p.color), false); Spacer(Modifier.width(9.dp)); Column(Modifier.weight(1f)) { Text(p.name, color = Text, fontWeight = FontWeight.Medium, maxLines = 1); Text("${engineTitle(p.engine)}  ${p.host}:${p.port}", color = Faint, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) } }
+            if(activeId == p.id) {
                 Text("Database", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
                 Box(Modifier.padding(horizontal = 10.dp)) {
                     SecondaryButton(s.database, modifier = Modifier.fillMaxWidth().testTag("database-picker"), enabled = !s.busy, trailingIcon = Icon.ChevronDown) { databaseMenu = true }
@@ -219,7 +230,8 @@ private fun engineTitle(value: String) = when(value) { "postgres" -> "PostgreSQL
 private fun matches(node: SchemaNode, filter: String): Boolean = node.name.contains(filter, true) || node.children.any { matches(it, filter) }
 @Composable private fun SchemaTree(vm: DbmViewModel, nodes: List<SchemaNode>, filter: String, onNavigate: () -> Unit, depth: Int = 0) {
     val s = vm.state
-    nodes.filter { filter.isBlank() || matches(it, filter) }.forEach { node -> key(node.name, node.schema, node.table) {
+    val visible = remember(nodes, filter) { if (filter.isBlank()) nodes else nodes.filter { matches(it, filter) } }
+    visible.forEach { node -> key(node.name, node.schema, node.table) {
         var expanded by remember { mutableStateOf(true) }
         Row(Modifier.padding(start = (depth * 14).dp)) {
             SourceRow(node.name, if(node.table != null) Icon.Table else if(expanded) Icon.ChevronDown else Icon.ChevronRight, s.table == (node.schema to node.table) && s.screen == Screen.Browse, profileColor(s.active?.color), enabled = !s.busy) {
@@ -259,16 +271,26 @@ private fun matches(node: SchemaNode, filter: String): Boolean = node.name.conta
     }
 }
 
+private fun cellText(value: JsonElement?): String = if (value == null || value is JsonNull) "NULL" else (value as? JsonPrimitive)?.contentOrNull ?: value.toString()
+
 @Composable private fun DataGrid(columns: List<String>, rows: List<List<JsonElement>>, modifier: Modifier = Modifier) {
     if(columns.isEmpty()) { Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Text("No results", color = Faint, fontSize = 12.sp) }; return }
     Column(modifier.horizontalScroll(rememberScrollState()).testTag("results")) {
         Row(Modifier.background(GridHeader).testTag("results-header")) { columns.forEach { Cell(it, true) } }
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).testTag("results-rows")) {
-            rows.forEach { row -> Row { columns.indices.forEach { index -> val value = row.getOrNull(index); Cell(if(value == null || value is JsonNull) "NULL" else (value as? JsonPrimitive)?.contentOrNull ?: value.toString(), false) } } }
+        if (rows.size > TABLE_PAGE_SIZE) {
+            LazyColumn(Modifier.width(160.dp * columns.size).weight(1f).testTag("results-rows")) {
+                itemsIndexed(rows, key = { index, _ -> index }) { _, row ->
+                    Row { columns.indices.forEach { index -> Cell(cellText(row.getOrNull(index)), false) } }
+                }
+            }
+        } else {
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).testTag("results-rows")) {
+                rows.forEach { row -> Row { columns.indices.forEach { index -> Cell(cellText(row.getOrNull(index)), false) } } }
+            }
         }
     }
 }
-@Composable private fun Cell(value: String, header: Boolean) { Text(value, color = Text, fontFamily = MonoFont, fontSize = if(header) 11.sp else 12.sp, modifier = Modifier.width(160.dp).height(if(header) 34.dp else 32.dp).drawBehind { drawLine(if(header) Border else Color(0xff202023), Offset(0f, size.height), Offset(size.width, size.height), .5.dp.toPx()) }.padding(horizontal = 8.dp, vertical = 7.dp), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+@Composable private fun Cell(value: String, header: Boolean) { Text(value, color = Text, fontFamily = MonoFont, fontSize = if(header) 11.sp else 12.sp, modifier = Modifier.width(160.dp).height(if(header) 34.dp else 32.dp).drawBehind { drawLine(if(header) Border else GridRowBorder, Offset(0f, size.height), Offset(size.width, size.height), .5.dp.toPx()) }.padding(horizontal = 8.dp, vertical = 7.dp), maxLines = 1, overflow = TextOverflow.Ellipsis) }
 
 @Composable private fun GField(label: String, value: String, modifier: Modifier = Modifier, password: Boolean = false, tag: String? = null, keyboardType: KeyboardType = KeyboardType.Text, fieldModifier: Modifier = Modifier, onGo: (() -> Unit)? = null, changed: (String) -> Unit) { Column(modifier) { Label(label); TextField(value, changed, singleLine = true, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = if(password) KeyboardType.Password else keyboardType, imeAction = if(onGo != null) ImeAction.Go else ImeAction.Default), keyboardActions = KeyboardActions(onGo = { onGo?.invoke() }), visualTransformation = if(password) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None, textStyle = TextStyle(Text, 13.sp, fontFamily = if(label == "Port" || label == "Custom") MonoFont else UiFont), colors = TextFieldDefaults.colors(focusedContainerColor = Control, unfocusedContainerColor = Control, focusedIndicatorColor = Accent, unfocusedIndicatorColor = BorderStrong, cursorColor = Accent), shape = RoundedCornerShape(6.dp), modifier = fieldModifier.fillMaxWidth().height(48.dp).then(if(tag != null) Modifier.testTag(tag) else Modifier)) } }
 @Composable private fun GEditor(value: String, changed: (String) -> Unit, modifier: Modifier) { TextField(value, changed, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false), textStyle = TextStyle(Text, 12.sp, fontFamily = MonoFont), colors = TextFieldDefaults.colors(focusedContainerColor = Bg, unfocusedContainerColor = Bg, focusedIndicatorColor = Accent, unfocusedIndicatorColor = Border, cursorColor = Accent), shape = RoundedCornerShape(0.dp), modifier = modifier) }
@@ -288,17 +310,20 @@ private fun matches(node: SchemaNode, filter: String): Boolean = node.name.conta
 @Composable private fun SmallButton(text: String, danger: Boolean = false, enabled: Boolean = true, modifier: Modifier = Modifier, icon: Icon? = null, action: () -> Unit) { TextButton(action, modifier.heightIn(min = 40.dp), enabled, shape = RoundedCornerShape(5.dp), contentPadding = PaddingValues(horizontal = 9.dp, vertical = 5.dp), colors = ButtonDefaults.textButtonColors(contentColor = if(danger) Danger else Secondary, disabledContentColor = Faint)) { if(icon != null) { DbIcon(icon, if(enabled) Secondary else Faint); Spacer(Modifier.width(6.dp)) }; Text(text, fontSize = 12.sp) } }
 
 private enum class Icon { Database, Table, Folder, Query, Refresh, Play, Plus, Link, Close, Sidebar, ChevronDown, ChevronRight }
-@Composable private fun DbIcon(icon: Icon, color: Color) { Canvas(Modifier.size(16.dp)) { withTransform({ scale(size.width / 16f, size.height / 16f, Offset.Zero) }) { val w = 1.5f; val stroke = Stroke(w, cap = StrokeCap.Round); when(icon) {
-    Icon.Database -> { drawOval(color, topLeft = Offset(2f,2f), size = androidx.compose.ui.geometry.Size(12f,5f), style=stroke); drawLine(color,Offset(2f,4f),Offset(2f,12f),w); drawLine(color,Offset(14f,4f),Offset(14f,12f),w); drawArc(color,0f,180f,false,topLeft=Offset(2f,9f),size=androidx.compose.ui.geometry.Size(12f,5f),style=stroke) }
-    Icon.Table -> { drawRect(color,Offset(2f,2f),androidx.compose.ui.geometry.Size(12f,12f),style=stroke); drawLine(color,Offset(2f,6f),Offset(14f,6f),w); drawLine(color,Offset(7f,2f),Offset(7f,14f),w) }
-    Icon.Folder -> { val p=Path(); p.moveTo(2f,5f); p.lineTo(6f,5f); p.lineTo(8f,3f); p.lineTo(14f,3f); p.lineTo(14f,13f); p.lineTo(2f,13f); p.close(); drawPath(p,color,style=stroke) }
+private val IconStroke = Stroke(1.5f, cap = StrokeCap.Round)
+private val FolderPath = Path().apply { moveTo(2f, 5f); lineTo(6f, 5f); lineTo(8f, 3f); lineTo(14f, 3f); lineTo(14f, 13f); lineTo(2f, 13f); close() }
+private val PlayPath = Path().apply { moveTo(5f, 3f); lineTo(13f, 8f); lineTo(5f, 13f); close() }
+@Composable private fun DbIcon(icon: Icon, color: Color) { Canvas(Modifier.size(16.dp)) { withTransform({ scale(size.width / 16f, size.height / 16f, Offset.Zero) }) { val w = 1.5f; when(icon) {
+    Icon.Database -> { drawOval(color, topLeft = Offset(2f,2f), size = androidx.compose.ui.geometry.Size(12f,5f), style=IconStroke); drawLine(color,Offset(2f,4f),Offset(2f,12f),w); drawLine(color,Offset(14f,4f),Offset(14f,12f),w); drawArc(color,0f,180f,false,topLeft=Offset(2f,9f),size=androidx.compose.ui.geometry.Size(12f,5f),style=IconStroke) }
+    Icon.Table -> { drawRect(color,Offset(2f,2f),androidx.compose.ui.geometry.Size(12f,12f),style=IconStroke); drawLine(color,Offset(2f,6f),Offset(14f,6f),w); drawLine(color,Offset(7f,2f),Offset(7f,14f),w) }
+    Icon.Folder -> { drawPath(FolderPath,color,style=IconStroke) }
     Icon.Query -> { drawLine(color,Offset(3f,3f),Offset(13f,3f),w); drawLine(color,Offset(3f,7f),Offset(11f,7f),w); drawLine(color,Offset(3f,11f),Offset(9f,11f),w) }
-    Icon.Refresh -> { drawArc(color,-50f,260f,false,topLeft=Offset(3f,3f),size=androidx.compose.ui.geometry.Size(10f,10f),style=stroke); drawLine(color,Offset(12f,2f),Offset(13f,6f),w) }
-    Icon.Play -> { val p=Path(); p.moveTo(5f,3f); p.lineTo(13f,8f); p.lineTo(5f,13f); p.close(); drawPath(p,color,style=stroke) }
+    Icon.Refresh -> { drawArc(color,-50f,260f,false,topLeft=Offset(3f,3f),size=androidx.compose.ui.geometry.Size(10f,10f),style=IconStroke); drawLine(color,Offset(12f,2f),Offset(13f,6f),w) }
+    Icon.Play -> { drawPath(PlayPath,color,style=IconStroke) }
     Icon.Plus -> { drawLine(color,Offset(8f,3f),Offset(8f,13f),w); drawLine(color,Offset(3f,8f),Offset(13f,8f),w) }
-    Icon.Link -> { drawRoundRect(color,Offset(1.5f,5.5f),androidx.compose.ui.geometry.Size(7f,5f),androidx.compose.ui.geometry.CornerRadius(2.5f),style=stroke); drawRoundRect(color,Offset(7.5f,5.5f),androidx.compose.ui.geometry.Size(7f,5f),androidx.compose.ui.geometry.CornerRadius(2.5f),style=stroke) }
+    Icon.Link -> { drawRoundRect(color,Offset(1.5f,5.5f),androidx.compose.ui.geometry.Size(7f,5f),androidx.compose.ui.geometry.CornerRadius(2.5f),style=IconStroke); drawRoundRect(color,Offset(7.5f,5.5f),androidx.compose.ui.geometry.Size(7f,5f),androidx.compose.ui.geometry.CornerRadius(2.5f),style=IconStroke) }
     Icon.Close -> { drawLine(color,Offset(4f,4f),Offset(12f,12f),w); drawLine(color,Offset(12f,4f),Offset(4f,12f),w) }
-    Icon.Sidebar -> { drawRect(color,Offset(2f,2f),androidx.compose.ui.geometry.Size(12f,12f),style=stroke); drawLine(color,Offset(6f,2f),Offset(6f,14f),w) }
+    Icon.Sidebar -> { drawRect(color,Offset(2f,2f),androidx.compose.ui.geometry.Size(12f,12f),style=IconStroke); drawLine(color,Offset(6f,2f),Offset(6f,14f),w) }
     Icon.ChevronDown -> { drawLine(color,Offset(4f,6f),Offset(8f,10f),w); drawLine(color,Offset(8f,10f),Offset(12f,6f),w) }
     Icon.ChevronRight -> { drawLine(color,Offset(6f,4f),Offset(10f,8f),w); drawLine(color,Offset(10f,8f),Offset(6f,12f),w) }
 } } } }

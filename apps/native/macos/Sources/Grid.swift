@@ -57,11 +57,8 @@ final class GridHeaderCell: NSTableHeaderCell {
             }
             Icon.expand.draw(in: NSRect(x: cellFrame.midX - 6, y: cellFrame.minY + 5, width: 12, height: 12),
                              color: (hoverPart != .none ? Graphite.text : Graphite.faint).withAlphaComponent(fade))
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.alignment = .center
-            paragraph.lineBreakMode = .byTruncatingTail
             NSAttributedString(string: stringValue, attributes: [
-                .font: Graphite.ui(9.5, .medium), .foregroundColor: Graphite.faint.withAlphaComponent(fade), .paragraphStyle: paragraph,
+                .font: Graphite.ui(9.5, .medium), .foregroundColor: Graphite.faint.withAlphaComponent(fade), .paragraphStyle: Graphite.truncateCenter,
             ]).draw(with: NSRect(x: cellFrame.minX + 4, y: cellFrame.minY + 19, width: cellFrame.width - 8, height: 12),
                     options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
             return
@@ -70,8 +67,9 @@ final class GridHeaderCell: NSTableHeaderCell {
         // Result tables right-align numeric headers (`th.numeric-cell`).
         if !interactive, rightAligned, dataType.isEmpty, !primaryKey, sort == nil {
             let title = NSAttributedString(string: stringValue, attributes: [.font: Graphite.ui(12, .medium), .foregroundColor: Graphite.text])
-            let width = min(title.size().width, cellFrame.width - 20)
-            title.draw(with: NSRect(x: cellFrame.maxX - 10 - width, y: midY - title.size().height / 2, width: width, height: title.size().height),
+            let titleSize = title.size()
+            let width = min(titleSize.width, cellFrame.width - 20)
+            title.draw(with: NSRect(x: cellFrame.maxX - 10 - width, y: midY - titleSize.height / 2, width: width, height: titleSize.height),
                        options: [.truncatesLastVisibleLine, .usesLineFragmentOrigin])
             return
         }
@@ -113,15 +111,17 @@ final class GridHeaderCell: NSTableHeaderCell {
             .font: Graphite.ui(12, .medium),
             .foregroundColor: (sort == nil && !actionTarget ? Graphite.text : Graphite.textStrong).withAlphaComponent(fade),
         ])
-        let type = NSAttributedString(string: dataType, attributes: [.font: Graphite.mono(11), .foregroundColor: NSColor(hex: 0x6f6f76).withAlphaComponent(fade)])
         let limit = sortArea.maxX - 4 - indicatorWidth
-        let nameWidth = max(0, min(name.size().width, limit - x))
+        let nameSize = name.size()
+        let nameWidth = max(0, min(nameSize.width, limit - x))
         let options: NSString.DrawingOptions = [.truncatesLastVisibleLine, .usesLineFragmentOrigin]
-        name.draw(with: NSRect(x: x, y: midY - name.size().height / 2, width: nameWidth, height: name.size().height), options: options)
+        name.draw(with: NSRect(x: x, y: midY - nameSize.height / 2, width: nameWidth, height: nameSize.height), options: options)
         x += nameWidth + 5
         if !dataType.isEmpty, limit - x > 12 {
-            let width = min(type.size().width, limit - x)
-            type.draw(with: NSRect(x: x, y: midY - type.size().height / 2, width: width, height: type.size().height), options: options)
+            let type = NSAttributedString(string: dataType, attributes: [.font: Graphite.mono(11), .foregroundColor: NSColor(hex: 0x6f6f76).withAlphaComponent(fade)])
+            let typeSize = type.size()
+            let width = min(typeSize.width, limit - x)
+            type.draw(with: NSRect(x: x, y: midY - typeSize.height / 2, width: width, height: typeSize.height), options: options)
         }
     }
 
@@ -219,8 +219,8 @@ final class GridHeaderView: NSTableHeaderView {
         return onButton ? "Collapse \(name)" : "Sort by \(name)"
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        // Rebuild the rects after a column resize, move, or collapse.
+    override func layout() {
+        super.layout()
         let signature = (tableView?.tableColumns ?? []).map {
             "\($0.width):\(($0.headerCell as? GridHeaderCell)?.collapsed == true)"
         }.joined(separator: ",")
@@ -228,6 +228,9 @@ final class GridHeaderView: NSTableHeaderView {
             rectSignature = signature
             window?.invalidateCursorRects(for: self)
         }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
         let action = hovered.part == .collapse ? hovered.column : -1
         for (index, column) in (tableView?.tableColumns ?? []).enumerated() {
             guard let cell = column.headerCell as? GridHeaderCell else { continue }
@@ -400,18 +403,15 @@ final class GridCellView: NSView {
         }
         let isNull = value is NSNull
         var text = displayValue(value)
-        text = String(text.prefix(200))
-        text = text.replacingOccurrences(of: "\n", with: " ")
+        if text.count > 200 { text = String(text.prefix(200)) }
+        if text.contains("\n") { text = text.replacingOccurrences(of: "\n", with: " ") }
         var attributes: [NSAttributedString.Key: Any] = [
-            .font: isNull ? NSFontManager.shared.convert(Graphite.mono(12), toHaveTrait: .italicFontMask) : Graphite.mono(12),
+            .font: isNull ? Graphite.italicMono(12) : Graphite.mono(12),
             .foregroundColor: (deleted ? Graphite.danger : isNull ? Graphite.faint : modified ? Graphite.textStrong : Graphite.text)
                 .withAlphaComponent(fade),
+            .paragraphStyle: rightAligned ? Graphite.truncateRight : Graphite.truncateLeft,
         ]
         if deleted { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byTruncatingTail
-        paragraph.alignment = rightAligned ? .right : .left
-        attributes[.paragraphStyle] = paragraph
         let string = NSAttributedString(string: text, attributes: attributes)
         let height = string.size().height
         string.draw(with: NSRect(x: 10, y: (bounds.height - height) / 2, width: bounds.width - 46, height: height),
