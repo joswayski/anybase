@@ -185,6 +185,15 @@ impl Response {
         self
     }
 
+    /// Like [`Self::on_hover_text`], computing the tooltip only while hovered.
+    pub fn on_hover_text_with(self, text: impl FnOnce() -> String) -> Self {
+        if self.hovered && self.enabled {
+            let text = text();
+            TIP.with(|t| *t.borrow_mut() = Some((self.id, self.rect, text)));
+        }
+        self
+    }
+
     pub fn on_disabled_hover_text(self, text: impl Into<String>) -> Self {
         if self.hovered && !self.enabled {
             let text = text.into();
@@ -279,6 +288,7 @@ pub struct Context {
     a11y: Vec<Node>,
     /// The ids `a11y` already holds this frame.
     a11y_ids: HashSet<u64>,
+    a11y_enabled: bool,
     cursor: CursorIcon,
     cursor_set: bool,
     repaint_after: Option<f64>,
@@ -332,12 +342,32 @@ impl Context {
             list: DisplayList::default(),
             a11y: Vec::new(),
             a11y_ids: HashSet::new(),
+            a11y_enabled: true,
             cursor: CursorIcon::Default,
             cursor_set: false,
             repaint_after: None,
             unstable: false,
             ime_rect: None,
         }
+    }
+
+    pub fn set_a11y_enabled(&mut self, enabled: bool) {
+        self.a11y_enabled = enabled;
+    }
+
+    pub fn a11y_enabled(&self) -> bool {
+        self.a11y_enabled
+    }
+
+    pub fn events_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// Hands a previous frame's display list back so its layer capacities
+    /// are reused instead of reallocating from zero every frame.
+    pub fn recycle_list(&mut self, mut list: DisplayList) {
+        list.clear();
+        self.list = list;
     }
 
     // ---- frame lifecycle -------------------------------------------------
@@ -393,7 +423,8 @@ impl Context {
                 other => self.events.push(other),
             }
         }
-        self.prev_hits = std::mem::take(&mut self.hits);
+        std::mem::swap(&mut self.prev_hits, &mut self.hits);
+        self.hits.clear();
         let (hovered, top) = self.hit_test(&self.prev_hits);
         self.hovered = hovered;
         self.top_layer = top;
@@ -421,7 +452,7 @@ impl Context {
                 self.open_popup = None;
             }
         }
-        self.list = DisplayList::default();
+        self.list.clear();
         self.a11y.clear();
         self.a11y_ids.clear();
         self.cursor = CursorIcon::Default;
@@ -570,10 +601,7 @@ impl Context {
             cursor: self.cursor,
             repaint_after: self.repaint_after,
             rerun,
-            a11y: Tree {
-                nodes: std::mem::take(&mut self.a11y),
-                focus,
-            },
+            a11y: Tree::new(std::mem::take(&mut self.a11y), focus),
             ime_rect: self.ime_rect,
             close: !self.close_cancelled,
         }
@@ -843,6 +871,9 @@ impl Context {
     /// node already has this frame (two labels with the same text in one Ui)
     /// gets a new one; a repeated id made sibling walks loop forever.
     pub fn a11y_node(&mut self, mut node: Node) -> u64 {
+        if !self.a11y_enabled {
+            return node.id;
+        }
         let mut n = 0u64;
         while !self.a11y_ids.insert(node.id) {
             n += 1;

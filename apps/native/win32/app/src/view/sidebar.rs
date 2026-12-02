@@ -2,6 +2,9 @@
 //! schema filter and tree, the New connection button, collapse, and the
 //! resize edge (220-480 px, double click restores 260, arrows step 10).
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use dbm_core::models::{ConnectionProfile, DatabaseEngine, SchemaNode};
 use dbm_core::sql_text::filter_schema_nodes;
 use dbm_desktop::worker::Command;
@@ -16,6 +19,43 @@ use dbm_ui::{
 use uuid::Uuid;
 
 use crate::state::{ProfileForm, Workbench, engine_label};
+
+struct SchemaFilterCache {
+    profile: Uuid,
+    revision: u64,
+    query: String,
+    nodes: Rc<[SchemaNode]>,
+}
+
+thread_local! {
+    static FILTERED_SCHEMA: RefCell<Option<SchemaFilterCache>> = const { RefCell::new(None) };
+}
+
+fn cached_filter_schema(
+    profile: Uuid,
+    revision: u64,
+    all: &[SchemaNode],
+    query: &str,
+) -> Rc<[SchemaNode]> {
+    FILTERED_SCHEMA.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(entry) = slot.as_ref()
+            && entry.profile == profile
+            && entry.revision == revision
+            && entry.query == query
+        {
+            return Rc::clone(&entry.nodes);
+        }
+        let nodes: Rc<[SchemaNode]> = filter_schema_nodes(all, query).into();
+        *slot = Some(SchemaFilterCache {
+            profile,
+            revision,
+            query: query.to_owned(),
+            nodes: Rc::clone(&nodes),
+        });
+        nodes
+    })
+}
 
 pub fn section_label(ui: &mut Ui, text: &str) -> Rect {
     ui.label(text, theme::bold(11.0), theme::MUTED)
@@ -405,8 +445,8 @@ impl Workbench {
             let nodes = if query.is_empty() {
                 all
             } else {
-                filtered = filter_schema_nodes(all, &query);
-                filtered.as_slice()
+                filtered = cached_filter_schema(id, self.schema_revision, all, &query);
+                &filtered
             };
             let selected = self
                 .active_tab

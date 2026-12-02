@@ -75,7 +75,7 @@ pub struct TextEdit<'t> {
     text_color: Color32,
     interactive: bool,
     char_limit: usize,
-    colors: Option<&'t dyn Fn(&str) -> Vec<(usize, Color32)>>,
+    colors: Option<&'t dyn Fn(&str) -> std::rc::Rc<[(usize, Color32)]>>,
     name: &'t str,
     read_only: bool,
 }
@@ -204,7 +204,7 @@ impl<'t> TextEdit<'t> {
     }
 
     /// Colour spans: (start byte, colour) pairs in order, for highlighting.
-    pub fn colors(mut self, f: &'t dyn Fn(&str) -> Vec<(usize, Color32)>) -> Self {
+    pub fn colors(mut self, f: &'t dyn Fn(&str) -> std::rc::Rc<[(usize, Color32)]>) -> Self {
         self.colors = Some(f);
         self
     }
@@ -249,14 +249,14 @@ impl<'t> TextEdit<'t> {
         let inner = rect
             .shrink2(self.margin)
             .with_min_x(rect.left() + self.margin.x + self.pad_left);
-        let password = self.password;
-        let display = |text: &str| -> String {
+        fn display(text: &str, password: bool) -> std::borrow::Cow<'_, str> {
             if password {
-                "•".repeat(text.chars().count())
+                std::borrow::Cow::Owned("•".repeat(text.chars().count()))
             } else {
-                text.to_owned()
+                std::borrow::Cow::Borrowed(text)
             }
-        };
+        }
+        let password = self.password;
         let editable = self.interactive && !self.read_only && ui.is_enabled();
         let mut submitted = false;
         let mut escaped = false;
@@ -272,108 +272,119 @@ impl<'t> TextEdit<'t> {
             response.changed = true;
         }
         // Pointer: place caret, extend with Shift, select words on double click.
-        let shown = display(self.text);
-        let lines = layout_lines(&shown, self.multiline);
         let origin = pos2(inner.left() - st.scroll.x, inner.top() - st.scroll.y);
-        if (response.pressed || response.dragged)
-            && self.interactive
-            && let Some(p) = ui.ctx.pointer()
-        {
-            let at = map_offset(
-                &shown,
-                self.text,
-                hit(&ui.ctx.fonts, &shown, &lines, font, origin, p),
-            );
-            if response.pressed {
-                ui.ctx.request_focus(id);
-                st.blink_from = ui.ctx.time();
-                if response.double_clicked {
-                    let (a, b) = word_at(self.text, at);
-                    st.selection = (a, b);
-                    st.drag_anchor = None;
-                } else if ui.ctx.modifiers().shift {
-                    st.selection.1 = at;
-                    st.drag_anchor = Some(st.selection.0);
-                } else {
-                    st.selection = (at, at);
-                    st.drag_anchor = Some(at);
+        let mut cached_lines: Option<Vec<LineSpan>> = None;
+        let focused = ui.ctx.has_focus(id);
+        let has_pointer_edit = (response.pressed || response.dragged) && self.interactive;
+        let has_key_events = focused && self.interactive && !ui.ctx.events_empty();
+        if has_pointer_edit || has_key_events {
+            let lines = {
+                let shown = display(self.text, password);
+                let lines = layout_lines(&shown, self.multiline);
+                if has_pointer_edit && let Some(p) = ui.ctx.pointer() {
+                    let at = map_offset(
+                        &shown,
+                        self.text,
+                        hit(&ui.ctx.fonts, &shown, &lines, font, origin, p),
+                    );
+                    if response.pressed {
+                        ui.ctx.request_focus(id);
+                        st.blink_from = ui.ctx.time();
+                        if response.double_clicked {
+                            let (a, b) = word_at(self.text, at);
+                            st.selection = (a, b);
+                            st.drag_anchor = None;
+                        } else if ui.ctx.modifiers().shift {
+                            st.selection.1 = at;
+                            st.drag_anchor = Some(st.selection.0);
+                        } else {
+                            st.selection = (at, at);
+                            st.drag_anchor = Some(at);
+                        }
+                        st.goal_x = None;
+                    } else if let Some(anchor) = st.drag_anchor {
+                        st.selection = (anchor, at);
+                    }
                 }
-                st.goal_x = None;
-            } else if let Some(anchor) = st.drag_anchor {
-                st.selection = (anchor, at);
+                lines
+            };
+            if has_key_events {
+                let events = ui.ctx.take_events();
+                let mut rest = Vec::new();
+                for event in events {
+                    match event {
+                        Event::Text(t) if editable => {
+                            let t: String = if self.multiline {
+                                t.chars()
+                                    .filter(|c| *c == '\n' || !c.is_control())
+                                    .collect()
+                            } else {
+                                t.chars().filter(|c| !c.is_control()).collect()
+                            };
+                            if t.is_empty() {
+                                continue;
+                            }
+                            let room = self.char_limit.saturating_sub(
+                                self.text.chars().count()
+                                    - selected(self.text, st.selection).chars().count(),
+                            );
+                            let t: String = t.chars().take(room).collect();
+                            if !t.is_empty() {
+                                insert(self.text, &mut st, &t);
+                                response.changed = true;
+                            }
+                        }
+                        Event::Key {
+                            key,
+                            pressed: true,
+                            modifiers,
+                        } => {
+                            match self.key(ui, &mut st, key, modifiers, &lines, origin, editable) {
+                                KeyResult::Handled(changed) => response.changed |= changed,
+                                KeyResult::Submit => {
+                                    submitted = true;
+                                    ui.ctx.surrender_focus(id);
+                                    ui.ctx.report_lost(id);
+                                    response.lost_focus = true;
+                                }
+                                KeyResult::Escape => {
+                                    escaped = true;
+                                    ui.ctx.surrender_focus(id);
+                                    ui.ctx.report_lost(id);
+                                    response.lost_focus = true;
+                                }
+                                KeyResult::Unhandled => rest.push(Event::Key {
+                                    key,
+                                    pressed: true,
+                                    modifiers,
+                                }),
+                            }
+                            st.blink_from = ui.ctx.time();
+                        }
+                        other => rest.push(other),
+                    }
+                }
+                ui.ctx.put_back_events(rest);
+            }
+            if !response.changed {
+                cached_lines = Some(lines);
             }
         }
         if response.drag_stopped || !ui.ctx.primary_down() {
             st.drag_anchor = None;
         }
-        let focused = ui.ctx.has_focus(id);
         response.has_focus = focused;
-        if focused && self.interactive {
-            let events = ui.ctx.take_events();
-            let mut rest = Vec::new();
-            for event in events {
-                match event {
-                    Event::Text(t) if editable => {
-                        let t: String = if self.multiline {
-                            t.chars()
-                                .filter(|c| *c == '\n' || !c.is_control())
-                                .collect()
-                        } else {
-                            t.chars().filter(|c| !c.is_control()).collect()
-                        };
-                        if t.is_empty() {
-                            continue;
-                        }
-                        let room = self.char_limit.saturating_sub(
-                            self.text.chars().count()
-                                - selected(self.text, st.selection).chars().count(),
-                        );
-                        let t: String = t.chars().take(room).collect();
-                        if !t.is_empty() {
-                            insert(self.text, &mut st, &t);
-                            response.changed = true;
-                        }
-                    }
-                    Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                    } => {
-                        match self.key(ui, &mut st, key, modifiers, &lines, origin, editable) {
-                            KeyResult::Handled(changed) => response.changed |= changed,
-                            KeyResult::Submit => {
-                                submitted = true;
-                                ui.ctx.surrender_focus(id);
-                                ui.ctx.report_lost(id);
-                                response.lost_focus = true;
-                            }
-                            KeyResult::Escape => {
-                                escaped = true;
-                                ui.ctx.surrender_focus(id);
-                                ui.ctx.report_lost(id);
-                                response.lost_focus = true;
-                            }
-                            KeyResult::Unhandled => rest.push(Event::Key {
-                                key,
-                                pressed: true,
-                                modifiers,
-                            }),
-                        }
-                        st.blink_from = ui.ctx.time();
-                    }
-                    other => rest.push(other),
-                }
-            }
-            ui.ctx.put_back_events(rest);
-        }
-        // The wheel scrolls a multi-line field (the SQL editor).
-        if self.multiline && response.hovered {
-            let lines_now = layout_lines(self.text, true);
-            let widest = lines_now
+        // Lay out once (or reuse if text did not change).
+        let shown = display(self.text, password);
+        let lines = cached_lines.unwrap_or_else(|| layout_lines(&shown, self.multiline));
+        // The wheel scrolls a multi-line field (the SQL editor). Only measure
+        // every line when a wheel event actually arrived this frame.
+        if self.multiline && response.hovered && ui.ctx.wheel() != Vec2::ZERO {
+            let widest = lines
                 .iter()
-                .map(|l| ui.ctx.fonts.width(&self.text[l.start..l.end], font))
+                .map(|l| ui.ctx.fonts.width(&shown[l.start..l.end], font))
                 .fold(0.0, f32::max);
-            let content = vec2(widest + 8.0, lines_now.len() as f32 * lh);
+            let content = vec2(widest + 8.0, lines.len() as f32 * lh);
             let inner = rect.shrink2(self.margin);
             let can_h = content.x > inner.width();
             let can_v = content.y > inner.height();
@@ -383,9 +394,6 @@ impl<'t> TextEdit<'t> {
                 st.scroll.y = (st.scroll.y - d.y).clamp(0.0, (content.y - inner.height()).max(0.0));
             }
         }
-        // Lay out again if the text changed.
-        let shown = display(self.text);
-        let lines = layout_lines(&shown, self.multiline);
         let fonts = &ui.ctx.fonts;
         let caret_shown = map_offset_rev(self.text, &shown, st.selection.1);
         let (cl, cx) = locate(fonts, &shown, &lines, font, caret_shown);
@@ -433,21 +441,24 @@ impl<'t> TextEdit<'t> {
             ui.painter().rect_filled(rect, 0.0, bg);
         }
         let clip = if self.frame { rect.shrink(1.0) } else { rect };
-        let spans = if self.password {
-            Vec::new()
+        let spans_buf = if self.password {
+            None
         } else {
-            self.colors.map(|f| f(&shown)).unwrap_or_default()
+            self.colors.map(|f| f(&shown))
         };
+        let spans = spans_buf.as_deref().unwrap_or(&[]);
         let time = ui.ctx.time();
         let color = if enabled {
             self.text_color
         } else {
             self.text_color.gamma_multiply(0.6)
         };
+        let first = ((st.scroll.y / lh).floor().max(0.0)) as usize;
+        let visible = (clip.height() / lh).ceil() as usize + 2;
         {
             let mut p = ui.painter_at(clip);
             let fonts = p.fonts();
-            // Selection.
+            // Selection (only visible lines need measurement and rects).
             let (a, b) = order(st.selection);
             if a != b && (focused || !self.interactive || self.read_only) {
                 let (a, b) = (
@@ -457,6 +468,8 @@ impl<'t> TextEdit<'t> {
                 let rects: Vec<Rect> = lines
                     .iter()
                     .enumerate()
+                    .skip(first)
+                    .take(visible)
                     .filter_map(|(i, line)| {
                         let s = a.max(line.start);
                         let e = b.min(line.end);
@@ -488,8 +501,6 @@ impl<'t> TextEdit<'t> {
                 };
                 p.text(origin, self.hint, hf, HINT_COLOR);
             }
-            let first = ((st.scroll.y / lh).floor().max(0.0)) as usize;
-            let visible = (clip.height() / lh).ceil() as usize + 2;
             for (i, line) in lines.iter().enumerate().skip(first).take(visible) {
                 let y = origin.y + i as f32 * lh;
                 let text = &shown[line.start..line.end];
@@ -541,16 +552,18 @@ impl<'t> TextEdit<'t> {
                 vec2(1.0, lh),
             ));
         }
-        let mut node = Node::new(id.0, Role::Edit, self.name, rect);
-        node.value = Some(if self.password {
-            String::new()
-        } else {
-            self.text.clone()
-        });
-        node.focusable = self.interactive;
-        node.password = self.password;
-        node.read_only = !editable;
-        ui.a11y(node);
+        if ui.ctx.a11y_enabled() {
+            let mut node = Node::new(id.0, Role::Edit, self.name, rect);
+            node.value = Some(if self.password {
+                String::new()
+            } else {
+                self.text.clone()
+            });
+            node.focusable = self.interactive;
+            node.password = self.password;
+            node.read_only = !editable;
+            ui.a11y(node);
+        }
         if response.lost_focus || (ui.ctx.lost_pending() == Some(id) && !focused) {
             response.lost_focus = true;
         }

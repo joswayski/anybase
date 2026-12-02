@@ -31,9 +31,9 @@ use windows::core::*;
 
 use crate::a11y::Tree;
 use crate::ctx::{Context, CursorIcon, Platform};
-use crate::geom::{Color32, Vec2, pos2, vec2};
+use crate::geom::{Color32, Rect, Vec2, pos2, vec2};
 use crate::input::{Button, Event, Key, Modifiers, RawInput};
-use crate::paint::Layer;
+use crate::paint::{DisplayList, Layer};
 use crate::text::Fonts;
 use crate::ui::Ui;
 
@@ -183,6 +183,8 @@ pub(crate) struct State {
     /// at most every 250 ms and when the loop goes idle (for the benchmark),
     /// with when it was last written and the count it holds.
     frame_log: Option<(PathBuf, f64, u64)>,
+    last_list: Option<DisplayList>,
+    last_ime_rect: Option<Rect>,
 }
 
 thread_local! {
@@ -290,10 +292,11 @@ pub fn run(options: Options, make: impl FnOnce(Waker) -> Box<dyn App>) -> Result
         let platform = Rc::new(WinPlatform {
             hwnd: RefCell::new(hwnd),
         });
-        let ctx = Context::new(
+        let mut ctx = Context::new(
             Fonts::new(Box::new(render::DWriteMetrics(text))),
             platform.clone(),
         );
+        ctx.set_a11y_enabled(false);
         waker.0.store(hwnd.0 as isize, Ordering::Release);
         let app = make(waker);
         STATE.with(|s| {
@@ -318,11 +321,13 @@ pub fn run(options: Options, make: impl FnOnce(Waker) -> Box<dyn App>) -> Result
                 placement_file: options.placement_file.clone(),
                 frames: 0,
                 frame_log: std::env::var_os("DBM_FRAME_LOG").map(|p| (PathBuf::from(p), 0.0, 0)),
+                last_list: None,
+                last_ime_rect: None,
             })
         });
         // The first frame renders before the window shows, so it never
-        // flashes empty.
-        with_state(|s| s.frame());
+        // flashes empty; skip VSync while hidden so launch is immediate.
+        with_state(|s| s.frame_with_sync(false));
         if !options.hidden {
             let _ = ShowWindow(hwnd, show);
             if options.focus {
@@ -346,7 +351,7 @@ pub fn run(options: Options, make: impl FnOnce(Waker) -> Box<dyn App>) -> Result
             }
             let wait = with_state(|s| {
                 if s.closing {
-                    return None;
+                    return INFINITE;
                 }
                 let now = Instant::now();
                 if s.next_frame.is_some_and(|t| t <= now) {
@@ -359,23 +364,29 @@ pub fn run(options: Options, make: impl FnOnce(Waker) -> Box<dyn App>) -> Result
                 if s.app.should_exit() {
                     s.closing = true;
                     let _ = DestroyWindow(s.hwnd);
-                    return Some(0);
+                    return 0;
                 }
                 let wait = match s.next_frame {
                     _ if s.dirty => 0,
-                    Some(t) => t
-                        .saturating_duration_since(Instant::now())
-                        .as_millis()
-                        .min(u32::MAX as u128) as u32,
+                    Some(t) => {
+                        let nanos = t.saturating_duration_since(Instant::now()).as_nanos();
+                        if nanos == 0 {
+                            0
+                        } else {
+                            // Round up sub-millisecond waits so we sleep at least 1 ms
+                            // instead of busy-spinning until the deadline passes.
+                            nanos.div_ceil(1_000_000).min(u32::MAX as u128) as u32
+                        }
+                    }
                     None => INFINITE,
                 };
-                Some(if wait > 0 {
+                if wait > 0 {
                     wait.min(s.write_frame_log())
                 } else {
                     wait
-                })
+                }
             });
-            let Some(wait) = wait.flatten() else {
+            let Some(wait) = wait else {
                 continue;
             };
             if wait > 0 {
@@ -408,6 +419,10 @@ fn read_placement(path: &std::path::Path) -> Option<(i32, i32, i32, i32, bool)> 
 
 impl State {
     fn frame(&mut self) {
+        self.frame_with_sync(true);
+    }
+
+    fn frame_with_sync(&mut self, sync: bool) {
         self.dirty = false;
         let screen = vec2(
             self.size_px.0 as f32 / self.scale,
@@ -435,7 +450,9 @@ impl State {
             let out = self.ctx.end_frame();
             let rerun = out.rerun;
             let close = out.close;
-            output = Some(out);
+            if let Some(prev) = output.replace(out) {
+                self.ctx.recycle_list(prev.list);
+            }
             if close_requested && pass == 0 && close {
                 self.close();
                 return;
@@ -445,11 +462,17 @@ impl State {
             }
         }
         let Some(out) = output else { return };
-        if let Err(e) = self.renderer.present(&out.list, self.scale, BACKGROUND) {
-            eprintln!("present failed: {e}");
+        let changed = self.last_list.as_ref() != Some(&out.list);
+        if changed {
+            if let Err(e) =
+                self.renderer
+                    .present(&out.list, self.scale, BACKGROUND, u32::from(sync))
+            {
+                eprintln!("present failed: {e}");
+            }
+            self.frames += 1;
+            self.write_frame_log();
         }
-        self.frames += 1;
-        self.write_frame_log();
         if let Some(path) = self.app.snapshot_path() {
             let (w, h) = self.size_px;
             if let Err(e) = self
@@ -460,31 +483,43 @@ impl State {
             }
             self.dirty = true;
         }
+        if changed {
+            if let Some(old) = self.last_list.replace(out.list) {
+                self.ctx.recycle_list(old);
+            }
+        } else {
+            self.ctx.recycle_list(out.list);
+        }
         if out.cursor != self.cursor {
             self.cursor = out.cursor;
             unsafe { set_cursor(self.cursor) };
         }
-        if let Some(r) = out.ime_rect {
-            unsafe {
-                let himc = ImmGetContext(self.hwnd);
-                if !himc.is_invalid() {
-                    let form = COMPOSITIONFORM {
-                        dwStyle: CFS_POINT,
-                        ptCurrentPos: POINT {
-                            x: (r.min.x * self.scale) as i32,
-                            y: (r.min.y * self.scale) as i32,
-                        },
-                        ..Default::default()
-                    };
-                    let _ = ImmSetCompositionWindow(himc, &form);
-                    let _ = ImmReleaseContext(self.hwnd, himc);
+        if out.ime_rect != self.last_ime_rect {
+            self.last_ime_rect = out.ime_rect;
+            if let Some(r) = out.ime_rect {
+                unsafe {
+                    let himc = ImmGetContext(self.hwnd);
+                    if !himc.is_invalid() {
+                        let form = COMPOSITIONFORM {
+                            dwStyle: CFS_POINT,
+                            ptCurrentPos: POINT {
+                                x: (r.min.x * self.scale) as i32,
+                                y: (r.min.y * self.scale) as i32,
+                            },
+                            ..Default::default()
+                        };
+                        let _ = ImmSetCompositionWindow(himc, &form);
+                        let _ = ImmReleaseContext(self.hwnd, himc);
+                    }
                 }
             }
         }
-        let focus_changed = out.a11y.focus != self.tree.focus;
-        self.tree = out.a11y;
-        if focus_changed {
-            uia::focus_changed(&self.tree);
+        if self.ctx.a11y_enabled() {
+            let focus_changed = out.a11y.focus != self.tree.focus;
+            self.tree = out.a11y;
+            if focus_changed {
+                uia::focus_changed(&self.tree);
+            }
         }
         self.next_frame = out
             .repaint_after
@@ -582,18 +617,28 @@ impl State {
 }
 
 unsafe fn set_cursor(c: CursorIcon) {
-    let id = match c {
-        CursorIcon::Default => IDC_ARROW,
-        CursorIcon::PointingHand => IDC_HAND,
-        CursorIcon::Text => IDC_IBEAM,
-        CursorIcon::ResizeHorizontal => IDC_SIZEWE,
-        CursorIcon::ResizeVertical => IDC_SIZENS,
-        CursorIcon::NotAllowed => IDC_NO,
+    thread_local! {
+        static CACHE: RefCell<[Option<HCURSOR>; 6]> = const { RefCell::new([None; 6]) };
+    }
+    let (slot, id) = match c {
+        CursorIcon::Default => (0, IDC_ARROW),
+        CursorIcon::PointingHand => (1, IDC_HAND),
+        CursorIcon::Text => (2, IDC_IBEAM),
+        CursorIcon::ResizeHorizontal => (3, IDC_SIZEWE),
+        CursorIcon::ResizeVertical => (4, IDC_SIZENS),
+        CursorIcon::NotAllowed => (5, IDC_NO),
     };
-    unsafe {
-        if let Ok(h) = LoadCursorW(None, id) {
-            SetCursor(Some(h));
+    let cursor = CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(h) = cache[slot] {
+            return Some(h);
         }
+        let h = unsafe { LoadCursorW(None, id).ok()? };
+        cache[slot] = Some(h);
+        Some(h)
+    });
+    if let Some(h) = cursor {
+        unsafe { SetCursor(Some(h)) };
     }
 }
 
@@ -649,6 +694,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_GETOBJECT => {
                 // Outside the state borrow: UIA calls straight back into the providers.
                 if lp.0 as i32 == UiaRootObjectId {
+                    with_state(|s| {
+                        if !s.ctx.a11y_enabled() {
+                            s.ctx.set_a11y_enabled(true);
+                            s.frame();
+                        }
+                    });
                     return UiaReturnRawElementProvider(hwnd, wp, lp, &uia::root());
                 }
                 return DefWindowProcW(hwnd, msg, wp, lp);
@@ -705,11 +756,13 @@ unsafe fn handle(s: &mut State, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRES
                 let h = ((lp.0 >> 16) & 0xffff) as u32;
                 if wp.0 == SIZE_MINIMIZED as usize {
                     s.renderer.park();
+                    s.last_list = None;
                 } else if w > 0 && h > 0 {
                     s.size_px = (w, h);
                     s.renderer.resize(w, h);
-                    // Resizing runs a modal loop: draw now.
-                    s.frame();
+                    s.last_list = None;
+                    // Resizing runs a modal loop: draw now without waiting for VSync.
+                    s.frame_with_sync(false);
                 }
                 Some(LRESULT(0))
             }
@@ -735,7 +788,8 @@ unsafe fn handle(s: &mut State, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRES
                     s.size_px = (w as u32, h as u32);
                     s.renderer.resize(w as u32, h as u32);
                 }
-                s.frame();
+                s.last_list = None;
+                s.frame_with_sync(false);
                 Some(LRESULT(0))
             }
             WM_GETMINMAXINFO => {

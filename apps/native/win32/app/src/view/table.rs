@@ -1589,7 +1589,7 @@ fn data_grid(
             Some(column) => ui.ctx.insert_data(action_id, column),
             None => ui.ctx.remove_data(action_id),
         }
-        ui.ctx.request_repaint();
+        ui.ctx.request_rerun();
     }
     let mut discard = None;
     update_preview(ui, cx, state, columns, e.hovered_staged, &mut discard);
@@ -2081,8 +2081,9 @@ fn inspector(ui: &mut Ui, rect: Rect, cx: &Cx<'_>, state: &mut TableState, page:
         c.label_wrapped(&message, theme::ui(12.5), theme::FAINT, true);
         return;
     };
-    let row = page.rows[index].clone();
-    let values: Vec<Value> = pending.as_ref().map_or(row, |p| p.changes.clone());
+    let values: &[Value] = pending
+        .as_ref()
+        .map_or(page.rows[index].as_slice(), |p| p.changes.as_slice());
     let footer = editable(cx, page);
     let (footer_rect, fields) = if footer {
         body.split_bottom(55.0)
@@ -2106,7 +2107,7 @@ fn inspector(ui: &mut Ui, rect: Rect, cx: &Cx<'_>, state: &mut TableState, page:
                     state,
                     page,
                     (index, column_index),
-                    &values,
+                    values,
                     deleted,
                 );
             }

@@ -254,10 +254,7 @@ impl<'a> Ui<'a> {
         if count == 0 || mark + count > len {
             return;
         }
-        let moved: Vec<_> = layer.drain(len - count..).collect();
-        for (i, shape) in moved.into_iter().enumerate() {
-            layer.insert(mark + i, shape);
-        }
+        layer[mark..].rotate_right(count);
     }
 
     pub fn set_clip(&mut self, clip: Rect) {

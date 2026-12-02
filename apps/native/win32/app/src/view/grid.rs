@@ -160,11 +160,11 @@ pub fn cell_text(value: &Value) -> (String, dbm_ui::Font, Color32) {
     if value.is_null() {
         ("NULL".to_owned(), theme::ui(12.0).italics(), theme::FAINT)
     } else {
-        (
-            display_prefix(value, 200).replace('\n', " "),
-            theme::ui(12.0),
-            theme::TEXT,
-        )
+        let mut text = display_prefix(value, 200);
+        if text.contains('\n') {
+            text = text.replace('\n', " ");
+        }
+        (text, theme::ui(12.0), theme::TEXT)
     }
 }
 
@@ -183,8 +183,7 @@ pub fn value_cell(
     let (text, font, base) = cell_text(value);
     let color = color.unwrap_or(base);
     let max = (rect.width() - 46.0).max(0.0);
-    let (shown, elided) = ui.ctx.fonts.truncate(&text, font, max);
-    let w = ui.ctx.fonts.width(&shown, font);
+    let (shown, w, elided) = ui.ctx.fonts.truncate_with_width(&text, font, max);
     let x = if right {
         rect.right() - 36.0 - w
     } else {
@@ -194,9 +193,11 @@ pub fn value_cell(
     ui.painter()
         .text_styled(pos2(x, y), shown, font, color, false, strike);
     let cid = ui.make_id(("cell", rect.left() as i32, rect.top() as i32));
-    let mut node = Node::new(cid.0, Role::Cell, &text, rect);
-    node.value = Some(text.clone());
-    ui.a11y(node);
+    if ui.ctx.a11y_enabled() {
+        let mut node = Node::new(cid.0, Role::Cell, &text, rect);
+        node.value = Some(text.clone());
+        ui.a11y(node);
+    }
     let hovered = ui.rect_contains_pointer(rect);
     if elided && tooltip && hovered {
         let _ = ui
@@ -219,11 +220,10 @@ pub fn value_cell(
 /// A plain header cell: the name, right aligned for numeric columns.
 pub fn static_header(ui: &mut Ui, rect: Rect, name: &str, numeric: bool) {
     let font = theme::ui(12.0);
-    let (shown, elided) = ui
-        .ctx
-        .fonts
-        .truncate(name, font, (rect.width() - 20.0).max(0.0));
-    let w = ui.ctx.fonts.width(&shown, font);
+    let (shown, w, elided) =
+        ui.ctx
+            .fonts
+            .truncate_with_width(name, font, (rect.width() - 20.0).max(0.0));
     let x = if numeric {
         rect.right() - 10.0 - w
     } else {
@@ -232,12 +232,14 @@ pub fn static_header(ui: &mut Ui, rect: Rect, name: &str, numeric: bool) {
     ui.painter()
         .text_mid(x, rect.center().y, &shown, font, theme::TEXT);
     let hid = ui.make_id(("header", name));
-    let mut node = Node::new(hid.0, Role::Header, name, rect);
-    node.focusable = false;
-    ui.a11y(node);
+    if ui.ctx.a11y_enabled() {
+        let mut node = Node::new(hid.0, Role::Header, name, rect);
+        node.focusable = false;
+        ui.a11y(node);
+    }
     if elided {
         let _ = ui
             .interact(rect, hid, Sense::HOVER)
-            .on_hover_text(name.to_owned());
+            .on_hover_text_with(|| name.to_owned());
     }
 }

@@ -68,7 +68,8 @@ pub struct Text {
 
 #[derive(Default)]
 struct LayoutCache {
-    map: HashMap<(String, u32, u8), (IDWriteTextLayout, u64)>,
+    map: HashMap<(u32, u8), HashMap<String, (IDWriteTextLayout, u64)>>,
+    count: usize,
     frame: u64,
     /// Layouts this frame has used.
     used: usize,
@@ -181,10 +182,12 @@ impl Text {
         strike: bool,
     ) -> Result<IDWriteTextLayout> {
         let bits = style_bits(font) | (underline as u8) << 2 | (strike as u8) << 3;
-        let key = (text.to_owned(), font.size.to_bits(), bits);
+        let style_key = (font.size.to_bits(), bits);
         let mut cache = self.layouts.borrow_mut();
         let frame = cache.frame;
-        if let Some((l, used)) = cache.map.get_mut(&key) {
+        if let Some(bucket) = cache.map.get_mut(&style_key)
+            && let Some((l, used)) = bucket.get_mut(text)
+        {
             let first_use = *used != frame;
             *used = frame;
             let l = l.clone();
@@ -208,7 +211,12 @@ impl Text {
             }
             l
         };
-        cache.map.insert(key, (layout.clone(), frame));
+        cache
+            .map
+            .entry(style_key)
+            .or_default()
+            .insert(text.to_owned(), (layout.clone(), frame));
+        cache.count += 1;
         cache.used += 1;
         Ok(layout)
     }
@@ -218,9 +226,14 @@ impl Text {
     /// layout for every cell it passed, up to megabytes after scrolling.
     pub fn end_frame(&self) {
         let mut cache = self.layouts.borrow_mut();
-        if cache.map.len() > 2 * cache.used + 256 {
+        if cache.count > 2 * cache.used + 256 {
             let keep = cache.frame.saturating_sub(1);
-            cache.map.retain(|_, (_, used)| *used >= keep);
+            let mut remaining = 0usize;
+            for bucket in cache.map.values_mut() {
+                bucket.retain(|_, (_, used)| *used >= keep);
+                remaining += bucket.len();
+            }
+            cache.count = remaining;
         }
         cache.frame += 1;
         cache.used = 0;
@@ -407,7 +420,13 @@ impl Renderer {
     }
 
     /// Draws `list` into the swap chain and presents it.
-    pub fn present(&mut self, list: &DisplayList, scale: f32, clear: Color32) -> Result<()> {
+    pub fn present(
+        &mut self,
+        list: &DisplayList,
+        scale: f32,
+        clear: Color32,
+        sync_interval: u32,
+    ) -> Result<()> {
         let Some(swap) = self.swap.clone().filter(|_| !self.parked) else {
             return Ok(());
         };
@@ -421,7 +440,7 @@ impl Renderer {
             let result = self.dc.EndDraw(None, None);
             self.dc.SetTarget(None);
             result?;
-            swap.Present(1, DXGI_PRESENT(0)).ok()?;
+            swap.Present(sync_interval, DXGI_PRESENT(0)).ok()?;
         }
         self.text.end_frame();
         Ok(())

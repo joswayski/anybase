@@ -3,10 +3,12 @@
 //! keyword completion, the history panel, and the results grid.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use dbm_core::models::DatabaseEngine;
 use dbm_core::sql_text::{
-    ExecutionKind, TokenKind, completions, csv_document, execution_target, highlight,
+    ExecutionKind, ExecutionTarget, TokenKind, completions, csv_document, execution_target,
+    highlight,
 };
 use dbm_ui::a11y::{Node, Role};
 use dbm_ui::icons::{self, Icon};
@@ -31,17 +33,52 @@ fn editor_font() -> dbm_ui::Font {
     theme::ui(12.5)
 }
 
-thread_local! {
-    /// The last highlighted script and its colour spans; tokenizing runs
-    /// only when the text changes.
-    static SPANS: RefCell<(u64, Vec<(usize, Color32)>)> = const { RefCell::new((0, Vec::new())) };
-}
-
-fn spans(engine: DatabaseEngine, text: &str) -> Vec<(usize, Color32)> {
+fn script_hash(engine: DatabaseEngine, text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (engine == DatabaseEngine::Redis, text).hash(&mut h);
-    let key = h.finish();
+    h.finish()
+}
+
+struct TargetCache {
+    key: (u64, usize, usize, usize),
+    target: Option<ExecutionTarget>,
+}
+
+thread_local! {
+    /// The last highlighted script and its colour spans; tokenizing runs
+    /// only when the text changes.
+    static SPANS: RefCell<(u64, Rc<[(usize, Color32)]>)> =
+        RefCell::new((0, Rc::from([])));
+    /// The last execution target, cached across toolbar and active-band passes.
+    static TARGET: RefCell<Option<TargetCache>> = const { RefCell::new(None) };
+}
+
+fn cached_execution_target(
+    engine: DatabaseEngine,
+    text: &str,
+    from: usize,
+    to: usize,
+) -> Option<ExecutionTarget> {
+    let key = (script_hash(engine, text), text.len(), from, to);
+    TARGET.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(entry) = cache.as_ref()
+            && entry.key == key
+        {
+            return entry.target.clone();
+        }
+        let target = execution_target(engine, text, from, to);
+        *cache = Some(TargetCache {
+            key,
+            target: target.clone(),
+        });
+        target
+    })
+}
+
+fn spans(engine: DatabaseEngine, text: &str) -> Rc<[(usize, Color32)]> {
+    let key = script_hash(engine, text);
     SPANS.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.0 != key {
@@ -57,14 +94,40 @@ fn spans(engine: DatabaseEngine, text: &str) -> Vec<(usize, Color32)> {
                 out.push((token.from, color));
                 out.push((token.to, theme::TEXT));
             }
-            *cache = (key, out);
+            *cache = (key, out.into());
         }
-        cache.1.clone()
+        Rc::clone(&cache.1)
     })
 }
 
 fn one_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    const MAX_CHARS: usize = 200;
+    let mut out = String::with_capacity(s.len().min(MAX_CHARS));
+    let mut in_ws = true;
+    let mut count = 0;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                count += 1;
+                in_ws = true;
+                if count >= MAX_CHARS {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+            count += 1;
+            in_ws = false;
+            if count >= MAX_CHARS {
+                break;
+            }
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 impl Workbench {
@@ -81,11 +144,10 @@ impl Workbench {
         let redis = engine == DatabaseEngine::Redis;
         let running = self.busy(RequestKind::Query, Some(tab_id));
         let exporting = self.exporting(tab_id);
-        let target = self
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .and_then(|t| execution_target(engine, &t.sql, t.selection.0, t.selection.1));
+        let target =
+            self.tabs.iter().find(|t| t.id == tab_id).and_then(|t| {
+                cached_execution_target(engine, &t.sql, t.selection.0, t.selection.1)
+            });
         let run_label = match target.as_ref().map(|t| t.kind) {
             Some(ExecutionKind::Selection) => "Run selection",
             _ if redis => "Run command",
@@ -473,7 +535,7 @@ impl Workbench {
             // the statement Ctrl+Enter would run.
             let (from, to) = tab.selection;
             if from == to
-                && let Some(t) = execution_target(engine, &tab.sql, from, to)
+                && let Some(t) = cached_execution_target(engine, &tab.sql, from, to)
             {
                 let (a, _) = locate(p.fonts(), &tab.sql, &lines, font, t.from);
                 let (b, _) = locate(p.fonts(), &tab.sql, &lines, font, t.to);
@@ -687,12 +749,14 @@ impl Workbench {
                     let rect = outer.shrink2(vec2(4.0, 0.0));
                     let id =
                         ui.make_id(("history", entry.executed_at.timestamp_micros(), &entry.sql));
-                    let response = ui
-                        .interact(rect, id, Sense::CLICK)
-                        .on_hover_text(format!("{} ms\n\n{}", entry.duration_ms, entry.sql));
-                    let mut node = Node::new(id.0, Role::ListItem, &entry.sql, rect);
-                    node.focusable = true;
-                    ui.a11y(node);
+                    let response = ui.interact(rect, id, Sense::CLICK).on_hover_text_with(|| {
+                        format!("{} ms\n\n{}", entry.duration_ms, entry.sql)
+                    });
+                    if ui.ctx.a11y_enabled() {
+                        let mut node = Node::new(id.0, Role::ListItem, &entry.sql, rect);
+                        node.focusable = true;
+                        ui.a11y(node);
+                    }
                     let hovered = response.hovered;
                     let mut p = ui.painter();
                     if hovered {
@@ -833,14 +897,18 @@ impl Workbench {
             .iter()
             .map(|c| dbm_core::cell_values::numeric_column(&c.data_type))
             .collect();
-        let widths_id = Id::new(("result-widths", tab_id, result.columns.len()));
-        let mut widths: Vec<f32> = c.ctx.data(widths_id).unwrap_or_else(|| {
-            // Like the desktop's auto-width table, columns share the full
-            // width when they would otherwise leave it empty.
-            let w =
-                ((grid_rect.width() - 2.0) / result.columns.len() as f32).max(DEFAULT_COLUMN_WIDTH);
-            vec![w; result.columns.len()]
-        });
+        let widths_id = Id::new(("result-widths", tab_id));
+        let mut widths: Vec<f32> = c
+            .ctx
+            .data::<Vec<f32>>(widths_id)
+            .filter(|w| w.len() == result.columns.len())
+            .unwrap_or_else(|| {
+                // Like the desktop's auto-width table, columns share the full
+                // width when they would otherwise leave it empty.
+                let w = ((grid_rect.width() - 2.0) / result.columns.len() as f32)
+                    .max(DEFAULT_COLUMN_WIDTH);
+                vec![w; result.columns.len()]
+            });
         {
             let mut g = c.child(grid_rect, Dir::Down);
             g.set_clip(grid_rect.shrink(1.0));

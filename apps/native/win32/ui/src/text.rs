@@ -68,8 +68,11 @@ impl FontBackend for MonoMetrics {
     }
 }
 
+struct AsciiTable([f32; 128]);
+
 pub struct Fonts {
     backend: Box<dyn FontBackend>,
+    ascii: RefCell<HashMap<(u32, u8), Box<AsciiTable>>>,
     cache: RefCell<HashMap<(char, u32, u8), f32>>,
 }
 
@@ -84,16 +87,43 @@ impl Fonts {
     pub fn new(backend: Box<dyn FontBackend>) -> Self {
         Fonts {
             backend,
+            ascii: RefCell::default(),
             cache: RefCell::default(),
         }
     }
 
-    pub fn advance(&self, ch: char, font: Font) -> f32 {
-        if ch == '\n' || ch == '\r' {
-            return 0.0;
+    fn font_key(font: Font) -> (u32, u8) {
+        (
+            font.size.to_bits(),
+            font.bold as u8 | (font.italic as u8) << 1,
+        )
+    }
+
+    fn ensure_ascii(&self, font: Font) -> (u32, u8) {
+        let key = Self::font_key(font);
+        if !self.ascii.borrow().contains_key(&key) {
+            let mut table = Box::new(AsciiTable([-1.0; 128]));
+            table.0[b'\n' as usize] = 0.0;
+            table.0[b'\r' as usize] = 0.0;
+            let space = self.backend.advance(' ', font);
+            table.0[b' ' as usize] = space;
+            table.0[b'\t' as usize] = space * 4.0;
+            self.ascii.borrow_mut().insert(key, table);
         }
-        if ch == '\t' {
-            return self.advance(' ', font) * 4.0;
+        key
+    }
+
+    #[inline]
+    fn advance_with_table(&self, ch: char, font: Font, table: &mut AsciiTable) -> f32 {
+        let code = ch as u32;
+        if code < 128 {
+            let slot = &mut table.0[code as usize];
+            if *slot >= 0.0 {
+                return *slot;
+            }
+            let w = self.backend.advance(ch, font);
+            *slot = w;
+            return w;
         }
         let key = (
             ch,
@@ -108,31 +138,85 @@ impl Fonts {
         w
     }
 
+    pub fn advance(&self, ch: char, font: Font) -> f32 {
+        if ch == '\n' || ch == '\r' {
+            return 0.0;
+        }
+        let fkey = self.ensure_ascii(font);
+        let code = ch as u32;
+        if code < 128 {
+            let mut ascii = self.ascii.borrow_mut();
+            let table = ascii.get_mut(&fkey).expect("ascii table initialized");
+            return self.advance_with_table(ch, font, table);
+        }
+        let key = (ch, fkey.0, fkey.1);
+        if let Some(w) = self.cache.borrow().get(&key) {
+            return *w;
+        }
+        let w = self.backend.advance(ch, font);
+        self.cache.borrow_mut().insert(key, w);
+        w
+    }
+
     pub fn width(&self, text: &str, font: Font) -> f32 {
-        text.chars().map(|c| self.advance(c, font)).sum()
+        if text.is_empty() {
+            return 0.0;
+        }
+        let fkey = self.ensure_ascii(font);
+        let mut ascii = self.ascii.borrow_mut();
+        let table = ascii.get_mut(&fkey).expect("ascii table initialized");
+        let mut sum = 0.0;
+        for c in text.chars() {
+            sum += self.advance_with_table(c, font, table);
+        }
+        sum
+    }
+
+    /// `text` cut to fit `max_width` with a trailing ellipsis, its measured
+    /// width, and whether it was cut. Newlines end the line. Runs in a single
+    /// pass without scanning past `max_width`.
+    pub fn truncate_with_width(
+        &self,
+        text: &str,
+        font: Font,
+        max_width: f32,
+    ) -> (String, f32, bool) {
+        let line = text.split('\n').next().unwrap_or("");
+        let has_newline = line.len() < text.len();
+        let fkey = self.ensure_ascii(font);
+        let ellipsis = self.advance('…', font);
+        let mut ascii = self.ascii.borrow_mut();
+        let table = ascii.get_mut(&fkey).expect("ascii table initialized");
+        let mut used = 0.0;
+        let mut fit_end = 0;
+        let mut fit_width = 0.0;
+        let mut overflowed = false;
+        for (idx, c) in line.char_indices() {
+            let w = self.advance_with_table(c, font, table);
+            if used + w + ellipsis <= max_width {
+                fit_end = idx + c.len_utf8();
+                fit_width = used + w;
+            }
+            if used + w > max_width {
+                overflowed = true;
+                break;
+            }
+            used += w;
+        }
+        if !has_newline && !overflowed {
+            return (line.to_owned(), used, false);
+        }
+        let mut out = String::with_capacity(fit_end + '…'.len_utf8());
+        out.push_str(&line[..fit_end]);
+        out.push('…');
+        (out, fit_width + ellipsis, true)
     }
 
     /// `text` cut to fit `max_width` with a trailing ellipsis, and whether
     /// it was cut. Newlines end the line.
     pub fn truncate(&self, text: &str, font: Font, max_width: f32) -> (String, bool) {
-        let line = text.split('\n').next().unwrap_or("");
-        let cut = line.len() < text.len();
-        if !cut && self.width(line, font) <= max_width {
-            return (line.to_owned(), false);
-        }
-        let ellipsis = self.advance('…', font);
-        let mut out = String::new();
-        let mut used = 0.0;
-        for c in line.chars() {
-            let w = self.advance(c, font);
-            if used + w + ellipsis > max_width {
-                break;
-            }
-            used += w;
-            out.push(c);
-        }
-        out.push('…');
-        (out, true)
+        let (out, _, cut) = self.truncate_with_width(text, font, max_width);
+        (out, cut)
     }
 
     /// Word-wrapped lines of `text` no wider than `max_width` (a word longer

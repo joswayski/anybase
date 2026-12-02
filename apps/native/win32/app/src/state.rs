@@ -356,6 +356,7 @@ pub struct Workbench {
     pub profiles: Vec<ConnectionProfile>,
     pub workspaces: HashMap<Uuid, WorkspaceInfo>,
     pub schemas: HashMap<Uuid, Vec<SchemaNode>>,
+    pub schema_revision: u64,
     pub schema_filters: HashMap<Uuid, String>,
     pub collapsed_profiles: HashSet<Uuid>,
     /// Schema tree branches the person toggled away from their default.
@@ -428,6 +429,7 @@ impl Workbench {
             profiles: vec![],
             workspaces: HashMap::new(),
             schemas: HashMap::new(),
+            schema_revision: 0,
             schema_filters: HashMap::new(),
             collapsed_profiles: HashSet::new(),
             schema_toggled: HashSet::new(),
@@ -723,6 +725,7 @@ impl Workbench {
             Payload::Schema(id, tree) => {
                 if self.workspaces.contains_key(&id) {
                     let previous = self.schemas.insert(id, tree).unwrap_or_default();
+                    self.schema_revision = self.schema_revision.wrapping_add(1);
                     if meta.label == "Refreshing schema" {
                         let kind = if self.engine(id) == DatabaseEngine::Redis {
                             "Keyspace"
@@ -834,6 +837,7 @@ impl Workbench {
         }
         self.workspaces.remove(&id);
         self.schemas.remove(&id);
+        self.schema_revision = self.schema_revision.wrapping_add(1);
         self.mark_stale(id);
         if let Some(old) = self.profiles.iter_mut().find(|x| x.id == id) {
             *old = profile;
@@ -1154,6 +1158,10 @@ impl Workbench {
         self.query_results.remove(&tab_id);
         self.query_errors.remove(&tab_id);
         self.choosing_export.remove(&tab_id);
+        self.editor_heights.remove(&tab_id);
+        self.history_widths.remove(&tab_id);
+        self.restoring_pages.remove(&tab_id);
+        self.restoring_edits.remove(&tab_id);
         if self.renaming.as_ref().is_some_and(|(id, _)| *id == tab_id) {
             self.renaming = None;
         }
@@ -1239,10 +1247,17 @@ impl Workbench {
             self.tables.remove(&tab);
             self.query_errors.remove(&tab);
             self.query_results.remove(&tab);
+            self.choosing_export.remove(&tab);
+            self.editor_heights.remove(&tab);
+            self.history_widths.remove(&tab);
+            self.restoring_pages.remove(&tab);
+            self.restoring_edits.remove(&tab);
         }
         self.workspaces.remove(&id);
         self.schemas.remove(&id);
+        self.schema_revision = self.schema_revision.wrapping_add(1);
         self.schema_filters.remove(&id);
+        self.schema_toggled.retain(|(profile, _)| *profile != id);
         self.histories.retain(|(profile, _), _| *profile != id);
         self.collapsed_profiles.remove(&id);
         self.tabs.retain(|t| t.profile_id != id);

@@ -91,19 +91,47 @@ impl Node {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Tree {
     pub nodes: Vec<Node>,
     pub focus: Option<u64>,
+    by_id: std::collections::HashMap<u64, usize>,
+    children_of: std::collections::HashMap<Option<u64>, Vec<usize>>,
+}
+
+impl PartialEq for Tree {
+    fn eq(&self, other: &Self) -> bool {
+        self.focus == other.focus && self.nodes == other.nodes
+    }
 }
 
 impl Tree {
+    pub fn new(nodes: Vec<Node>, focus: Option<u64>) -> Self {
+        let mut by_id = std::collections::HashMap::with_capacity(nodes.len());
+        let mut children_of: std::collections::HashMap<Option<u64>, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (index, node) in nodes.iter().enumerate() {
+            by_id.insert(node.id, index);
+            children_of.entry(node.parent).or_default().push(index);
+        }
+        Self {
+            nodes,
+            focus,
+            by_id,
+            children_of,
+        }
+    }
+
     pub fn get(&self, id: u64) -> Option<&Node> {
-        self.nodes.iter().find(|n| n.id == id)
+        self.by_id
+            .get(&id)
+            .and_then(|&index| self.nodes.get(index))
+            .or_else(|| self.nodes.iter().find(|n| n.id == id))
     }
 
     pub fn children(&self, id: Option<u64>) -> impl Iterator<Item = &Node> {
-        self.nodes.iter().filter(move |n| n.parent == id)
+        let indices = self.children_of.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+        indices.iter().filter_map(|&index| self.nodes.get(index))
     }
 
     /// The deepest node containing `p`, preferring later (topmost) nodes.

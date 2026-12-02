@@ -4,7 +4,7 @@
 use crate::geom::{Color32, Pos2, Radius, Rect, Stroke, Vec2};
 use crate::text::Font;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
     Rect {
         rect: Rect,
@@ -63,18 +63,24 @@ pub enum Layer {
 
 pub const LAYERS: usize = 5;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClippedShape {
     pub clip: Rect,
     pub shape: Shape,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DisplayList {
     pub layers: [Vec<ClippedShape>; LAYERS],
 }
 
 impl DisplayList {
+    pub fn clear(&mut self) {
+        for layer in &mut self.layers {
+            layer.clear();
+        }
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &ClippedShape> {
         self.layers.iter().flatten()
     }

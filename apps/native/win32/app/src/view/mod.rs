@@ -129,18 +129,21 @@ impl View {
             let open: Vec<u64> = app.tabs.iter().map(|t| t.id).collect();
             for closed in self.tab_ids.iter().filter(|id| !open.contains(id)) {
                 ui.ctx.remove_data(dbm_ui::Id::new(("sql-editor", *closed)));
+                ui.ctx
+                    .remove_data(dbm_ui::Id::new(("result-widths", *closed)));
+                ui.ctx.remove_data(dbm_ui::Id::new(("result", *closed)));
             }
             self.tab_ids = open;
         }
-        self.persist();
+        self.persist(ui.ctx.primary_down());
     }
 
     /// Writes the settings file when something in it changed; the What's
     /// new acknowledgement is stored at once (an update exits without notice).
-    fn persist(&mut self) {
+    fn persist(&mut self, dragging: bool) {
         let mut dirty = false;
         let now = (self.app.sidebar_collapsed, self.app.sidebar_width);
-        if now != self.saved {
+        if now != self.saved && (!dragging || now.0 != self.saved.0) {
             self.store.set(store::SIDEBAR_COLLAPSED, now.0.to_string());
             self.store
                 .set(store::SIDEBAR_WIDTH, format!("{}", now.1.round()));
