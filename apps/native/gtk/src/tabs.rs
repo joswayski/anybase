@@ -136,7 +136,7 @@ impl TabStrip {
             13,
         );
         glyph.add_css_class("tab-icon");
-        glyph.add_css_class(&ui::color_class(&color));
+        glyph.add_css_class(&ui::color_class(color));
         content.append(&glyph);
         if state.renaming == Some(id) {
             let entry = gtk::Entry::new();
@@ -246,7 +246,7 @@ impl TabStrip {
         if active {
             let edge = ui::hbox(0);
             edge.add_css_class("tab-edge");
-            edge.add_css_class(&ui::color_class(&color));
+            edge.add_css_class(&ui::color_class(color));
             edge.set_size_request(-1, 2);
             edge.set_valign(gtk::Align::Start);
             edge.set_can_target(false);

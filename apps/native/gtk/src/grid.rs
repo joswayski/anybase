@@ -2,7 +2,7 @@
 //! result rows scroll as smoothly as one page. This module holds the
 //! read-only query result grid and the cell pieces the table grid shares.
 
-use std::cell::RefCell;
+use std::cell::{Cell as StdCell, RefCell};
 use std::rc::Rc;
 
 use dbm_core::cell_values::numeric_column;
@@ -16,45 +16,98 @@ use crate::icons::Icon;
 use crate::state::display_prefix;
 use crate::ui;
 
+/// Borrowing lookup for a query result cell value: invokes `f` with the value
+/// and returns `true`, or returns `false` if the owning state is currently
+/// borrowed mutably.
+pub type Values = Rc<dyn Fn(usize, usize, &mut dyn FnMut(&Value)) -> bool>;
+
 /// One cell: the value, NULL in faint italics, and a copy button that shows
 /// while the cell is hovered.
 pub struct Cell {
     pub root: gtk::Box,
     pub label: gtk::Label,
-    pub value: Rc<RefCell<Value>>,
+    pos: Rc<StdCell<Option<(usize, usize)>>>,
+    long_text: Rc<StdCell<bool>>,
+    is_null: StdCell<bool>,
+    numeric: StdCell<bool>,
 }
 
 impl Cell {
-    pub fn new() -> Self {
+    pub fn new(values: Values) -> Self {
         let root = ui::hbox(0);
         root.add_css_class("cell");
         let label = cell_label();
         root.append(&label);
-        let value = Rc::new(RefCell::new(Value::Null));
-        let shared = value.clone();
+        let pos: Rc<StdCell<Option<(usize, usize)>>> = Rc::default();
+        let long_text = Rc::new(StdCell::new(false));
+        let copy_pos = pos.clone();
+        let copy_values = values.clone();
         HoverCopy::attach(
             &root,
             || true,
-            move || Some(display_value(&shared.borrow())),
+            move || {
+                let (row, column) = copy_pos.get()?;
+                let mut copied = None;
+                copy_values(row, column, &mut |value| {
+                    copied = Some(display_value(value));
+                });
+                copied
+            },
         );
-        Self { root, label, value }
+        label.set_has_tooltip(true);
+        let tip_pos = pos.clone();
+        let tip_long = long_text.clone();
+        label.connect_query_tooltip(move |_, _, _, _, tooltip| {
+            if !tip_long.get() {
+                return false;
+            }
+            let Some((row, column)) = tip_pos.get() else {
+                return false;
+            };
+            let mut text = None;
+            values(row, column, &mut |value| {
+                text = Some(display_prefix(value, 2000));
+            });
+            if let Some(text) = text {
+                tooltip.set_text(Some(&text));
+                true
+            } else {
+                false
+            }
+        });
+        Self {
+            root,
+            label,
+            pos,
+            long_text,
+            is_null: StdCell::new(false),
+            numeric: StdCell::new(false),
+        }
     }
 
     pub fn show(&self, value: &Value, numeric: bool) {
-        let text = display_prefix(value, 200).replace('\n', " ");
-        if self.label.text() != text {
+        let raw = display_prefix(value, 200);
+        let text = if raw.contains('\n') {
+            std::borrow::Cow::Owned(raw.replace('\n', " "))
+        } else {
+            std::borrow::Cow::Borrowed(raw.as_str())
+        };
+        if self.label.text() != text.as_ref() {
             self.label.set_text(&text);
         }
-        self.label.set_xalign(if numeric { 1.0 } else { 0.0 });
-        if value.is_null() {
-            self.label.add_css_class("null");
-        } else {
-            self.label.remove_css_class("null");
+        if self.numeric.replace(numeric) != numeric {
+            self.label.set_xalign(if numeric { 1.0 } else { 0.0 });
         }
-        // Long values show in full on hover.
-        let tooltip = (text.chars().count() > 24).then(|| display_prefix(value, 2000));
-        self.label.set_tooltip_text(tooltip.as_deref());
-        *self.value.borrow_mut() = value.clone();
+        let null = value.is_null();
+        if self.is_null.replace(null) != null {
+            if null {
+                self.label.add_css_class("null");
+            } else {
+                self.label.remove_css_class("null");
+            }
+        }
+        // Long values show in full on hover, computed lazily in query-tooltip.
+        self.long_text.set(text.chars().count() > 24);
     }
 }
 
@@ -70,11 +123,19 @@ pub fn cell_label() -> gtk::Label {
     label
 }
 
-/// A cell's copy button, built only while the pointer is over the cell: a
+#[derive(Default)]
+struct HoverCopyInner {
+    button: Option<gtk::Button>,
+    delay: Option<glib::SourceId>,
+}
+
+/// A cell's copy button, built only while the pointer rests over the cell: a
 /// button in every cell costs a few widgets, an icon render and accessible
-/// objects each, for a control only one cell shows at a time.
+/// objects each, for a control only one cell shows at a time. Debouncing enter
+/// by 80 ms avoids creating and tearing down buttons while wheel-scrolling
+/// rows past the pointer.
 #[derive(Clone, Default)]
-pub struct HoverCopy(Rc<RefCell<Option<gtk::Button>>>);
+pub struct HoverCopy(Rc<RefCell<HoverCopyInner>>);
 
 impl HoverCopy {
     /// Shows the button on `root` on hover when `allowed()`; it copies `text()`.
@@ -84,18 +145,42 @@ impl HoverCopy {
         text: impl Fn() -> Option<String> + 'static,
     ) -> Self {
         let copy = Self::default();
+        let allowed = Rc::new(allowed);
         let text = Rc::new(text);
         let motion = gtk::EventControllerMotion::new();
         let (slot, weak) = (copy.clone(), root.downgrade());
-        motion.connect_enter(move |_, _, _| {
-            if let Some(root) = weak.upgrade()
-                && allowed()
-            {
-                slot.show(&root, text.clone());
+        motion.connect_enter(move |motion, _, _| {
+            let mut inner = slot.0.borrow_mut();
+            if inner.button.is_some() || inner.delay.is_some() {
+                return;
             }
+            let (slot2, weak2, motion2, allowed2, text2) = (
+                slot.clone(),
+                weak.clone(),
+                motion.clone(),
+                allowed.clone(),
+                text.clone(),
+            );
+            let source =
+                glib::timeout_add_local_once(std::time::Duration::from_millis(80), move || {
+                    slot2.0.borrow_mut().delay = None;
+                    if let Some(root) = weak2.upgrade()
+                        && motion2.contains_pointer()
+                        && allowed2()
+                    {
+                        slot2.show(&root, text2);
+                    }
+                });
+            inner.delay = Some(source);
         });
         let (slot, weak) = (copy.clone(), root.downgrade());
         motion.connect_leave(move |motion| {
+            if let Some(source) = slot.0.borrow_mut().delay.take() {
+                source.remove();
+            }
+            if slot.0.borrow().button.is_none() {
+                return;
+            }
             // Not now: GTK is still delivering this crossing and next walks
             // up from the widget the pointer left. When that is the button,
             // removing it here leaves that walk without a parent to reach,
@@ -114,7 +199,7 @@ impl HoverCopy {
     }
 
     fn show(&self, root: &gtk::Box, text: Rc<impl Fn() -> Option<String> + 'static>) {
-        if self.0.borrow().is_some() {
+        if self.0.borrow().button.is_some() {
             return;
         }
         let button = ui::button("toolbar-button", Some(Icon::Copy), "", "Copy value");
@@ -127,11 +212,16 @@ impl HoverCopy {
         });
         root.add_css_class("copying");
         root.append(&button);
-        *self.0.borrow_mut() = Some(button);
+        self.0.borrow_mut().button = Some(button);
     }
 
     pub fn hide(&self, root: &gtk::Box) {
-        if let Some(button) = self.0.borrow_mut().take() {
+        let mut inner = self.0.borrow_mut();
+        if let Some(source) = inner.delay.take() {
+            source.remove();
+        }
+        if let Some(button) = inner.button.take() {
+            drop(inner);
             root.remove(&button);
             root.remove_css_class("copying");
         }
@@ -190,10 +280,19 @@ pub fn row_of(item: &gtk::ListItem) -> Option<usize> {
         .map(|object| *object.borrow::<usize>())
 }
 
-/// A store of `count` row indexes.
+/// Resizes a store of `0..count` row indexes incrementally so existing
+/// `BoxedAnyObject`s are reused instead of recreating up to 10,000 GObjects.
 pub fn fill(store: &gtk::gio::ListStore, count: usize) {
-    let rows: Vec<BoxedAnyObject> = (0..count).map(BoxedAnyObject::new).collect();
-    store.splice(0, store.n_items(), &rows);
+    let old = store.n_items() as usize;
+    if count == old {
+        return;
+    }
+    if count > old {
+        let added: Vec<BoxedAnyObject> = (old..count).map(BoxedAnyObject::new).collect();
+        store.splice(old as u32, 0, &added);
+    } else {
+        store.splice(count as u32, (old - count) as u32, &[] as &[BoxedAnyObject]);
+    }
 }
 
 /// The desktop's `defaultColumnWidth`, rule for rule.
@@ -214,29 +313,23 @@ pub fn default_column_width(data_type: &str) -> i32 {
     }
 }
 
-/// Read-only query results.
-type Values = Rc<dyn Fn(usize, usize) -> Result<Value, ()>>;
-
-/// Column names, row count, and row storage of the result on screen.
-type ResultKey = (Vec<String>, usize, *const Vec<Value>);
-
 pub struct ResultGrid {
     pub root: gtk::ScrolledWindow,
     view: gtk::ColumnView,
     store: gtk::gio::ListStore,
-    /// The value at (row, column) of the shown result, read from where the
-    /// result lives so the grid keeps no copy of its rows; `Err` while that
-    /// is busy.
+    /// Borrows the value at (row, column) of the shown result in place so the
+    /// grid keeps no copy of its rows.
     value: Values,
-    key: RefCell<Option<ResultKey>>,
+    version: StdCell<Option<u64>>,
     /// Name and type of each column the view was built for.
     shape: RefCell<Vec<(String, String)>>,
+    numeric: RefCell<Vec<bool>>,
     cells: Cells<Cell>,
     parked: Parked,
 }
 
 impl ResultGrid {
-    pub fn new(value: impl Fn(usize, usize) -> Result<Value, ()> + 'static) -> Self {
+    pub fn new(value: impl Fn(usize, usize, &mut dyn FnMut(&Value)) -> bool + 'static) -> Self {
         let store = gtk::gio::ListStore::new::<BoxedAnyObject>();
         let selection = gtk::NoSelection::new(Some(store.clone()));
         let view = gtk::ColumnView::new(Some(selection));
@@ -253,8 +346,9 @@ impl ResultGrid {
             view,
             store,
             value: Rc::new(value),
-            key: RefCell::new(None),
+            version: StdCell::new(None),
             shape: RefCell::default(),
+            numeric: RefCell::default(),
             cells: Rc::default(),
             parked: Parked::default(),
         }
@@ -269,27 +363,47 @@ impl ResultGrid {
         self.parked.unpark(&self.view);
     }
 
-    /// Shows a new result; the same result again changes nothing.
-    pub fn show(&self, columns: &[QueryColumn], rows: &[Vec<Value>]) {
-        // Empty results all share one dangling row pointer, so the column
-        // names tell two of them apart.
-        let names = columns.iter().map(|c| c.name.clone()).collect();
-        let key = Some((names, rows.len(), rows.as_ptr()));
-        if *self.key.borrow() == key {
+    /// Shows a new result; the same result version again changes nothing.
+    pub fn show(&self, version: u64, columns: &[QueryColumn], rows: &[Vec<Value>]) {
+        if self.version.get() == Some(version) {
             return;
         }
-        *self.key.borrow_mut() = key;
+        self.version.set(Some(version));
         // The same columns again (a re-run, usually) keep the view's
         // columns, and with them the widths the user dragged.
+        let same_shape = {
+            let current = self.shape.borrow();
+            !columns.is_empty()
+                && current.len() == columns.len()
+                && current
+                    .iter()
+                    .zip(columns)
+                    .all(|((name, ty), col)| name == &col.name && ty == &col.data_type)
+        };
+        if same_shape {
+            fill(&self.store, rows.len());
+            let numeric = self.numeric.borrow();
+            for cell in self.cells.borrow().values() {
+                if let Some((row, col)) = cell.pos.get()
+                    && row < rows.len()
+                    && let Some(&is_numeric) = numeric.get(col)
+                {
+                    let val = rows[row].get(col).unwrap_or(&Value::Null);
+                    cell.show(val, is_numeric);
+                }
+            }
+            return;
+        }
         let shape = columns
             .iter()
             .map(|c| (c.name.clone(), c.data_type.clone()))
             .collect::<Vec<_>>();
-        if !shape.is_empty() && *self.shape.borrow() == shape {
-            fill(&self.store, rows.len());
-            return;
-        }
+        let numeric: Vec<bool> = columns
+            .iter()
+            .map(|c| numeric_column(&c.data_type))
+            .collect();
         *self.shape.borrow_mut() = shape;
+        *self.numeric.borrow_mut() = numeric.clone();
         while let Some(column) = self
             .view
             .columns()
@@ -300,12 +414,13 @@ impl ResultGrid {
         }
         let share = columns.len() < 6;
         for (index, column) in columns.iter().enumerate() {
-            let numeric = numeric_column(&column.data_type);
+            let is_numeric = numeric[index];
             let factory = gtk::SignalListItemFactory::new();
             let cells = self.cells.clone();
+            let values = self.value.clone();
             factory.connect_setup(move |_, item| {
                 let item = item.downcast_ref::<gtk::ListItem>().expect("list item");
-                let cell = Cell::new();
+                let cell = Cell::new(values.clone());
                 item.set_child(Some(&cell.root));
                 cells
                     .borrow_mut()
@@ -326,7 +441,18 @@ impl ResultGrid {
                     return;
                 };
                 if let Some(cell) = cells.borrow().get(&root).cloned() {
-                    show_value(cell, value.clone(), row, index, numeric);
+                    cell.pos.set(Some((row, index)));
+                    show_value(cell, value.clone(), row, index, is_numeric);
+                }
+            });
+            let cells = self.cells.clone();
+            factory.connect_unbind(move |_, item| {
+                let item = item.downcast_ref::<gtk::ListItem>().expect("list item");
+                if let Some(cell) = item
+                    .child()
+                    .and_then(|root| cells.borrow().get(&root).cloned())
+                {
+                    cell.pos.set(None);
                 }
             });
             let view_column = gtk::ColumnViewColumn::new(Some(&column.name), Some(factory));
@@ -362,11 +488,9 @@ fn align_numeric_headers(view: &gtk::ColumnView, columns: &[QueryColumn]) {
 
 /// Fills `cell` with (row, column), retrying once the result is free.
 fn show_value(cell: Rc<Cell>, value: Values, row: usize, column: usize, numeric: bool) {
-    match value(row, column) {
-        Ok(v) => cell.show(&v, numeric),
-        Err(()) => {
-            glib::idle_add_local_once(move || show_value(cell, value, row, column, numeric));
-        }
+    let ok = value(row, column, &mut |v| cell.show(v, numeric));
+    if !ok {
+        glib::idle_add_local_once(move || show_value(cell, value, row, column, numeric));
     }
 }
 

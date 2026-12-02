@@ -40,6 +40,10 @@ struct TableCell {
     /// The (row, column) it shows while bound.
     pos: Rc<Cell<Option<(usize, usize)>>>,
     editing: Cell<bool>,
+    classes: Cell<u16>,
+    is_null: Cell<bool>,
+    is_numeric: Cell<bool>,
+    long_text: Rc<Cell<bool>>,
 }
 
 pub struct TableView {
@@ -79,7 +83,9 @@ pub struct TableView {
     store: gtk::gio::ListStore,
     selection: gtk::MultiSelection,
     columns: RefCell<Vec<gtk::ColumnViewColumn>>,
+    column_numeric: RefCell<Vec<bool>>,
     column_key: RefCell<String>,
+    headers_key: RefCell<String>,
     page_key: Cell<usize>,
     /// The table's `scroll_top` count this grid last scrolled up for.
     scroll_top: Cell<u64>,
@@ -91,11 +97,13 @@ pub struct TableView {
     inspector: gtk::Box,
     inspector_body: gtk::Box,
     inspector_key: RefCell<String>,
+    inspector_version: Cell<u64>,
     inspector_entries: RefCell<Vec<(usize, gtk::Entry)>>,
     // bars
     pending_bar: gtk::Box,
     pending_count: gtk::Label,
     pending_chips: gtk::Box,
+    pending_chips_key: Cell<Option<(usize, usize, bool)>>,
     save: gtk::Button,
     discard: gtk::Button,
     status: gtk::Box,
@@ -107,7 +115,7 @@ pub struct TableView {
     // staged-row preview
     preview: gtk::Popover,
     preview_row: Cell<Option<usize>>,
-    preview_key: RefCell<String>,
+    preview_key: Cell<Option<(usize, u64)>>,
     preview_hover: Cell<bool>,
     preview_close: RefCell<Option<glib::SourceId>>,
 }
@@ -426,7 +434,9 @@ impl TableView {
             store,
             selection,
             columns: RefCell::new(Vec::new()),
+            column_numeric: RefCell::new(Vec::new()),
             column_key: RefCell::new(String::new()),
+            headers_key: RefCell::new(String::new()),
             page_key: Cell::new(0),
             scroll_top: Cell::new(0),
             parked: Parked::default(),
@@ -436,10 +446,12 @@ impl TableView {
             inspector,
             inspector_body,
             inspector_key: RefCell::new("unset".into()),
+            inspector_version: Cell::new(0),
             inspector_entries: RefCell::new(Vec::new()),
             pending_bar,
             pending_count,
             pending_chips,
+            pending_chips_key: Cell::new(None),
             save,
             discard,
             status,
@@ -450,7 +462,7 @@ impl TableView {
             next,
             preview,
             preview_row: Cell::new(None),
-            preview_key: RefCell::new(String::new()),
+            preview_key: Cell::new(None),
             preview_hover: Cell::new(false),
             preview_close: RefCell::new(None),
         });
@@ -979,10 +991,7 @@ impl TableView {
         self.refresh.set_sensitive(!table.loading);
         ui::set_button_text(
             &self.copy,
-            &format!(
-                "Copy visible ({})",
-                count(table.copyable_rows().len() as u64)
-            ),
+            &format!("Copy visible ({})", count(table.copyable_count() as u64)),
         );
         self.copy.set_sensitive(has_page);
         let export = if exporting {
@@ -1236,52 +1245,64 @@ impl TableView {
         self.show("grid");
         // Headers: sort indicator, key glyph, collapsed columns.
         let order = table.effective_order();
-        let mut headers = Vec::new();
-        for (index, (column, meta)) in self
-            .columns
-            .borrow()
-            .iter()
-            .zip(&page.metadata.columns)
-            .enumerate()
-        {
-            let collapsed = table.collapsed_columns.contains(&index);
-            let key = page.metadata.primary_key.contains(&meta.name);
-            if column.title().as_deref() != Some(meta.name.as_str()) {
-                column.set_title(Some(&meta.name));
-            }
-            headers.push((
-                meta.name.clone(),
-                meta.data_type.clone(),
-                key && !collapsed,
-                collapsed,
-            ));
-            if collapsed && column.fixed_width() != COLLAPSED_COLUMN_WIDTH {
-                column.set_fixed_width(COLLAPSED_COLUMN_WIDTH);
-            } else if !collapsed && column.fixed_width() == COLLAPSED_COLUMN_WIDTH {
-                column.set_fixed_width(default_column_width(&meta.data_type));
-            }
-            column.set_resizable(!collapsed);
-            if order.as_ref().is_some_and(|o| o.column == meta.name) {
-                let sort = if order.as_ref().is_some_and(|o| o.descending) {
-                    gtk::SortType::Descending
-                } else {
-                    gtk::SortType::Ascending
-                };
-                let sorter = self.view.sorter().and_downcast::<gtk::ColumnViewSorter>();
-                let current = sorter
-                    .as_ref()
-                    .and_then(|s| s.primary_sort_column())
-                    .is_some_and(|c| c == *column)
-                    && sorter.as_ref().map(|s| s.primary_sort_order()) == Some(sort);
-                if !current {
-                    // Clearing first hides the arrow on a header whose click
-                    // was refused; setting a column only updates that column.
-                    self.view.sort_by_column(None, gtk::SortType::Ascending);
-                    self.view.sort_by_column(Some(column), sort);
+        let headers_key = format!(
+            "{}|{}|{:?}",
+            *self.column_key.borrow(),
+            order
+                .as_ref()
+                .map(|o| format!("{}:{}", o.column, o.descending))
+                .unwrap_or_default(),
+            table.collapsed_columns,
+        );
+        if *self.headers_key.borrow() != headers_key {
+            *self.headers_key.borrow_mut() = headers_key;
+            let mut headers = Vec::with_capacity(page.metadata.columns.len());
+            for (index, (column, meta)) in self
+                .columns
+                .borrow()
+                .iter()
+                .zip(&page.metadata.columns)
+                .enumerate()
+            {
+                let collapsed = table.collapsed_columns.contains(&index);
+                let key = page.metadata.primary_key.contains(&meta.name);
+                if column.title().as_deref() != Some(meta.name.as_str()) {
+                    column.set_title(Some(&meta.name));
+                }
+                headers.push((
+                    meta.name.clone(),
+                    meta.data_type.clone(),
+                    key && !collapsed,
+                    collapsed,
+                ));
+                if collapsed && column.fixed_width() != COLLAPSED_COLUMN_WIDTH {
+                    column.set_fixed_width(COLLAPSED_COLUMN_WIDTH);
+                } else if !collapsed && column.fixed_width() == COLLAPSED_COLUMN_WIDTH {
+                    column.set_fixed_width(default_column_width(&meta.data_type));
+                }
+                column.set_resizable(!collapsed);
+                if order.as_ref().is_some_and(|o| o.column == meta.name) {
+                    let sort = if order.as_ref().is_some_and(|o| o.descending) {
+                        gtk::SortType::Descending
+                    } else {
+                        gtk::SortType::Ascending
+                    };
+                    let sorter = self.view.sorter().and_downcast::<gtk::ColumnViewSorter>();
+                    let current = sorter
+                        .as_ref()
+                        .and_then(|s| s.primary_sort_column())
+                        .is_some_and(|c| c == *column)
+                        && sorter.as_ref().map(|s| s.primary_sort_order()) == Some(sort);
+                    if !current {
+                        // Clearing first hides the arrow on a header whose click
+                        // was refused; setting a column only updates that column.
+                        self.view.sort_by_column(None, gtk::SortType::Ascending);
+                        self.view.sort_by_column(Some(column), sort);
+                    }
                 }
             }
+            decorate_headers(&self.view, &headers);
         }
-        decorate_headers(&self.view, &headers);
         // Selection.
         if selected_rows(&self.selection) != table.selected {
             let chosen = gtk::Bitset::new_empty();
@@ -1297,9 +1318,39 @@ impl TableView {
         );
         if *self.style_key.borrow() != style_key {
             *self.style_key.borrow_mut() = style_key;
+            let numeric = self.column_numeric.borrow();
             for cell in self.cells.borrow().values() {
-                style_cell(cell, table, page);
+                let is_numeric = cell
+                    .pos
+                    .get()
+                    .and_then(|(_, c)| numeric.get(c).copied())
+                    .unwrap_or(false);
+                style_cell(cell, table, is_numeric);
             }
+        }
+    }
+
+    fn update_reset_columns_visibility(&self) {
+        let Ok(state) = self.app.state.try_borrow() else {
+            return;
+        };
+        let Some(table) = state.tables.get(&self.tab_id) else {
+            return;
+        };
+        let Some(page) = &table.page else { return };
+        let resized = self
+            .columns
+            .borrow()
+            .iter()
+            .zip(&page.metadata.columns)
+            .enumerate()
+            .any(|(i, (column, meta))| {
+                !table.collapsed_columns.contains(&i)
+                    && column.fixed_width() != default_column_width(&meta.data_type)
+            });
+        let visible = resized || !table.collapsed_columns.is_empty();
+        if self.reset_columns.is_visible() != visible {
+            self.reset_columns.set_visible(visible);
         }
     }
 
@@ -1307,8 +1358,17 @@ impl TableView {
         for column in self.columns.borrow_mut().drain(..) {
             self.view.remove_column(&column);
         }
+        self.headers_key.borrow_mut().clear();
+        let numeric: Vec<bool> = page
+            .metadata
+            .columns
+            .iter()
+            .map(|c| numeric_column(&c.data_type))
+            .collect();
+        *self.column_numeric.borrow_mut() = numeric.clone();
         let mut columns = Vec::new();
         for (index, meta) in page.metadata.columns.iter().enumerate() {
+            let is_numeric = numeric[index];
             let factory = gtk::SignalListItemFactory::new();
             let weak = Rc::downgrade(self);
             let handle = app.clone();
@@ -1343,9 +1403,9 @@ impl TableView {
                 match handle.state.try_borrow() {
                     Ok(state) => {
                         if let Some(table) = state.tables.get(&tab)
-                            && let Some(page) = table.page.clone()
+                            && table.page.is_some()
                         {
-                            style_cell(&cell, table, &page);
+                            style_cell(&cell, table, is_numeric);
                         }
                     }
                     Err(_) => handle.queue_render(),
@@ -1375,7 +1435,7 @@ impl TableView {
             let weak = Rc::downgrade(self);
             column.connect_fixed_width_notify(move |_| {
                 if let Some(view) = weak.upgrade() {
-                    view.app.queue_render();
+                    view.update_reset_columns_visibility();
                 }
             });
             self.view.append_column(&column);
@@ -1411,6 +1471,33 @@ impl TableView {
         root.append(&label);
         let tab = self.tab_id;
         let pos: Rc<Cell<Option<(usize, usize)>>> = Rc::default();
+        let long_text = Rc::new(Cell::new(false));
+        label.set_has_tooltip(true);
+        let tip_handle = app.clone();
+        let tip_pos = pos.clone();
+        let tip_long = long_text.clone();
+        label.connect_query_tooltip(move |_, _, _, _, tooltip| {
+            if !tip_long.get() {
+                return false;
+            }
+            let Some((row, column)) = tip_pos.get() else {
+                return false;
+            };
+            let Ok(state) = tip_handle.state.try_borrow() else {
+                return false;
+            };
+            let Some(table) = state.tables.get(&tab) else {
+                return false;
+            };
+            if table.pending.contains_key(&row) {
+                return false;
+            }
+            let Some(value) = table.values(row).and_then(|v| v.get(column)) else {
+                return false;
+            };
+            tooltip.set_text(Some(&display_prefix(value, 2000)));
+            true
+        });
         // Copy the full value; not while editing or on a collapsed column.
         let handle = app.clone();
         let at = pos.clone();
@@ -1443,6 +1530,10 @@ impl TableView {
             copy,
             pos,
             editing: Cell::new(false),
+            classes: Cell::new(0),
+            is_null: Cell::new(false),
+            is_numeric: Cell::new(false),
+            long_text,
         };
         // Double-click edits; right-click opens the row menu.
         let click = gtk::GestureClick::new();
@@ -1534,10 +1625,13 @@ impl TableView {
             table.selected.len()
         );
         if *self.inspector_key.borrow() == key {
-            self.update_inspector_values(table, page, single);
+            if self.inspector_version.replace(table.version) != table.version {
+                self.update_inspector_values(table, page, single);
+            }
             return;
         }
         *self.inspector_key.borrow_mut() = key;
+        self.inspector_version.set(table.version);
         ui::clear(&self.inspector_body);
         self.inspector_entries.borrow_mut().clear();
         let tab = self.tab_id;
@@ -1774,22 +1868,25 @@ impl TableView {
             &self.pending_count,
             &plural(count, "pending change", "pending changes"),
         );
-        ui::clear(&self.pending_chips);
-        if edited > 0 {
-            self.pending_chips.append(&ui::chip(
-                &plural(edited, "edited row", "edited rows"),
-                "modified",
-            ));
-        }
-        if deleted > 0 {
-            self.pending_chips.append(&ui::chip(
-                &plural(deleted, "deletion", "deletions"),
-                "danger",
-            ));
-        }
-        if read_only {
-            self.pending_chips
-                .append(&ui::chip("Read-only connection", "muted"));
+        let chips_key = Some((edited, deleted, read_only));
+        if self.pending_chips_key.replace(chips_key) != chips_key {
+            ui::clear(&self.pending_chips);
+            if edited > 0 {
+                self.pending_chips.append(&ui::chip(
+                    &plural(edited, "edited row", "edited rows"),
+                    "modified",
+                ));
+            }
+            if deleted > 0 {
+                self.pending_chips.append(&ui::chip(
+                    &plural(deleted, "deletion", "deletions"),
+                    "danger",
+                ));
+            }
+            if read_only {
+                self.pending_chips
+                    .append(&ui::chip("Read-only connection", "muted"));
+            }
         }
         ui::set_button_text(
             &self.save,
@@ -1861,10 +1958,11 @@ impl TableView {
             return;
         }
         self.cancel_preview_close();
-        if self.preview_row.get() != Some(row) {
-            self.preview_row.set(Some(row));
-            self.preview_key.borrow_mut().clear();
+        if self.preview_row.get() == Some(row) && self.preview.is_visible() {
+            return;
         }
+        self.preview_row.set(Some(row));
+        self.preview_key.set(None);
         if let Some(bounds) = cell.compute_bounds(&self.view) {
             self.place_preview((bounds.y() + bounds.height()) as i32);
         }
@@ -1933,9 +2031,9 @@ impl TableView {
             self.preview.popdown();
             return;
         };
-        let key = format!("{row}|{:?}|{}", pending.changes, pending.deleted);
-        if *self.preview_key.borrow() != key {
-            *self.preview_key.borrow_mut() = key;
+        let key = Some((row, table.version));
+        if self.preview_key.get() != key {
+            self.preview_key.set(key);
             let content = ui::vbox(10);
             content.set_size_request(380, -1);
             let header = ui::hbox(8);
@@ -2112,7 +2210,7 @@ fn cell_pos(cell: &TableCell) -> impl Fn() -> Option<(usize, usize)> + 'static {
 
 /// Paints one cell for its row and column: value, staged and selected
 /// states, and the in-grid editor.
-fn style_cell(cell: &TableCell, table: &TableState, page: &TablePage) {
+fn style_cell(cell: &TableCell, table: &TableState, numeric: bool) {
     let Some((row, column)) = cell.pos.get() else {
         return;
     };
@@ -2123,28 +2221,43 @@ fn style_cell(cell: &TableCell, table: &TableState, page: &TablePage) {
         !deleted && pending.is_some_and(|p| p.changes.get(column) != p.original.get(column));
     let selected = table.selected.contains(&row);
     let collapsed = table.collapsed_columns.contains(&column);
-    let classes = [
-        ("selected-row", selected),
-        ("row-deleted", deleted),
-        ("row-modified", modified),
-        ("cell-changed", changed),
-        ("edge-danger", column == 0 && deleted),
-        ("edge-modified", column == 0 && modified),
-        ("edge-accent", column == 0 && selected && pending.is_none()),
-        ("collapsed", collapsed),
+    let editing = table.editing == Some((row, column));
+    const CLASS_NAMES: [&str; 9] = [
+        "selected-row",
+        "row-deleted",
+        "row-modified",
+        "cell-changed",
+        "edge-danger",
+        "edge-modified",
+        "edge-accent",
+        "collapsed",
+        "editing",
     ];
-    for (class, on) in classes {
-        if on {
-            cell.root.add_css_class(class);
-        } else {
-            cell.root.remove_css_class(class);
+    let bits: u16 = u16::from(selected)
+        | (u16::from(deleted) << 1)
+        | (u16::from(modified) << 2)
+        | (u16::from(changed) << 3)
+        | (u16::from(column == 0 && deleted) << 4)
+        | (u16::from(column == 0 && modified) << 5)
+        | (u16::from(column == 0 && selected && pending.is_none()) << 6)
+        | (u16::from(collapsed) << 7)
+        | (u16::from(editing) << 8);
+    let diff = cell.classes.replace(bits) ^ bits;
+    if diff != 0 {
+        for (i, class) in CLASS_NAMES.iter().enumerate() {
+            if (diff & (1 << i)) != 0 {
+                if (bits & (1 << i)) != 0 {
+                    cell.root.add_css_class(class);
+                } else {
+                    cell.root.remove_css_class(class);
+                }
+            }
         }
     }
     let value = table
         .values(row)
         .and_then(|v| v.get(column))
         .unwrap_or(&Value::Null);
-    let editing = table.editing == Some((row, column));
     if editing {
         if !cell.editing.replace(true) {
             let entry = (cell.new_entry)();
@@ -2169,7 +2282,6 @@ fn style_cell(cell: &TableCell, table: &TableState, page: &TablePage) {
                 }
             });
         }
-        cell.root.add_css_class("editing");
         return;
     }
     if cell.editing.replace(false)
@@ -2178,30 +2290,33 @@ fn style_cell(cell: &TableCell, table: &TableState, page: &TablePage) {
         cell.root.remove(&entry);
         cell.label.set_visible(true);
     }
-    cell.root.remove_css_class("editing");
     if collapsed {
         cell.copy.hide(&cell.root);
     }
-    let numeric = page
-        .metadata
-        .columns
-        .get(column)
-        .is_some_and(|c| numeric_column(&c.data_type));
-    let text = display_prefix(value, 200).replace('\n', " ");
-    if cell.label.text() != text {
+    let raw = display_prefix(value, 200);
+    let text = if raw.contains('\n') {
+        std::borrow::Cow::Owned(raw.replace('\n', " "))
+    } else {
+        std::borrow::Cow::Borrowed(raw.as_str())
+    };
+    if cell.label.text() != text.as_ref() {
         cell.label.set_text(&text);
     }
-    cell.label.set_xalign(if numeric { 1.0 } else { 0.0 });
-    if value.is_null() {
-        cell.label.add_css_class("null");
-    } else {
-        cell.label.remove_css_class("null");
+    if cell.is_numeric.replace(numeric) != numeric {
+        cell.label.set_xalign(if numeric { 1.0 } else { 0.0 });
     }
-    // Long values show in full on hover, unless the row is staged (its
-    // preview card shows instead).
-    let tooltip =
-        (pending.is_none() && text.chars().count() > 24).then(|| display_prefix(value, 2000));
-    cell.label.set_tooltip_text(tooltip.as_deref());
+    let null = value.is_null();
+    if cell.is_null.replace(null) != null {
+        if null {
+            cell.label.add_css_class("null");
+        } else {
+            cell.label.remove_css_class("null");
+        }
+    }
+    // Long values show in full on hover (computed lazily in query-tooltip),
+    // unless the row is staged (its preview card shows instead).
+    cell.long_text
+        .set(pending.is_none() && text.chars().count() > 24);
 }
 
 fn selected_rows(model: &gtk::MultiSelection) -> BTreeSet<usize> {

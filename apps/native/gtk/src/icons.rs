@@ -122,12 +122,10 @@ pub fn paint(cr: &Context, width: f64, height: f64, icon: Icon) {
         cr.fill().ok();
     };
     let half_ellipse = |cx: f64, cy: f64, rx: f64, ry: f64| {
-        let points: Vec<(f64, f64)> = (0..=16)
-            .map(|i| {
-                let t = PI * f64::from(i) / 16.0;
-                (cx - rx * t.cos(), cy + ry * t.sin())
-            })
-            .collect();
+        let points: [(f64, f64); 17] = std::array::from_fn(|i| {
+            let t = PI * (i as f64) / 16.0;
+            (cx - rx * t.cos(), cy + ry * t.sin())
+        });
         path(&points);
     };
     match icon {
@@ -153,12 +151,10 @@ pub fn paint(cr: &Context, width: f64, height: f64, icon: Icon) {
             half_ellipse(8.0, 12.0, 5.0, 1.8);
         }
         Icon::Refresh => {
-            let points: Vec<(f64, f64)> = (0..=20)
-                .map(|i| {
-                    let angle = (-40.0 + f64::from(i) * 14.0).to_radians();
-                    (8.0 + angle.cos() * 4.8, 8.0 + angle.sin() * 4.8)
-                })
-                .collect();
+            let points: [(f64, f64); 21] = std::array::from_fn(|i| {
+                let angle = (-40.0 + (i as f64) * 14.0).to_radians();
+                (8.0 + angle.cos() * 4.8, 8.0 + angle.sin() * 4.8)
+            });
             let end = points[points.len() - 1];
             path(&points);
             line(end, (end.0 + 0.4, end.1 - 3.0));

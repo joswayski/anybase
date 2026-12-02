@@ -58,6 +58,10 @@ pub struct QueryView {
     completion_state: RefCell<Option<(usize, Vec<String>)>>,
     /// Set while the view writes the buffer itself.
     writing: Cell<bool>,
+    /// Coalesces highlight / active-statement / run-button updates per idle turn.
+    pending_editor_sync: Cell<bool>,
+    needs_highlight: Cell<bool>,
+    gutter_layout: RefCell<Option<gtk::pango::Layout>>,
 }
 
 struct Tags {
@@ -227,15 +231,18 @@ impl QueryView {
         notices.set_margin_start(14);
         notices.set_margin_end(14);
         let handle = app.clone();
-        let grid = ResultGrid::new(move |row, column| {
-            let state = handle.state.try_borrow().map_err(|_| ())?;
-            Ok(state
+        let grid = ResultGrid::new(move |row, column, visit| {
+            let Ok(state) = handle.state.try_borrow() else {
+                return false;
+            };
+            let value = state
                 .query_results
                 .get(&tab_id)
                 .and_then(|result| result.rows.get(row))
                 .and_then(|values| values.get(column))
-                .cloned()
-                .unwrap_or(serde_json::Value::Null))
+                .unwrap_or(&serde_json::Value::Null);
+            visit(value);
+            true
         });
         let grid_card = ui::vbox(0);
         grid_card.add_css_class("card");
@@ -321,6 +328,9 @@ impl QueryView {
             completion_list,
             completion_state: RefCell::new(None),
             writing: Cell::new(false),
+            pending_editor_sync: Cell::new(false),
+            needs_highlight: Cell::new(false),
+            gutter_layout: RefCell::new(None),
         });
         view.connect(app, &scroller);
         view
@@ -376,11 +386,10 @@ impl QueryView {
             let text = buffer
                 .text(&buffer.start_iter(), &buffer.end_iter(), false)
                 .to_string();
-            view.highlight(&text);
             view.gutter.queue_draw();
             let (from, to) = view.selection_bytes(&text);
             let typed = !view.writing.get();
-            handle.update(|state| {
+            handle.quiet(|state| {
                 if let Some(tab) = state.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.sql = text.clone();
                     tab.selection = (from, to);
@@ -389,35 +398,18 @@ impl QueryView {
             if typed {
                 view.refine_completion(&text, from, to);
             }
-            view.mark_active(&text, from, to);
+            view.schedule_editor_sync(&handle, true);
         });
         let handle = app.clone();
         let weak = Rc::downgrade(self);
-        self.buffer.connect_mark_set(move |buffer, _, mark| {
+        self.buffer.connect_mark_set(move |_, _, mark| {
             let Some(view) = weak.upgrade() else { return };
             if mark.name().as_deref() != Some("insert")
                 && mark.name().as_deref() != Some("selection_bound")
             {
                 return;
             }
-            let text = buffer
-                .text(&buffer.start_iter(), &buffer.end_iter(), false)
-                .to_string();
-            let (from, to) = view.selection_bytes(&text);
-            let mut changed = false;
-            handle.quiet(|state| {
-                if let Some(tab) = state.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    changed = tab.selection != (from, to) && tab.sql == text;
-                    if changed {
-                        tab.selection = (from, to);
-                    }
-                }
-            });
-            if changed {
-                view.close_completion();
-                view.mark_active(&text, from, to);
-                handle.queue_render();
-            }
+            view.schedule_editor_sync(&handle, false);
         });
         // Keys: Ctrl+Enter runs; completion keys go to the open list.
         let keys = gtk::EventControllerKey::new();
@@ -547,12 +539,56 @@ impl QueryView {
         (byte(&bound), byte(&insert))
     }
 
-    fn highlight(&self, text: &str) {
+    fn schedule_editor_sync(self: &Rc<Self>, app: &App, highlight: bool) {
+        if highlight {
+            self.needs_highlight.set(true);
+        }
+        if self.pending_editor_sync.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let handle = app.clone();
+        gtk::glib::idle_add_local_once(move || {
+            let Some(view) = weak.upgrade() else { return };
+            view.pending_editor_sync.set(false);
+            let do_highlight = view.needs_highlight.replace(false);
+            let text = view
+                .buffer
+                .text(&view.buffer.start_iter(), &view.buffer.end_iter(), false)
+                .to_string();
+            let (from, to) = view.selection_bytes(&text);
+            let mut selection_moved = false;
+            handle.quiet(|state| {
+                if let Some(tab) = state.tabs.iter_mut().find(|t| t.id == view.tab_id)
+                    && tab.sql == text
+                    && tab.selection != (from, to)
+                {
+                    tab.selection = (from, to);
+                    selection_moved = true;
+                }
+            });
+            if !do_highlight && !selection_moved {
+                return;
+            }
+            if selection_moved && !do_highlight {
+                view.close_completion();
+            }
+            let offsets = char_offsets(&text);
+            if do_highlight {
+                view.highlight(&text, &offsets);
+            }
+            let active_target = view.mark_active(&text, &offsets, from, to);
+            if let Ok(state) = handle.state.try_borrow() {
+                view.refresh_run_controls(&state, active_target.as_ref());
+            }
+        });
+    }
+
+    fn highlight(&self, text: &str, chars: &[usize]) {
         let (start, end) = self.buffer.bounds();
         for tag in &self.tags.kinds {
             self.buffer.remove_tag(tag, &start, &end);
         }
-        let chars = char_offsets(text);
         for token in highlight(self.engine, text) {
             let tag = &self.tags.kinds[match token.kind {
                 TokenKind::Keyword => 0,
@@ -570,7 +606,13 @@ impl QueryView {
     }
 
     /// The band under the statement Ctrl+Enter runs, and the cursor's line.
-    fn mark_active(&self, text: &str, from: usize, to: usize) {
+    fn mark_active(
+        &self,
+        text: &str,
+        chars: &[usize],
+        from: usize,
+        to: usize,
+    ) -> Option<dbm_core::sql_text::ExecutionTarget> {
         let (start, end) = self.buffer.bounds();
         self.buffer.remove_tag(&self.tags.active, &start, &end);
         self.buffer.remove_tag(&self.tags.line, &start, &end);
@@ -583,20 +625,21 @@ impl QueryView {
         }
         self.buffer
             .apply_tag(&self.tags.line, &line_start, &line_end);
-        if from != to {
-            return;
-        }
-        if let Some(target) = execution_target(self.engine, text, from, to) {
-            let chars = char_offsets(text);
+        let target = execution_target(self.engine, text, from, to);
+        if from == to
+            && let Some(target) = &target
+        {
             let a = self.buffer.iter_at_offset(chars[target.from] as i32);
             let b = self
                 .buffer
                 .iter_at_offset(chars[target.to.min(text.len())] as i32);
             self.buffer.apply_tag(&self.tags.active, &a, &b);
         }
+        target
     }
 
     fn draw_gutter(&self, area: &gtk::DrawingArea, cr: &gtk::cairo::Context, width: i32) {
+        use std::fmt::Write;
         let lines = self.buffer.line_count().max(1);
         let digits = lines.to_string().len().max(2) as i32;
         let wanted = digits * 8 + 14;
@@ -621,6 +664,9 @@ impl QueryView {
             0x5c as f64 / 255.0,
             0x62 as f64 / 255.0,
         );
+        let mut layout_slot = self.gutter_layout.borrow_mut();
+        let layout = layout_slot.get_or_insert_with(|| area.create_pango_layout(None));
+        let mut number = String::with_capacity(8);
         let visible = self.editor.visible_rect();
         let (mut iter, _) = self.editor.line_at_y(visible.y());
         loop {
@@ -631,14 +677,15 @@ impl QueryView {
             let (_, window_y) =
                 self.editor
                     .buffer_to_window_coords(gtk::TextWindowType::Left, 0, y);
-            let number = (iter.line() + 1).to_string();
-            let layout = area.create_pango_layout(Some(&number));
+            number.clear();
+            let _ = write!(&mut number, "{}", iter.line() + 1);
+            layout.set_text(&number);
             let (text_width, text_height) = layout.pixel_size();
             cr.move_to(
                 f64::from(width - 8 - text_width),
                 f64::from(window_y) + f64::from(height - text_height) / 2.0,
             );
-            pangocairo::functions::show_layout(cr, &layout);
+            pangocairo::functions::show_layout(cr, layout);
             if !iter.forward_line() {
                 break;
             }
@@ -754,17 +801,17 @@ impl QueryView {
 
     // ---- rendering ------------------------------------------------------
 
-    pub fn refresh(&self, app: &App, state: &State) {
+    fn refresh_run_controls(
+        &self,
+        state: &State,
+        target: Option<&dbm_core::sql_text::ExecutionTarget>,
+    ) {
         let tab_id = self.tab_id;
-        let Some(tab) = state.tab(tab_id) else { return };
         let redis = self.engine == DatabaseEngine::Redis;
         let running = state.busy(RequestKind::Query, Some(tab_id));
         let exporting = state.exporting(tab_id);
-        let target = target(state, tab_id);
         let label = state.pending_label(tab_id);
-        let selection = target
-            .as_ref()
-            .is_some_and(|t| t.kind == ExecutionKind::Selection);
+        let selection = target.is_some_and(|t| t.kind == ExecutionKind::Selection);
         let run_label = if running && label == Some("Running query") {
             "Running…"
         } else if selection {
@@ -779,6 +826,16 @@ impl QueryView {
             .set_sensitive(!running && !exporting && target.is_some());
         self.selection_run.set_visible(selection);
         self.selection_run.set_sensitive(!running && !exporting);
+    }
+
+    pub fn refresh(&self, app: &App, state: &State) {
+        let tab_id = self.tab_id;
+        let Some(tab) = state.tab(tab_id) else { return };
+        let running = state.busy(RequestKind::Query, Some(tab_id));
+        let exporting = state.exporting(tab_id);
+        let target = target(state, tab_id);
+        let label = state.pending_label(tab_id);
+        self.refresh_run_controls(state, target.as_ref());
         let refreshing = running && label == Some("Refreshing query");
         ui::set_button_text(
             &self.refresh,
@@ -874,7 +931,7 @@ impl QueryView {
             glyph.set_margin_top(4);
             let text = ui::vbox(4);
             text.set_hexpand(true);
-            let one_line = entry.sql.split_whitespace().collect::<Vec<_>>().join(" ");
+            let one_line = one_line_preview(&entry.sql, 200);
             text.append(&ui::ellipsized(&one_line, &["size-11-5", "secondary"]));
             let time = entry
                 .executed_at
@@ -885,7 +942,8 @@ impl QueryView {
             content.append(&glyph);
             content.append(&text);
             row.set_child(Some(&content));
-            row.set_tooltip_text(Some(&format!("{} ms\n\n{}", entry.duration_ms, entry.sql)));
+            let tip_sql: String = entry.sql.chars().take(2000).collect();
+            row.set_tooltip_text(Some(&format!("{} ms\n\n{}", entry.duration_ms, tip_sql)));
             self.history.append(&row);
         }
     }
@@ -940,7 +998,12 @@ impl QueryView {
             }
             *self.notices_signature.borrow_mut() = notices;
         }
-        self.grid.show(&result.columns, &result.rows);
+        let version = state
+            .query_result_versions
+            .get(&tab_id)
+            .copied()
+            .unwrap_or(0);
+        self.grid.show(version, &result.columns, &result.rows);
         self.show_page("grid");
     }
 
@@ -949,6 +1012,35 @@ impl QueryView {
             self.results.set_visible_child_name(name);
         }
     }
+}
+
+fn one_line_preview(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars));
+    let mut in_ws = true;
+    let mut len = 0;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                len += 1;
+                in_ws = true;
+                if len >= max_chars {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+            len += 1;
+            in_ws = false;
+            if len >= max_chars {
+                break;
+            }
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 /// What Ctrl+Enter runs in a tab: its selection or the statement under the

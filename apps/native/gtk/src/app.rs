@@ -266,7 +266,7 @@ impl App {
                 tab,
                 file_name,
                 columns,
-                rows,
+                result,
             } => {
                 let app = self.clone();
                 save_dialog(&self.window, &file_name, move |path| {
@@ -276,7 +276,7 @@ impl App {
                     };
                     glib::MainContext::default().spawn_local(async move {
                         let written = gtk::gio::spawn_blocking(move || {
-                            dbm_core::export::export_result_csv(&path, &columns, &rows)
+                            dbm_core::export::export_result_csv(&path, &columns, &result.rows)
                                 .map(|rows| Some((path, rows)))
                         })
                         .await
@@ -541,9 +541,12 @@ impl App {
     }
 
     /// Exports report progress and slow table loads fade in an overlay, so
-    /// both need renders without other events.
+    /// the active tab needs renders while either is in flight.
     fn ticks_needed(&self, state: &State) -> bool {
-        state.tables.values().any(|table| {
+        let Some(active) = state.active_tab else {
+            return false;
+        };
+        state.tables.get(&active).is_some_and(|table| {
             table.export_progress.is_some()
                 || table
                     .loading_since
@@ -553,21 +556,25 @@ impl App {
 
     fn render_css(&self, state: &State) {
         // Every palette swatch and the form's custom color need a class too.
-        let colors: Vec<String> = state
-            .profiles
-            .iter()
-            .map(|p| state.profile_color(p.id))
-            .chain(
-                crate::state::CONNECTION_COLORS
-                    .iter()
-                    .map(|c| (*c).to_owned()),
-            )
-            .chain(state.profile_form.as_ref().map(|f| f.color.clone()))
-            .collect();
-        let signature = colors.join(",");
+        let mut unique = std::collections::BTreeSet::new();
+        for profile in &state.profiles {
+            unique.insert(state.profile_color(profile.id));
+        }
+        for color in crate::state::CONNECTION_COLORS {
+            unique.insert(color);
+        }
+        if let Some(form) = &state.profile_form {
+            unique.insert(form.color.as_str());
+        }
+        let mut signature = String::with_capacity(unique.len() * 8);
+        for (i, color) in unique.iter().enumerate() {
+            if i > 0 {
+                signature.push(',');
+            }
+            signature.push_str(color);
+        }
         if *self.css_signature.borrow() != signature {
-            self.css
-                .load_from_string(&ui::connection_css(colors.iter().map(String::as_str)));
+            self.css.load_from_string(&ui::connection_css(unique));
             *self.css_signature.borrow_mut() = signature;
         }
     }
@@ -610,7 +617,7 @@ impl App {
         bar.identity.set_visible(profile.is_some());
         bar.none.set_visible(profile.is_none());
         if let Some(profile) = profile {
-            set_color_class(&bar.dot, &state.profile_color(profile.id));
+            set_color_class(&bar.dot, state.profile_color(profile.id));
             set_text(&bar.name, &profile.name);
             let target = if profile.username.is_empty() {
                 format!(

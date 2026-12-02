@@ -3,7 +3,7 @@
 //! process held about 230 MB that nothing used. `malloc_trim` returns the
 //! free pages.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::time::Duration;
 
 use gtk::glib;
@@ -13,22 +13,25 @@ use gtk::glib;
 const QUIET: Duration = Duration::from_secs(3);
 
 thread_local! {
-    /// Bumped by every request; only the newest one trims.
-    static REQUEST: Cell<u64> = const { Cell::new(0) };
+    /// The active pending trim timer; canceled and replaced on new releases.
+    static TIMER: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
 }
 
 /// Trims the heap once the app has released nothing more for `QUIET`. Call
 /// after dropping something large: a closed tab, a replaced result, a
 /// popover's surface.
 pub fn trim_soon() {
-    let request = REQUEST.with(|current| {
-        current.set(current.get() + 1);
-        current.get()
-    });
-    glib::timeout_add_local_once(QUIET, move || {
-        if REQUEST.with(Cell::get) == request {
-            trim();
+    TIMER.with(|slot| {
+        if let Some(previous) = slot.borrow_mut().take() {
+            previous.remove();
         }
+        let source = glib::timeout_add_local_once(QUIET, || {
+            TIMER.with(|slot| {
+                slot.borrow_mut().take();
+            });
+            trim();
+        });
+        *slot.borrow_mut() = Some(source);
     });
 }
 

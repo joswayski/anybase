@@ -616,6 +616,16 @@ impl TableState {
             .collect()
     }
 
+    pub fn copyable_count(&self) -> usize {
+        let count = self.page.as_ref().map_or(0, |p| p.rows.len());
+        let deleted = self
+            .pending
+            .iter()
+            .filter(|(i, p)| **i < count && p.deleted)
+            .count();
+        count.saturating_sub(deleted)
+    }
+
     /// The row's values with staged edits applied.
     pub fn values(&self, row: usize) -> Option<&[Value]> {
         let page = self.page.as_ref()?;
@@ -767,10 +777,24 @@ pub const LARGE_VALUE_BYTES: usize = 64 * 1024;
 
 /// A human-readable size for a value too large to edit in place.
 pub fn large_value_size(value: &Value) -> Option<String> {
+    struct Counting(usize);
+    impl std::io::Write for Counting {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
     let len = match value {
         Value::String(text) => text.len(),
         Value::Null | Value::Bool(_) | Value::Number(_) => return None,
-        other => serde_json::to_vec(other).map_or(0, |bytes| bytes.len()),
+        other => {
+            let mut counter = Counting(0);
+            let _ = serde_json::to_writer(&mut counter, other);
+            counter.0
+        }
     };
     (len > LARGE_VALUE_BYTES).then(|| {
         if len >= 1024 * 1024 {
@@ -784,12 +808,40 @@ pub fn large_value_size(value: &Value) -> Option<String> {
 /// The first `chars` characters of a value's display text, without copying
 /// a long string or serializing a large JSON document in full.
 pub fn display_prefix(value: &Value, chars: usize) -> String {
+    struct Capped {
+        out: String,
+        left: usize,
+    }
+    impl std::io::Write for Capped {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            // serde_json writes valid UTF-8 chunks.
+            let text = std::str::from_utf8(buf).unwrap_or_default();
+            for ch in text.chars() {
+                if self.left == 0 {
+                    return Err(std::io::Error::other("cap"));
+                }
+                self.out.push(ch);
+                self.left -= 1;
+            }
+            if self.left == 0 {
+                return Err(std::io::Error::other("cap"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
     match value {
         Value::String(text) => text.chars().take(chars).collect(),
         Value::Null => "NULL".into(),
         Value::Array(_) | Value::Object(_) => {
-            let text = serde_json::to_string(value).unwrap_or_default();
-            text.chars().take(chars).collect()
+            let mut writer = Capped {
+                out: String::with_capacity(chars.min(256)),
+                left: chars,
+            };
+            let _ = serde_json::to_writer(&mut writer, value);
+            writer.out
         }
         other => other.to_string(),
     }
@@ -843,7 +895,7 @@ pub enum Effect {
         tab: u64,
         file_name: String,
         columns: Vec<String>,
-        rows: Vec<Vec<Value>>,
+        result: Arc<QueryResponse>,
     },
     /// Rewrite a query editor's text, for history picks.
     SetSql(u64),
@@ -867,7 +919,8 @@ pub struct State {
     /// work without clicking into the editor first.
     pub focus_editor: Option<u64>,
     pub active_profile: Option<Uuid>,
-    pub query_results: HashMap<u64, QueryResponse>,
+    pub query_results: HashMap<u64, Arc<QueryResponse>>,
+    pub query_result_versions: HashMap<u64, u64>,
     pub histories: HashMap<(Uuid, String), Vec<QueryHistoryEntry>>,
     pub tables: HashMap<u64, TableState>,
     pub next_id: u64,
@@ -925,6 +978,7 @@ impl State {
             focus_editor: None,
             active_profile: None,
             query_results: HashMap::new(),
+            query_result_versions: HashMap::new(),
             histories: HashMap::new(),
             tables: HashMap::new(),
             next_id: 1,
@@ -1306,10 +1360,13 @@ impl State {
                         // The paged table now owns the displayed rows; keep the
                         // query's metadata for its completion label only.
                         if embedded
-                            && let Some(result) =
-                                target.and_then(|tab| self.query_results.get_mut(&tab))
+                            && let Some(tab) = target
+                            && let Some(result) = self.query_results.get_mut(&tab)
                         {
-                            result.rows = Vec::new();
+                            Arc::make_mut(result).rows = Vec::new();
+                            let version = self.next_id;
+                            self.next_id += 1;
+                            self.query_result_versions.insert(tab, version);
                         }
                     }
                 }
@@ -1431,7 +1488,10 @@ impl State {
             .as_deref()
             .and_then(|sql| resolve_full_table_select(sql, tree));
         let embedded = tab.embedded.is_some();
-        self.query_results.insert(tab_id, result);
+        self.query_results.insert(tab_id, Arc::new(result));
+        let version = self.next_id;
+        self.next_id += 1;
+        self.query_result_versions.insert(tab_id, version);
         self.tables.remove(&tab_id);
         if embedded {
             let table = match self.restoring_pages.remove(&tab_id) {
@@ -1500,13 +1560,13 @@ impl State {
             .map_or(DatabaseEngine::Postgres, |p| p.engine)
     }
 
-    pub fn profile_color(&self, id: Uuid) -> String {
+    pub fn profile_color(&self, id: Uuid) -> &str {
         self.profiles
             .iter()
             .find(|p| p.id == id)
-            .and_then(|p| p.color.clone())
+            .and_then(|p| p.color.as_deref())
             .filter(|c| c.len() == 7 && c.starts_with('#'))
-            .unwrap_or_else(|| DEFAULT_CONNECTION_COLOR.into())
+            .unwrap_or(DEFAULT_CONNECTION_COLOR)
     }
 
     pub fn tab(&self, id: u64) -> Option<&Tab> {
@@ -1719,8 +1779,11 @@ impl State {
         self.tabs.remove(index);
         self.tables.remove(&tab_id);
         self.query_results.remove(&tab_id);
+        self.query_result_versions.remove(&tab_id);
         self.query_errors.remove(&tab_id);
         self.choosing_export.remove(&tab_id);
+        self.restoring_pages.remove(&tab_id);
+        self.restoring_edits.remove(&tab_id);
         if self.renaming == Some(tab_id) {
             self.renaming = None;
         }
@@ -1768,6 +1831,7 @@ impl State {
             if tab.embedded.take().is_some() {
                 self.tables.remove(&tab.id);
                 self.query_results.remove(&tab.id);
+                self.query_result_versions.remove(&tab.id);
             }
         }
         if self.active_tab.is_some_and(|id| removed.contains(&id)) {
@@ -1805,10 +1869,15 @@ impl State {
             self.tables.remove(&tab);
             self.query_errors.remove(&tab);
             self.query_results.remove(&tab);
+            self.query_result_versions.remove(&tab);
+            self.choosing_export.remove(&tab);
+            self.restoring_pages.remove(&tab);
+            self.restoring_edits.remove(&tab);
         }
         self.workspaces.remove(&id);
         self.schemas.remove(&id);
         self.schema_filters.remove(&id);
+        self.toggled_nodes.retain(|(profile, _)| *profile != id);
         self.histories.retain(|(profile, _), _| *profile != id);
         self.collapsed_profiles.remove(&id);
         self.tabs.retain(|t| t.profile_id != id);
@@ -2308,7 +2377,7 @@ impl State {
             tab: tab_id,
             file_name: format!("{}.csv", safe_file_name(title)),
             columns: result.columns.iter().map(|c| c.name.clone()).collect(),
-            rows: result.rows.clone(),
+            result: Arc::clone(result),
         };
         self.query_errors.remove(&tab_id);
         self.saving_results.insert(tab_id);
@@ -2818,7 +2887,7 @@ pub mod tests {
         app.open_query(a, true);
         let tab = app.active_tab.unwrap();
         app.query_results
-            .insert(tab, response(vec![vec![json!("large result")]]));
+            .insert(tab, Arc::new(response(vec![vec![json!("large result")]])));
         app.histories.insert((a, "postgres".into()), vec![]);
         app.schema_filters.insert(a, "customer".into());
         for (id, profile) in [(900, a), (901, b)] {

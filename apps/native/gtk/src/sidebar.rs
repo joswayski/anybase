@@ -35,6 +35,7 @@ struct Workspace {
     schema_label: gtk::Label,
     refresh: gtk::Button,
     filter: gtk::Entry,
+    filter_timer: RefCell<Option<gtk::glib::SourceId>>,
     tree: gtk::Box,
     tree_signature: RefCell<String>,
 }
@@ -140,8 +141,11 @@ pub fn render(app: &App, state: &State) {
         *sidebar.signature.borrow_mut() = signature;
         rebuild(app, state);
     }
-    for (id, workspace) in sidebar.workspaces.borrow().iter() {
-        refresh_workspace(app, state, *id, workspace);
+    if let Some(active) = state.active_profile
+        && !state.collapsed_profiles.contains(&active)
+        && let Some(workspace) = sidebar.workspaces.borrow().get(&active)
+    {
+        refresh_workspace(app, state, active, workspace);
     }
 }
 
@@ -176,7 +180,7 @@ fn rebuild(app: &App, state: &State) {
         item.add_css_class("connection-item");
         item.set_hexpand(true);
         let content = ui::hbox(0);
-        let dot = ui::dot(&color, connected, 8);
+        let dot = ui::dot(color, connected, 8);
         dot.set_margin_start(9);
         dot.set_margin_end(9);
         let text = ui::vbox(2);
@@ -292,6 +296,7 @@ impl Workspace {
             schema_label,
             refresh,
             filter,
+            filter_timer: RefCell::new(None),
             tree,
             tree_signature: RefCell::new("unset".into()),
         });
@@ -318,11 +323,35 @@ impl Workspace {
             .refresh
             .connect_clicked(move |_| handle.update(|state| state.refresh_schema(id)));
         let handle = app.clone();
+        let weak = Rc::downgrade(&workspace);
         workspace.filter.connect_changed(move |entry| {
             let text = entry.text().to_string();
-            handle.update(|state| {
-                state.schema_filters.insert(id, text);
-            });
+            let Some(workspace) = weak.upgrade() else {
+                return;
+            };
+            if let Some(timer) = workspace.filter_timer.borrow_mut().take() {
+                timer.remove();
+            }
+            if text.is_empty() {
+                handle.update(|state| {
+                    state.schema_filters.insert(id, text);
+                });
+                return;
+            }
+            let handle2 = handle.clone();
+            let weak2 = weak.clone();
+            let source = gtk::glib::timeout_add_local_once(
+                std::time::Duration::from_millis(80),
+                move || {
+                    if let Some(workspace) = weak2.upgrade() {
+                        workspace.filter_timer.borrow_mut().take();
+                    }
+                    handle2.update(|state| {
+                        state.schema_filters.insert(id, text);
+                    });
+                },
+            );
+            *workspace.filter_timer.borrow_mut() = Some(source);
         });
         // Escape clears the filter and keeps it focused.
         let keys = gtk::EventControllerKey::new();
@@ -398,7 +427,7 @@ fn refresh_workspace(app: &App, state: &State, id: Uuid, workspace: &Workspace) 
         },
     );
     let query = state.schema_filters.get(&id).cloned().unwrap_or_default();
-    if workspace.filter.text() != query {
+    if workspace.filter_timer.borrow().is_none() && workspace.filter.text() != query {
         workspace.filter.set_text(&query);
     }
     let selected = state
@@ -451,7 +480,7 @@ fn refresh_workspace(app: &App, state: &State, id: Uuid, workspace: &Workspace) 
             0,
             "",
             filtering,
-            (&selected, &color),
+            (&selected, color),
         );
     }
     if filtering && nodes.is_empty() {
@@ -487,19 +516,6 @@ fn branch(
         row.add_css_class(&ui::color_class(color));
     }
     let content = ui::hbox(0);
-    content.set_margin_start(8 + depth * 14);
-    let caret = icons::image(
-        if open {
-            Icon::ChevronDown
-        } else {
-            Icon::ChevronRight
-        },
-        11,
-    );
-    caret.add_css_class("caret");
-    caret.set_size_request(12, 12);
-    caret.set_opacity(if leaf.is_none() { 1.0 } else { 0.0 });
-    caret.set_margin_end(6);
     let glyph = match (leaf.is_some(), node.kind.as_str()) {
         (false, _) => Icon::Folder,
         (true, "key") => Icon::Key,
@@ -512,7 +528,24 @@ fn branch(
     }
     icon.set_margin_end(6);
     let name = ui::ellipsized(&node.name, &[]);
-    content.append(&caret);
+    if leaf.is_none() {
+        content.set_margin_start(8 + depth * 14);
+        let caret = icons::image(
+            if open {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            },
+            11,
+        );
+        caret.add_css_class("caret");
+        caret.set_size_request(12, 12);
+        caret.set_margin_end(6);
+        content.append(&caret);
+    } else {
+        // Reserve the 12 px caret + 6 px margin without allocating a DrawingArea per leaf.
+        content.set_margin_start(8 + depth * 14 + 18);
+    }
     content.append(&icon);
     content.append(&name);
     row.set_child(Some(&content));

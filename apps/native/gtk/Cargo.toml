@@ -28,3 +28,7 @@ unsafe_code = "deny"
 [lints.clippy]
 all = "deny"
 pedantic = { level = "allow", priority = -1 }
+
+[profile.release]
+codegen-units = 4
+lto = "thin"
