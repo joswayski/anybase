@@ -120,7 +120,7 @@ impl Worker {
                 Backend::Demo(tokio::sync::Mutex::new(DemoBackend::new()))
             } else {
                 match AppState::new() {
-                    Ok(state) => Backend::Live(state),
+                    Ok(state) => Backend::Live(Arc::new(state)),
                     Err(error) => Backend::Unavailable(error.to_string()),
                 }
             });
@@ -154,6 +154,7 @@ impl Worker {
                 let mut lanes = HashMap::new();
                 while let Ok(work) = work_rx.recv() {
                     let lane = work.command.lane();
+                    let evict = matches!(work.command, Command::DeleteProfile(_));
                     let queue = lanes.entry(lane).or_insert_with(|| {
                         let (queue, waiting) = tokio::sync::mpsc::unbounded_channel();
                         runtime.spawn(run_lane(
@@ -164,8 +165,11 @@ impl Worker {
                         ));
                         queue
                     });
-                    // A lane only closes with the runtime.
+                    // A lane only closes with the runtime or once its profile is deleted.
                     let _ = queue.send(work);
+                    if evict {
+                        lanes.remove(&lane);
+                    }
                 }
             })
             .expect("start database worker");
@@ -202,7 +206,7 @@ async fn run_lane<Execute, Answer>(
 const WORKER_PANIC: &str = "The request stopped unexpectedly. A submitted write may have completed; check before retrying.";
 
 enum Backend {
-    Live(AppState),
+    Live(Arc<AppState>),
     Demo(tokio::sync::Mutex<DemoBackend>),
     Unavailable(String),
 }
@@ -217,23 +221,41 @@ impl Backend {
     }
 }
 
-async fn execute_live(state: &AppState, command: Command) -> Result<Payload, String> {
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| WORKER_PANIC.to_owned())?
+}
+
+async fn execute_live(state: &Arc<AppState>, command: Command) -> Result<Payload, String> {
     let result = match command {
-        Command::ConnectionUrl(input, include_password) => Payload::ConnectionUrl(
-            state
-                .connection_url(&input, include_password)
-                .map_err(string_error)?,
-        ),
-        Command::LoadProfiles => Payload::Profiles(
-            state
-                .profile_summaries()
-                .map_err(string_error)?
-                .into_iter()
-                .map(|s| s.profile)
-                .collect(),
-        ),
+        Command::ConnectionUrl(input, include_password) => {
+            let state = state.clone();
+            let url = blocking(move || {
+                state
+                    .connection_url(&input, include_password)
+                    .map_err(string_error)
+            })
+            .await?;
+            Payload::ConnectionUrl(url)
+        }
+        Command::LoadProfiles => {
+            let state = state.clone();
+            let profiles = blocking(move || {
+                state
+                    .profile_summaries()
+                    .map_err(string_error)
+                    .map(|items| items.into_iter().map(|s| s.profile).collect())
+            })
+            .await?;
+            Payload::Profiles(profiles)
+        }
         Command::SaveProfile(input) => {
-            let profile = state.save_profile(input).map_err(string_error)?;
+            let state_copy = state.clone();
+            let profile =
+                blocking(move || state_copy.save_profile(input).map_err(string_error)).await?;
             state.disconnect(profile.id).await;
             Payload::Profile(profile)
         }
@@ -241,12 +263,14 @@ async fn execute_live(state: &AppState, command: Command) -> Result<Payload, Str
             let profile = profile_from_input(&input).map_err(string_error)?;
             let password = match input.password {
                 Some(password) => Some(password),
-                None => input
-                    .id
-                    .map(|id| state.credentials.get_password(id))
-                    .transpose()
-                    .map_err(string_error)?
-                    .flatten(),
+                None => match input.id {
+                    Some(id) => {
+                        let state = state.clone();
+                        blocking(move || state.credentials.get_password(id).map_err(string_error))
+                            .await?
+                    }
+                    None => None,
+                },
             };
             let session = DbSession::connect(profile, password)
                 .await
@@ -256,11 +280,15 @@ async fn execute_live(state: &AppState, command: Command) -> Result<Payload, Str
         }
         Command::DeleteProfile(id) => {
             state.disconnect(id).await;
-            state
-                .credentials
-                .delete_password(id)
-                .map_err(string_error)?;
-            state.store.delete_profile(id).map_err(string_error)?;
+            let state = state.clone();
+            blocking(move || {
+                state
+                    .credentials
+                    .delete_password(id)
+                    .map_err(string_error)?;
+                state.store.delete_profile(id).map_err(string_error)
+            })
+            .await?;
             Payload::Deleted(id)
         }
         Command::Connect(id) => {
@@ -297,14 +325,14 @@ async fn execute_live(state: &AppState, command: Command) -> Result<Payload, Str
         Command::Query(request) => {
             Payload::Query(state.run_query(request).await.map_err(string_error)?)
         }
-        Command::History(id, database) => Payload::History(
-            id,
-            database.clone(),
-            state
-                .store
-                .list_history(id, &database, 100)
-                .map_err(string_error)?,
-        ),
+        Command::History(id, database) => {
+            let state = state.clone();
+            let db = database.clone();
+            let history =
+                blocking(move || state.store.list_history(id, &db, 100).map_err(string_error))
+                    .await?;
+            Payload::History(id, database, history)
+        }
         Command::Table(request) => Payload::Table(live_table_page(state, request).await?),
         Command::Mutate(batch) => {
             let profile = state.profile(batch.profile_id).map_err(string_error)?;

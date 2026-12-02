@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::error::{AppError, AppResult};
 use crate::models::{TablePage, TablePageRequest};
-use crate::sql_text::csv_line;
+use crate::sql_text::{write_csv_header, write_csv_line};
 use crate::state::AppState;
 
 /// Rows fetched per request while exporting a paged source (Redis and the
@@ -41,9 +41,10 @@ impl CsvExport {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-        let mut out = std::io::BufWriter::new(file);
-        let header: Vec<Value> = columns.iter().cloned().map(Value::String).collect();
-        write!(out, "\u{feff}{}", csv_line(&header)).map_err(|e| e.to_string())?;
+        let mut out = std::io::BufWriter::with_capacity(64 * 1024, file);
+        out.write_all("\u{feff}".as_bytes())
+            .and_then(|()| write_csv_header(&mut out, columns))
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             out,
             columns: columns.len(),
@@ -54,7 +55,9 @@ impl CsvExport {
     /// Writes one row, ignoring values beyond the header's columns (such as
     /// PostgreSQL's `xmin`).
     pub fn write_row(&mut self, row: &[Value]) -> Result<(), String> {
-        write!(self.out, "\n{}", csv_line(row.iter().take(self.columns)))
+        self.out
+            .write_all(b"\n")
+            .and_then(|()| write_csv_line(&mut self.out, row.iter().take(self.columns)))
             .map_err(|e| e.to_string())?;
         self.written += 1;
         Ok(())

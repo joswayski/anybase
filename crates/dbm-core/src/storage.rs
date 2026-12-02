@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
 use directories::ProjectDirs;
@@ -12,7 +13,9 @@ use crate::models::{
 
 #[derive(Debug, Clone)]
 pub struct LocalStore {
+    #[cfg_attr(not(test), allow(dead_code))]
     path: PathBuf,
+    conn: Arc<Mutex<Connection>>,
 }
 
 impl LocalStore {
@@ -22,32 +25,37 @@ impl LocalStore {
         })?;
         let directory = project_dirs.data_local_dir();
         std::fs::create_dir_all(directory).map_err(|error| AppError::Storage(error.to_string()))?;
-        let store = Self {
-            path: directory.join("dbm.sqlite3"),
-        };
-        store.migrate()?;
-        Ok(store)
+        Self::from_path(directory.join("dbm.sqlite3"))
     }
 
     /// Opens metadata/history in a host-managed sandbox. No passwords are stored.
     /// The host creates and protects the parent directory before calling this.
     pub fn from_path(path: impl AsRef<Path>) -> AppResult<Self> {
+        let path = path.as_ref().to_path_buf();
+        let connection = open_configured(&path)?;
         let store = Self {
-            path: path.as_ref().to_path_buf(),
+            path,
+            conn: Arc::new(Mutex::new(connection)),
         };
         store.migrate()?;
         Ok(store)
     }
 
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
     fn open(&self) -> AppResult<Connection> {
-        Ok(Connection::open(&self.path)?)
+        open_configured(&self.path)
     }
 
     fn migrate(&self) -> AppResult<()> {
-        let connection = self.open()?;
+        let connection = self.lock();
         connection.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             CREATE TABLE IF NOT EXISTS profiles (
+            "CREATE TABLE IF NOT EXISTS profiles (
                  id TEXT PRIMARY KEY NOT NULL,
                  name TEXT NOT NULL,
                  color TEXT,
@@ -93,8 +101,8 @@ impl LocalStore {
     }
 
     pub fn list_profiles(&self) -> AppResult<Vec<ConnectionProfile>> {
-        let connection = self.open()?;
-        let mut statement = connection.prepare(
+        let connection = self.lock();
+        let mut statement = connection.prepare_cached(
             "SELECT id, name, color, engine, host, port, username, default_database,
                     tls_mode, ca_cert_path, ssh_json, read_only, created_at, updated_at, open_on_startup
              FROM profiles ORDER BY name COLLATE NOCASE, id",
@@ -104,8 +112,8 @@ impl LocalStore {
     }
 
     pub fn get_profile(&self, id: Uuid) -> AppResult<Option<ConnectionProfile>> {
-        let connection = self.open()?;
-        let mut statement = connection.prepare(
+        let connection = self.lock();
+        let mut statement = connection.prepare_cached(
             "SELECT id, name, color, engine, host, port, username, default_database,
                     tls_mode, ca_cert_path, ssh_json, read_only, created_at, updated_at, open_on_startup
              FROM profiles WHERE id = ?1",
@@ -118,10 +126,14 @@ impl LocalStore {
 
     pub fn save_profile(&self, input: &SaveProfileInput) -> AppResult<ConnectionProfile> {
         let id = input.id.unwrap_or_else(Uuid::new_v4);
+        let id_str = id.to_string();
         let now = Utc::now();
-        let created_at = self
-            .get_profile(id)?
-            .map_or(now, |profile| profile.created_at);
+        let connection = self.lock();
+        let created_at = connection
+            .prepare_cached("SELECT created_at FROM profiles WHERE id = ?1")?
+            .query_row([&id_str], |row| parse_datetime(row.get::<_, String>(0)?))
+            .optional()?
+            .unwrap_or(now);
         let profile = ConnectionProfile {
             id,
             name: input.name.trim().to_owned(),
@@ -147,8 +159,7 @@ impl LocalStore {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|error| AppError::Storage(error.to_string()))?;
-        let connection = self.open()?;
-        connection.execute(
+        let mut statement = connection.prepare_cached(
             "INSERT INTO profiles (
                 id, name, color, engine, host, port, username, default_database, tls_mode,
                 ca_cert_path, ssh_json, read_only, created_at, updated_at, open_on_startup
@@ -167,34 +178,35 @@ impl LocalStore {
                 read_only = excluded.read_only,
                 open_on_startup = excluded.open_on_startup,
                 updated_at = excluded.updated_at",
-            params![
-                profile.id.to_string(),
-                profile.name,
-                profile.color,
-                engine_to_string(&profile.engine),
-                profile.host,
-                i64::from(profile.port),
-                profile.username,
-                profile.default_database,
-                tls_mode_to_string(&profile.tls_mode),
-                profile.ca_cert_path,
-                ssh_json,
-                i64::from(u8::from(profile.read_only)),
-                profile.created_at.to_rfc3339(),
-                profile.updated_at.to_rfc3339(),
-                profile.open_on_startup,
-            ],
         )?;
+        statement.execute(params![
+            id_str,
+            profile.name,
+            profile.color,
+            engine_to_string(&profile.engine),
+            profile.host,
+            i64::from(profile.port),
+            profile.username,
+            profile.default_database,
+            tls_mode_to_string(&profile.tls_mode),
+            profile.ca_cert_path,
+            ssh_json,
+            i64::from(u8::from(profile.read_only)),
+            profile.created_at.to_rfc3339(),
+            profile.updated_at.to_rfc3339(),
+            profile.open_on_startup,
+        ])?;
         Ok(profile)
     }
 
     /// The database selected in the sidebar becomes the next connection target.
     pub fn remember_database(&self, id: Uuid, database: &str) -> AppResult<()> {
-        let connection = self.open()?;
-        let updated = connection.execute(
+        let connection = self.lock();
+        let mut statement = connection.prepare_cached(
             "UPDATE profiles SET default_database = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id.to_string(), database, Utc::now().to_rfc3339()],
         )?;
+        let updated =
+            statement.execute(params![id.to_string(), database, Utc::now().to_rfc3339()])?;
         if updated == 0 {
             return Err(AppError::ProfileNotFound);
         }
@@ -202,42 +214,49 @@ impl LocalStore {
     }
 
     pub fn delete_profile(&self, id: Uuid) -> AppResult<()> {
-        let connection = self.open()?;
-        connection.execute("DELETE FROM profiles WHERE id = ?1", [id.to_string()])?;
-        connection.execute(
-            "DELETE FROM query_history WHERE profile_id = ?1",
-            [id.to_string()],
-        )?;
+        let id_str = id.to_string();
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        transaction
+            .prepare_cached("DELETE FROM profiles WHERE id = ?1")?
+            .execute([&id_str])?;
+        transaction
+            .prepare_cached("DELETE FROM query_history WHERE profile_id = ?1")?
+            .execute([&id_str])?;
+        transaction.commit()?;
         Ok(())
     }
 
     /// Adds an entry and trims the profile to its newest 500 in one transaction,
     /// so a run costs one commit and a failed trim leaves history unchanged.
     pub fn add_history(&self, entry: &QueryHistoryEntry) -> AppResult<()> {
-        let mut connection = self.open()?;
+        let profile_id = entry.profile_id.to_string();
+        let mut connection = self.lock();
         let transaction = connection.transaction()?;
-        transaction.execute(
-            "INSERT INTO query_history (
-                id, profile_id, database_name, sql, executed_at, duration_ms, success
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
+        transaction
+            .prepare_cached(
+                "INSERT INTO query_history (
+                    id, profile_id, database_name, sql, executed_at, duration_ms, success
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?
+            .execute(params![
                 entry.id.to_string(),
-                entry.profile_id.to_string(),
+                &profile_id,
                 entry.database,
                 entry.sql,
                 entry.executed_at.to_rfc3339(),
                 i64::try_from(entry.duration_ms).unwrap_or(i64::MAX),
                 i64::from(u8::from(entry.success)),
-            ],
-        )?;
-        transaction.execute(
-            "DELETE FROM query_history
-             WHERE profile_id = ?1 AND id NOT IN (
-                 SELECT id FROM query_history
-                 WHERE profile_id = ?1 ORDER BY executed_at DESC LIMIT 500
-             )",
-            [entry.profile_id.to_string()],
-        )?;
+            ])?;
+        transaction
+            .prepare_cached(
+                "DELETE FROM query_history
+                 WHERE profile_id = ?1 AND id NOT IN (
+                     SELECT id FROM query_history
+                     WHERE profile_id = ?1 ORDER BY executed_at DESC LIMIT 500
+                 )",
+            )?
+            .execute([&profile_id])?;
         transaction.commit()?;
         Ok(())
     }
@@ -248,8 +267,8 @@ impl LocalStore {
         database: &str,
         limit: u32,
     ) -> AppResult<Vec<QueryHistoryEntry>> {
-        let connection = self.open()?;
-        let mut statement = connection.prepare(
+        let connection = self.lock();
+        let mut statement = connection.prepare_cached(
             "SELECT id, profile_id, database_name, sql, executed_at, duration_ms, success
              FROM query_history WHERE profile_id = ?1 AND database_name = ?2
              ORDER BY executed_at DESC LIMIT ?3",
@@ -260,6 +279,17 @@ impl LocalStore {
         )?;
         rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
     }
+}
+
+fn open_configured(path: &Path) -> AppResult<Connection> {
+    let connection = Connection::open(path)?;
+    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    connection.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;",
+    )?;
+    Ok(connection)
 }
 
 fn profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionProfile> {
@@ -382,7 +412,8 @@ mod tests {
     use super::*;
     #[test]
     fn profile_round_trip() {
-        let path = std::env::temp_dir().join(format!("dbm-test-{}.sqlite3", Uuid::new_v4()));
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("state.sqlite3");
         let store = LocalStore::from_path(&path).expect("store");
         let input = SaveProfileInput {
             id: None,
@@ -468,12 +499,13 @@ mod tests {
                 .unwrap()
                 .open_on_startup
         );
-        std::fs::remove_file(path).expect("remove temp db");
+        drop((migrated, reopened, store));
     }
 
     #[test]
     fn mysql_profiles_round_trip_and_legacy_rows_default_to_postgres() {
-        let path = std::env::temp_dir().join(format!("dbm-test-{}.sqlite3", Uuid::new_v4()));
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("state.sqlite3");
         let store = LocalStore::from_path(&path).expect("store");
         let mysql = store
             .save_profile(&SaveProfileInput {
@@ -523,12 +555,13 @@ mod tests {
                 .any(|profile| profile.name == "Legacy"
                     && profile.engine == DatabaseEngine::Postgres)
         );
-        std::fs::remove_file(path).expect("remove temp db");
+        drop(store);
     }
 
     #[test]
     fn redis_profiles_round_trip_and_allow_empty_username() {
-        let path = std::env::temp_dir().join(format!("dbm-test-{}.sqlite3", Uuid::new_v4()));
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("state.sqlite3");
         let store = LocalStore::from_path(&path).expect("store");
         let redis = store
             .save_profile(&SaveProfileInput {
@@ -559,12 +592,13 @@ mod tests {
                 .engine,
             DatabaseEngine::Redis
         );
-        std::fs::remove_file(path).expect("remove temp db");
+        drop(store);
     }
 
     #[test]
     fn query_history_is_scoped_to_database() {
-        let path = std::env::temp_dir().join(format!("dbm-test-{}.sqlite3", Uuid::new_v4()));
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("state.sqlite3");
         let store = LocalStore::from_path(&path).expect("store");
         let profile_id = Uuid::new_v4();
         let postgres_entry = QueryHistoryEntry {
@@ -602,7 +636,7 @@ mod tests {
             .expect("list analytics");
         assert_eq!(analytics_history.len(), 1);
         assert_eq!(analytics_history[0].id, analytics_entry.id);
-        std::fs::remove_file(path).expect("remove temp db");
+        drop(store);
     }
 
     #[test]

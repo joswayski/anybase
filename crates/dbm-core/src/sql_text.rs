@@ -339,16 +339,30 @@ fn line_ranges(text: &str) -> Vec<Range> {
 }
 
 fn dollar_quote_delimiter(text: &str, start: usize) -> Option<&str> {
-    let end = start + 1 + text[start + 1..].find('$')?;
-    let tag = &text[start + 1..end];
     // PostgreSQL tags are identifier-like: letters, `_`, or any non-ASCII
-    // character, then also digits.
-    let valid = tag.is_empty()
-        || (tag.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii())
-            && tag
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()));
-    valid.then_some(&text[start..=end])
+    // character, then also digits. UTF-8 continuation and lead bytes are all
+    // non-ASCII, so scanning bytes stops immediately on `$1` or `$ ` instead
+    // of scanning the rest of the document.
+    let bytes = text.as_bytes();
+    let mut index = start + 1;
+    let first = *bytes.get(index)?;
+    if first == b'$' {
+        return Some(&text[start..=index]);
+    }
+    if !(first.is_ascii_alphabetic() || first == b'_' || !first.is_ascii()) {
+        return None;
+    }
+    index += 1;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'$' {
+            return Some(&text[start..=index]);
+        }
+        if !(byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii()) {
+            return None;
+        }
+        index += 1;
+    }
+    None
 }
 
 fn trim_range(text: &str, range: Range) -> Option<Range> {
@@ -1027,8 +1041,10 @@ pub fn highlight(engine: DatabaseEngine, text: &str) -> Vec<Token> {
                 .find("*/")
                 .map_or(text.len(), |end| index + end + 4);
             push(&mut tokens, index, TokenKind::Comment);
-        } else if !redis && character == b'$' && dollar_quote_delimiter(text, index).is_some() {
-            let delimiter = dollar_quote_delimiter(text, index).unwrap_or("$$");
+        } else if !redis
+            && character == b'$'
+            && let Some(delimiter) = dollar_quote_delimiter(text, index)
+        {
             let body = index + delimiter.len();
             index = text[body..]
                 .find(delimiter)
@@ -1064,11 +1080,10 @@ pub fn highlight(engine: DatabaseEngine, text: &str) -> Vec<Token> {
             {
                 index += 1;
             }
-            let word = text[start..index].to_ascii_lowercase();
             let keyword = if redis {
                 line_start
             } else {
-                SQL_KEYWORDS.binary_search(&word.as_str()).is_ok()
+                is_sql_keyword(&bytes[start..index])
             };
             if keyword {
                 push(&mut tokens, index, TokenKind::Keyword);
@@ -1084,6 +1099,18 @@ pub fn highlight(engine: DatabaseEngine, text: &str) -> Vec<Token> {
         line_start = false;
     }
     tokens
+}
+
+fn is_sql_keyword(word: &[u8]) -> bool {
+    let mut lower = [0u8; 32];
+    if word.len() > lower.len() {
+        return false;
+    }
+    for (dst, &src) in lower.iter_mut().zip(word) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&lower[..word.len()])
+        .is_ok_and(|candidate| SQL_KEYWORDS.binary_search(&candidate).is_ok())
 }
 
 /// Keeps nodes whose name contains `query` (case-insensitive) plus the
@@ -1114,6 +1141,9 @@ pub fn filter_schema_nodes(nodes: &[SchemaNode], query: &str) -> Vec<SchemaNode>
 /// Converts a UTF-16 code unit offset (as `NSString`/`NSRange` use) to a
 /// byte offset, snapping to the enclosing character.
 pub fn utf16_to_byte(text: &str, offset: usize) -> usize {
+    if text.is_ascii() {
+        return offset.min(text.len());
+    }
     let mut units = 0;
     for (byte, character) in text.char_indices() {
         if units >= offset {
@@ -1129,9 +1159,12 @@ pub fn utf16_to_byte(text: &str, offset: usize) -> usize {
 
 /// Converts a byte offset to UTF-16 code units.
 pub fn byte_to_utf16(text: &str, offset: usize) -> usize {
-    text[..floor_char_boundary(text, offset)]
-        .encode_utf16()
-        .count()
+    let slice = &text[..floor_char_boundary(text, offset)];
+    if slice.is_ascii() {
+        slice.len()
+    } else {
+        slice.encode_utf16().count()
+    }
 }
 
 /// Converts byte offsets to UTF-16 code units for callers that ask in
@@ -1159,7 +1192,12 @@ impl<'a> Utf16Offsets<'a> {
         if offset < self.byte {
             return byte_to_utf16(self.text, offset);
         }
-        self.units += self.text[self.byte..offset].encode_utf16().count();
+        let slice = &self.text[self.byte..offset];
+        self.units += if slice.is_ascii() {
+            slice.len()
+        } else {
+            slice.encode_utf16().count()
+        };
         self.byte = offset;
         self.units
     }
@@ -1190,20 +1228,18 @@ pub fn describe_schema_refresh(
     objects(next, &mut after);
     before.sort();
     after.sort();
-    let keys = |list: &[(String, String)]| {
-        list.iter()
-            .map(|(key, _)| key.clone())
-            .collect::<std::collections::HashSet<_>>()
-    };
+    fn keys(list: &[(String, String)]) -> std::collections::HashSet<&str> {
+        list.iter().map(|(key, _)| key.as_str()).collect()
+    }
     let (before_keys, after_keys) = (keys(&before), keys(&after));
     let added: Vec<&str> = after
         .iter()
-        .filter(|(k, _)| !before_keys.contains(k))
+        .filter(|(k, _)| !before_keys.contains(k.as_str()))
         .map(|(_, l)| l.as_str())
         .collect();
     let removed: Vec<&str> = before
         .iter()
-        .filter(|(k, _)| !after_keys.contains(k))
+        .filter(|(k, _)| !after_keys.contains(k.as_str()))
         .map(|(_, l)| l.as_str())
         .collect();
     if added.is_empty() && removed.is_empty() {
@@ -1244,20 +1280,26 @@ pub struct InlineDiff {
 }
 
 pub fn inline_diff(before: &str, after: &str) -> InlineDiff {
-    let old: Vec<char> = before.chars().collect();
-    let new: Vec<char> = after.chars().collect();
-    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    let suffix = old[prefix..]
-        .iter()
-        .rev()
-        .zip(new[prefix..].iter().rev())
+    let prefix_bytes: usize = before
+        .chars()
+        .zip(after.chars())
         .take_while(|(a, b)| a == b)
-        .count();
+        .map(|(c, _)| c.len_utf8())
+        .sum();
+    let before_tail = &before[prefix_bytes..];
+    let after_tail = &after[prefix_bytes..];
+    let suffix_bytes: usize = before_tail
+        .chars()
+        .rev()
+        .zip(after_tail.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum();
     InlineDiff {
-        prefix: old[..prefix].iter().collect(),
-        removed: old[prefix..old.len() - suffix].iter().collect(),
-        added: new[prefix..new.len() - suffix].iter().collect(),
-        suffix: old[old.len() - suffix..].iter().collect(),
+        prefix: before[..prefix_bytes].to_owned(),
+        removed: before_tail[..before_tail.len() - suffix_bytes].to_owned(),
+        added: after_tail[..after_tail.len() - suffix_bytes].to_owned(),
+        suffix: before_tail[before_tail.len() - suffix_bytes..].to_owned(),
     }
 }
 
@@ -1270,32 +1312,83 @@ pub fn display_value(value: &Value) -> String {
     }
 }
 
+fn write_csv_str(out: &mut impl std::io::Write, text: &str) -> std::io::Result<()> {
+    if !text
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'"' | b',' | b'\r' | b'\n'))
+    {
+        return out.write_all(text.as_bytes());
+    }
+    out.write_all(b"\"")?;
+    let mut start = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == b'"' {
+            out.write_all(&text.as_bytes()[start..=index])?;
+            out.write_all(b"\"")?;
+            start = index + 1;
+        }
+    }
+    out.write_all(&text.as_bytes()[start..])?;
+    out.write_all(b"\"")
+}
+
+fn write_csv_value(out: &mut impl std::io::Write, value: &Value) -> std::io::Result<()> {
+    match value {
+        Value::Null => out.write_all(b"NULL"),
+        Value::Bool(true) => out.write_all(b"true"),
+        Value::Bool(false) => out.write_all(b"false"),
+        Value::Number(number) => write!(out, "{number}"),
+        Value::String(text) => write_csv_str(out, text),
+        other => {
+            let text = other.to_string();
+            write_csv_str(out, &text)
+        }
+    }
+}
+
+/// Writes one CSV record without a line terminator directly to `out`,
+/// quoting cells only where needed without intermediate row allocations.
+pub fn write_csv_line<'a>(
+    out: &mut impl std::io::Write,
+    values: impl IntoIterator<Item = &'a Value>,
+) -> std::io::Result<()> {
+    for (index, value) in values.into_iter().enumerate() {
+        if index > 0 {
+            out.write_all(b",")?;
+        }
+        write_csv_value(out, value)?;
+    }
+    Ok(())
+}
+
+/// Writes a CSV header row of plain strings directly to `out`.
+pub fn write_csv_header(out: &mut impl std::io::Write, columns: &[String]) -> std::io::Result<()> {
+    for (index, column) in columns.iter().enumerate() {
+        if index > 0 {
+            out.write_all(b",")?;
+        }
+        write_csv_str(out, column)?;
+    }
+    Ok(())
+}
+
 /// One CSV record without a line terminator, quoted only where needed.
 pub fn csv_line<'a>(values: impl IntoIterator<Item = &'a Value>) -> String {
-    values
-        .into_iter()
-        .map(|value| {
-            let text = display_value(value);
-            if text.contains(['"', ',', '\r', '\n']) {
-                format!("\"{}\"", text.replace('"', "\"\""))
-            } else {
-                text
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(",")
+    let mut out = Vec::new();
+    let _ = write_csv_line(&mut out, values);
+    String::from_utf8(out).expect("CSV output is valid UTF-8")
 }
 
 /// A header plus rows, newline-separated, as the desktop app copies them.
 pub fn csv_document(columns: &[String], rows: &[Vec<Value>]) -> String {
-    let header: Vec<Value> = columns.iter().cloned().map(Value::String).collect();
-    std::iter::once(csv_line(&header))
-        .chain(
-            rows.iter()
-                .map(|row| csv_line(row.iter().take(columns.len()))),
-        )
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = Vec::with_capacity((rows.len() + 1) * columns.len().max(1) * 12);
+    let _ = write_csv_header(&mut out, columns);
+    for row in rows {
+        out.push(b'\n');
+        let _ = write_csv_line(&mut out, row.iter().take(columns.len()));
+    }
+    String::from_utf8(out).expect("CSV output is valid UTF-8")
 }
 
 /// A file name with characters that Windows, macOS, or Linux reject replaced.

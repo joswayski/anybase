@@ -163,12 +163,14 @@ impl MysqlSession {
         let (predicate, params) = build_predicate(&metadata, &request.filters)?;
         let order_by = build_order_by(&metadata, request.order_by.as_ref())?;
         let sql = format!(
-            "SELECT {} FROM {table_name}{predicate}{order_by} LIMIT {} OFFSET {}",
+            "SELECT {} FROM {table_name}{predicate}{order_by} LIMIT ? OFFSET ?",
             selected_columns.join(", "),
-            limit + 1,
-            offset
         );
-        let rows: Vec<Row> = conn.exec(sql, params.clone()).await?;
+        let mut page_params = Vec::with_capacity(params.len() + 2);
+        page_params.extend(params.iter().cloned());
+        page_params.push(Value::UInt(u64::from(limit + 1)));
+        page_params.push(Value::UInt(u64::from(offset)));
+        let rows: Vec<Row> = conn.exec(sql, page_params).await?;
         let has_more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
         let rows = rows
             .into_iter()
@@ -176,17 +178,21 @@ impl MysqlSession {
             .map(json_row)
             .collect::<Vec<_>>();
         let counted = if request.include_total.unwrap_or(true) {
-            // Stop counting just past the limit instead of reading every row.
-            let count_sql = format!(
-                "SELECT COUNT(*) FROM \
-                 (SELECT 1 FROM {table_name}{predicate} LIMIT {}) AS counted",
-                counted_limit + 1
-            );
-            conn.exec_first::<Value, _, _>(count_sql, params)
-                .await
-                .ok()
-                .flatten()
-                .and_then(value_as_u64)
+            if offset == 0 && !has_more {
+                Some(rows.len() as u64)
+            } else {
+                // Stop counting just past the limit instead of reading every row.
+                let count_sql = format!(
+                    "SELECT COUNT(*) FROM \
+                     (SELECT 1 FROM {table_name}{predicate} LIMIT {}) AS counted",
+                    counted_limit + 1
+                );
+                conn.exec_first::<Value, _, _>(count_sql, params)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(value_as_u64)
+            }
         } else {
             None
         };
@@ -880,14 +886,15 @@ fn has_type_name(data_type: &str, names: &[&str]) -> bool {
 }
 
 fn json_row(row: Row) -> Vec<JsonValue> {
-    (0..row.len())
-        .map(|index| {
-            let column = row.columns_ref().get(index);
+    let columns = row.columns();
+    let values = row.unwrap();
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let column = columns.get(index);
             let binary = column.is_some_and(is_binary_column);
             let column_type = column.map(mysql_async::Column::column_type);
-            let Some(value) = row.as_ref(index) else {
-                return JsonValue::Null;
-            };
             match (value, column_type) {
                 // BIT arrives as big-endian bytes; show the number it holds.
                 (Value::Bytes(bytes), Some(ColumnType::MYSQL_TYPE_BIT)) if bytes.len() <= 8 => {
@@ -907,22 +914,27 @@ fn json_row(row: Row) -> Vec<JsonValue> {
                 {
                     JsonValue::String(format!("{year:04}-{month:02}-{day:02} 00:00:00"))
                 }
-                _ => json_cell(value, binary),
+                (value, _) => json_cell_owned(value, binary),
             }
         })
         .collect()
 }
 
-fn json_cell(value: &Value, binary: bool) -> JsonValue {
+fn json_cell_owned(value: Value, binary: bool) -> JsonValue {
     match value {
         // Binary values are shown as text only when they read as text. Control
         // bytes (as in packed UUIDs) and text that would read as a `\x` hex
         // literal are shown in hex, so editing them binds the same bytes back.
-        Value::Bytes(bytes) if binary && !shows_as_text(bytes) => {
-            JsonValue::String(format!("\\x{}", hex_encode(bytes)))
+        Value::Bytes(bytes) if binary && !shows_as_text(&bytes) => {
+            JsonValue::String(hex_prefixed(&bytes))
         }
-        value => value_from_mysql(value),
+        value => value_from_mysql_owned(value),
     }
+}
+
+#[cfg(test)]
+fn json_cell(value: &Value, binary: bool) -> JsonValue {
+    json_cell_owned(value.clone(), binary)
 }
 
 /// BINARY, VARBINARY, and BLOB result columns: string types in the binary
@@ -944,51 +956,59 @@ fn is_binary_column(column: &mysql_async::Column) -> bool {
 
 fn shows_as_text(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok_and(|text| {
-        decode_hex_literal(text).is_none()
+        !is_hex_literal(text)
             && !text
                 .chars()
                 .any(|character| character.is_control() && !matches!(character, '\t' | '\n' | '\r'))
     })
 }
 
+fn is_hex_literal(text: &str) -> bool {
+    let Some(digits) = text.strip_prefix("\\x") else {
+        return false;
+    };
+    let bytes = digits.as_bytes();
+    bytes.len().is_multiple_of(2) && bytes.iter().all(u8::is_ascii_hexdigit)
+}
+
 /// Decodes the `\x0a1b...` form used to display binary values that are not
 /// UTF-8 text.
 fn decode_hex_literal(text: &str) -> Option<Vec<u8>> {
     let digits = text.strip_prefix("\\x")?.as_bytes();
-    if digits.len() % 2 != 0 {
+    if !digits.len().is_multiple_of(2) {
         return None;
     }
-    digits
-        .chunks(2)
-        .map(|pair| {
-            let high = char::from(pair[0]).to_digit(16)?;
-            let low = char::from(pair[1]).to_digit(16)?;
-            u8::try_from(high * 16 + low).ok()
-        })
-        .collect()
+    let mut out = Vec::with_capacity(digits.len() / 2);
+    for pair in digits.chunks_exact(2) {
+        let high = char::from(pair[0]).to_digit(16)?;
+        let low = char::from(pair[1]).to_digit(16)?;
+        out.push(u8::try_from(high * 16 + low).ok()?);
+    }
+    Some(out)
 }
 
-fn value_from_mysql(value: &Value) -> JsonValue {
+fn value_from_mysql_owned(value: Value) -> JsonValue {
     match value {
         Value::NULL => JsonValue::Null,
-        Value::Bytes(bytes) => String::from_utf8(bytes.clone())
-            .map(JsonValue::String)
-            .unwrap_or_else(|_| JsonValue::String(format!("\\x{}", hex_encode(bytes)))),
-        Value::Int(value) => json_integer(*value),
-        Value::UInt(value) => json_unsigned(*value),
+        Value::Bytes(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => JsonValue::String(text),
+            Err(error) => JsonValue::String(hex_prefixed(error.as_bytes())),
+        },
+        Value::Int(value) => json_integer(value),
+        Value::UInt(value) => json_unsigned(value),
         // Round-trip through the shortest f32 text so 0.1 does not become 0.10000000149.
         Value::Float(value) => {
             serde_json::Number::from_f64(value.to_string().parse().unwrap_or(f64::NAN))
                 .map(JsonValue::Number)
                 .unwrap_or(JsonValue::Null)
         }
-        Value::Double(value) => serde_json::Number::from_f64(*value)
+        Value::Double(value) => serde_json::Number::from_f64(value)
             .map(JsonValue::Number)
             .unwrap_or(JsonValue::Null),
         Value::Date(year, month, day, hour, minute, second, micros) => {
-            if *hour == 0 && *minute == 0 && *second == 0 && *micros == 0 {
+            if hour == 0 && minute == 0 && second == 0 && micros == 0 {
                 JsonValue::String(format!("{year:04}-{month:02}-{day:02}"))
-            } else if *micros == 0 {
+            } else if micros == 0 {
                 JsonValue::String(format!(
                     "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"
                 ))
@@ -1000,9 +1020,9 @@ fn value_from_mysql(value: &Value) -> JsonValue {
         }
         Value::Time(negative, days, hour, minute, second, micros) => {
             // MySQL TIME values span -838:59:59 to 838:59:59; show them in that form.
-            let sign = if *negative { "-" } else { "" };
-            let hours = u64::from(*days) * 24 + u64::from(*hour);
-            if *micros == 0 {
+            let sign = if negative { "-" } else { "" };
+            let hours = u64::from(days) * 24 + u64::from(hour);
+            if micros == 0 {
                 JsonValue::String(format!("{sign}{hours:02}:{minute:02}:{second:02}"))
             } else {
                 JsonValue::String(format!(
@@ -1011,6 +1031,11 @@ fn value_from_mysql(value: &Value) -> JsonValue {
             }
         }
     }
+}
+
+#[cfg(test)]
+fn value_from_mysql(value: &Value) -> JsonValue {
+    value_from_mysql_owned(value.clone())
 }
 
 fn value_as_string(value: Value) -> Option<String> {
@@ -1072,8 +1097,15 @@ fn mysql_type_name(column_type: ColumnType) -> String {
     }
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+fn hex_prefixed(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(2 + bytes.len() * 2);
+    out.push_str("\\x");
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 #[cfg(test)]

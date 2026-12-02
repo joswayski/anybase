@@ -203,8 +203,22 @@ pub fn apply(
         else {
             continue;
         };
-        let bytes = match source {
-            Source::Copy { base } => read_limited(&base_file(base), *size)?,
+        let target = join(&root, path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match source {
+            Source::Copy { base } => {
+                let source_path = base_file(base);
+                if !fs::symlink_metadata(&source_path)?.is_file() {
+                    return Err(error(format!("{} is not a file", source_path.display())));
+                }
+                if *size > MAX_FILE_BYTES {
+                    return Err(error("the file is too large"));
+                }
+                let mut reader = fs::File::open(&source_path)?;
+                stream_verified(&mut reader, &target, *size, sha256, path)?;
+            }
             Source::Patch {
                 base,
                 base_size,
@@ -218,18 +232,17 @@ pub fn apply(
                         "the installed {base} is not the build this patch expects"
                     )));
                 }
-                bspatch(&old, slice(data, *offset, *length)?, *size)?
+                let bytes = bspatch(&old, slice(data, *offset, *length)?, *size)?;
+                if bytes.len() as u64 != *size || hex(&Sha256::digest(&bytes)) != *sha256 {
+                    return Err(error(format!("{path} does not match the release")));
+                }
+                fs::File::create_new(&target)?.write_all(&bytes)?;
             }
-            Source::Full { offset, length } => unxz(slice(data, *offset, *length)?, *size)?,
-        };
-        if bytes.len() as u64 != *size || hex(&Sha256::digest(&bytes)) != *sha256 {
-            return Err(error(format!("{path} does not match the release")));
+            Source::Full { offset, length } => {
+                let mut reader = lzma_rust2::XzReader::new(slice(data, *offset, *length)?, false);
+                stream_verified(&mut reader, &target, *size, sha256, path)?;
+            }
         }
-        let target = join(&root, path);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::File::create_new(&target)?.write_all(&bytes)?;
         set_mode(&target, *mode)?;
     }
     for entry in &header.entries {
@@ -258,6 +271,37 @@ pub fn apply(
             image
         }
     })
+}
+
+fn stream_verified(
+    reader: &mut impl Read,
+    target: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    label: &str,
+) -> io::Result<()> {
+    let mut out = io::BufWriter::with_capacity(64 * 1024, fs::File::create_new(target)?);
+    let mut hasher = Sha256::new();
+    let mut limited = reader.take(expected_size.saturating_add(1));
+    let mut buf = [0u8; 64 * 1024];
+    let mut written = 0u64;
+    loop {
+        let count = limited.read(&mut buf)?;
+        if count == 0 {
+            break;
+        }
+        written = written.saturating_add(count as u64);
+        if written > expected_size {
+            return Err(error(format!("{label} does not match the release")));
+        }
+        hasher.update(&buf[..count]);
+        out.write_all(&buf[..count])?;
+    }
+    out.flush()?;
+    if written != expected_size || hex(&hasher.finalize()) != expected_sha256 {
+        return Err(error(format!("{label} does not match the release")));
+    }
+    Ok(())
 }
 
 fn read_header(patch: &[u8]) -> io::Result<(Header, &[u8])> {
@@ -294,13 +338,15 @@ fn slice(data: &[u8], offset: u64, length: u64) -> io::Result<&[u8]> {
 /// An installed regular file, never a link the old install may hold there,
 /// read up to one byte past `size` so a longer file fails its check.
 fn read_limited(path: &Path, size: u64) -> io::Result<Vec<u8>> {
-    if !fs::symlink_metadata(path)?.is_file() {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
         return Err(error(format!("{} is not a file", path.display())));
     }
     if size > MAX_FILE_BYTES {
         return Err(error("the file is too large"));
     }
-    let mut bytes = Vec::new();
+    let capacity = usize::try_from(meta.len().min(size.saturating_add(1))).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
     fs::File::open(path)?
         .take(size + 1)
         .read_to_end(&mut bytes)?;
@@ -312,7 +358,7 @@ fn read_limited(path: &Path, size: u64) -> io::Result<Vec<u8>> {
 /// each layout has its own shape.
 fn validate(header: &Header) -> io::Result<()> {
     let mut seen = BTreeSet::new();
-    let mut links = Vec::new();
+    let mut link_prefixes = Vec::new();
     for entry in &header.entries {
         let path = entry.path();
         if !safe_path(path) || !seen.insert(path.to_lowercase()) {
@@ -325,7 +371,9 @@ fn validate(header: &Header) -> io::Result<()> {
                 if cfg!(windows) || !link_stays_inside(path, target) {
                     return Err(error(format!("the patch has an unsupported link {path:?}")));
                 }
-                links.push(path.to_lowercase());
+                let mut prefix = path.to_lowercase();
+                prefix.push('/');
+                link_prefixes.push(prefix);
             }
             Entry::File {
                 sha256,
@@ -349,10 +397,7 @@ fn validate(header: &Header) -> io::Result<()> {
     }
     // Nothing may be written beneath a link: links are created last.
     for path in &seen {
-        if links
-            .iter()
-            .any(|link| path.starts_with(&format!("{link}/")))
-        {
+        if link_prefixes.iter().any(|prefix| path.starts_with(prefix)) {
             return Err(error(format!(
                 "the patch writes beneath a link at {path:?}"
             )));
@@ -499,7 +544,21 @@ fn mode_matches(expected: Option<u32>, actual: Option<u32>) -> bool {
 
 /// Every folder, file (hashed) and link under `root`, by `/`-separated path.
 fn walk(root: &Path) -> io::Result<BTreeMap<String, Node>> {
-    fn visit(folder: &Path, prefix: &str, found: &mut BTreeMap<String, Node>) -> io::Result<()> {
+    walk_tree(root, true)
+}
+
+#[cfg(target_os = "linux")]
+fn walk_entries(root: &Path) -> io::Result<BTreeMap<String, Node>> {
+    walk_tree(root, false)
+}
+
+fn walk_tree(root: &Path, hash_files: bool) -> io::Result<BTreeMap<String, Node>> {
+    fn visit(
+        folder: &Path,
+        prefix: &str,
+        hash_files: bool,
+        found: &mut BTreeMap<String, Node>,
+    ) -> io::Result<()> {
         for item in fs::read_dir(folder)? {
             let item = item?;
             let name = item
@@ -521,11 +580,11 @@ fn walk(root: &Path) -> io::Result<BTreeMap<String, Node>> {
                         .to_owned(),
                 }
             } else if metadata.is_dir() {
-                visit(&item.path(), &path, found)?;
+                visit(&item.path(), &path, hash_files, found)?;
                 Node::Dir {
                     mode: unix_mode(&metadata),
                 }
-            } else {
+            } else if hash_files {
                 let mut hasher = Sha256::new();
                 let size = io::copy(&mut fs::File::open(item.path())?, &mut hasher)?;
                 Node::File {
@@ -533,13 +592,19 @@ fn walk(root: &Path) -> io::Result<BTreeMap<String, Node>> {
                     size,
                     sha256: hex(&hasher.finalize()),
                 }
+            } else {
+                Node::File {
+                    mode: unix_mode(&metadata),
+                    size: metadata.len(),
+                    sha256: String::new(),
+                }
             };
             found.insert(path, node);
         }
         Ok(())
     }
     let mut found = BTreeMap::new();
-    visit(root, "", &mut found)?;
+    visit(root, "", hash_files, &mut found)?;
     Ok(found)
 }
 
@@ -579,7 +644,13 @@ fn symlink(_: &str, _: &Path) -> io::Result<()> {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// Decompresses one xz stream, refusing more than `limit` bytes.
@@ -680,6 +751,7 @@ fn encode_zero_runs(diff: &[u8]) -> Vec<u8> {
 }
 
 /// The diff stream [`encode_zero_runs`] wrote, refusing more than `limit` bytes.
+#[cfg(test)]
 fn decode_zero_runs(mut encoded: &[u8], limit: u64) -> io::Result<Vec<u8>> {
     let invalid = || error("the file patch is invalid");
     let mut diff = Vec::new();
@@ -696,6 +768,88 @@ fn decode_zero_runs(mut encoded: &[u8], limit: u64) -> io::Result<Vec<u8>> {
         diff.resize(diff.len() + zeros as usize, 0);
     }
     Ok(diff)
+}
+
+/// Streams a zero-run-encoded diff slice without expanding megabytes of zero
+/// runs into memory, copying unchanged runs directly from `old`.
+struct DiffCursor<'a> {
+    encoded: &'a [u8],
+    literal: &'a [u8],
+    zeros: u64,
+    decoded: u64,
+    limit: u64,
+}
+
+impl<'a> DiffCursor<'a> {
+    fn new(encoded: &'a [u8], limit: u64) -> Self {
+        Self {
+            encoded,
+            literal: &[],
+            zeros: 0,
+            decoded: 0,
+            limit,
+        }
+    }
+
+    fn refill(&mut self) -> io::Result<bool> {
+        let invalid = || error("the file patch does not fit the installed file");
+        while self.literal.is_empty() && self.zeros == 0 {
+            if self.encoded.is_empty() {
+                return Ok(false);
+            }
+            let literal_len = usize::try_from(take_varint(&mut self.encoded).ok_or_else(invalid)?)
+                .map_err(|_| invalid())?;
+            let bytes = self.encoded.get(..literal_len).ok_or_else(invalid)?;
+            self.encoded = &self.encoded[literal_len..];
+            let zeros = take_varint(&mut self.encoded).ok_or_else(invalid)?;
+            self.decoded = self
+                .decoded
+                .saturating_add(literal_len as u64)
+                .saturating_add(zeros);
+            if self.decoded > self.limit {
+                return Err(invalid());
+            }
+            self.literal = bytes;
+            self.zeros = zeros;
+        }
+        Ok(true)
+    }
+
+    fn apply_add(&mut self, mut old: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        let invalid = || error("the file patch does not fit the installed file");
+        while !old.is_empty() {
+            if !self.literal.is_empty() {
+                let take = self.literal.len().min(old.len());
+                out.extend(
+                    old[..take]
+                        .iter()
+                        .zip(&self.literal[..take])
+                        .map(|(o, d)| o.wrapping_add(*d)),
+                );
+                self.literal = &self.literal[take..];
+                old = &old[take..];
+            } else if self.zeros > 0 {
+                let take = usize::try_from(self.zeros)
+                    .unwrap_or(usize::MAX)
+                    .min(old.len());
+                out.extend_from_slice(&old[..take]);
+                self.zeros -= take as u64;
+                old = &old[take..];
+            } else if !self.refill()? {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_tail(&mut self) -> io::Result<()> {
+        while !self.encoded.is_empty() {
+            self.literal = &[];
+            self.zeros = 0;
+            self.refill()?;
+        }
+        Ok(())
+    }
 }
 
 fn put_varint(out: &mut Vec<u8>, mut value: u64) {
@@ -742,9 +896,9 @@ fn bspatch(old: &[u8], patch: &[u8], size: u64) -> io::Result<Vec<u8>> {
     }
     let control = rest.get(..lengths[0]).ok_or_else(invalid)?;
     let rest = &rest[lengths[0]..];
-    let diff = decode_zero_runs(rest.get(..lengths[1]).ok_or_else(invalid)?, size)?;
+    let mut diff = DiffCursor::new(rest.get(..lengths[1]).ok_or_else(invalid)?, size);
     let extra = rest.get(lengths[1]..).ok_or_else(invalid)?;
-    if extra.len() != lengths[2] || control.len() % 24 != 0 {
+    if extra.len() != lengths[2] || !control.len().is_multiple_of(24) {
         return Err(invalid());
     }
     let number = |bytes: &[u8]| -> i64 {
@@ -757,7 +911,7 @@ fn bspatch(old: &[u8], patch: &[u8], size: u64) -> io::Result<Vec<u8>> {
         }
     };
     let mut new = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-    let (mut old_at, mut diff_at, mut extra_at) = (0i64, 0usize, 0usize);
+    let (mut old_at, mut extra_at) = (0i64, 0usize);
     for triple in control.chunks_exact(24) {
         let add = usize::try_from(number(&triple[..8])).map_err(|_| invalid())?;
         let copy = usize::try_from(number(&triple[8..16])).map_err(|_| invalid())?;
@@ -769,21 +923,15 @@ fn bspatch(old: &[u8], patch: &[u8], size: u64) -> io::Result<Vec<u8>> {
         let old_bytes = old
             .get(start..start.saturating_add(add))
             .ok_or_else(invalid)?;
-        let diff_bytes = diff.get(diff_at..diff_at + add).ok_or_else(invalid)?;
-        new.extend(
-            old_bytes
-                .iter()
-                .zip(diff_bytes)
-                .map(|(o, d)| o.wrapping_add(*d)),
-        );
+        diff.apply_add(old_bytes, &mut new)?;
         new.extend_from_slice(extra.get(extra_at..extra_at + copy).ok_or_else(invalid)?);
-        diff_at += add;
         extra_at += copy;
         old_at = old_at
             .checked_add(add as i64)
             .and_then(|at| at.checked_add(seek))
             .ok_or_else(invalid)?;
     }
+    diff.validate_tail()?;
     Ok(new)
 }
 
@@ -899,7 +1047,7 @@ mod appimage {
     pub fn pack(source: &Path, image: &Path) -> io::Result<()> {
         let runtime = fs::read(source.join(RUNTIME))?;
         let root = source.join(ROOT);
-        let tree = walk(&root)?;
+        let tree = walk_entries(&root)?;
         let header = |mode: Option<u32>, fallback: u32| {
             let mode = u16::try_from(mode.unwrap_or(fallback) & 0o777).unwrap_or(0o755);
             NodeHeader::new(mode, 0, 0, 0)
@@ -921,12 +1069,13 @@ mod appimage {
             }
             .map_err(squashfs_error)?;
         }
-        let mut output = fs::File::create(image)?;
+        let mut output = io::BufWriter::with_capacity(64 * 1024, fs::File::create(image)?);
         output.write_all(&runtime)?;
         squashfs
             .write_with_offset(&mut output, runtime.len() as u64)
             .map_err(squashfs_error)?;
-        output.sync_all()?;
+        output.flush()?;
+        output.into_inner().map_err(io::Error::from)?.sync_all()?;
         set_mode(image, Some(0o755))
     }
 }

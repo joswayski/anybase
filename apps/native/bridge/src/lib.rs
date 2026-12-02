@@ -25,14 +25,14 @@ use dbm_core::{
     },
     session::DbSession,
     sql_text::{
-        Utf16Offsets, byte_to_utf16, completions, csv_document, describe_schema_refresh,
-        execution_target, highlight, inline_diff, requires_confirmation, resolve_full_table_select,
-        utf16_to_byte,
+        ExecutionKind, TokenKind, Utf16Offsets, byte_to_utf16, completions, csv_document,
+        describe_schema_refresh, execution_target, highlight, inline_diff, requires_confirmation,
+        resolve_full_table_select, utf16_to_byte,
     },
     state::AppState,
 };
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 const MAX_REQUEST_BYTES: usize = 1_048_576;
@@ -40,6 +40,54 @@ const MAX_REQUEST_BYTES: usize = 1_048_576;
 /// whole schema tree or script (`SELECT *` resolution, highlighting), so they
 /// accept far more.
 const MAX_HELPER_REQUEST_BYTES: usize = 256 * 1_048_576;
+
+#[derive(Serialize)]
+struct OkEnvelope<T> {
+    ok: bool,
+    value: T,
+}
+
+#[derive(Serialize)]
+struct ErrorEnvelope<'a> {
+    ok: bool,
+    error: &'a str,
+}
+
+#[derive(Serialize)]
+struct ExportedRows {
+    rows: u64,
+}
+
+#[derive(Serialize)]
+struct Utf16ExecutionTarget {
+    from: usize,
+    to: usize,
+    sql: String,
+    kind: ExecutionKind,
+}
+
+#[derive(Serialize)]
+struct ResolvedTable {
+    schema: String,
+    table: String,
+}
+
+#[derive(Serialize)]
+struct Utf16Token {
+    from: usize,
+    to: usize,
+    kind: TokenKind,
+}
+
+#[derive(Serialize)]
+struct SchemaRefreshSummary {
+    changed: bool,
+    message: String,
+}
+
+fn ok_json<T: Serialize>(value: T) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(&OkEnvelope { ok: true, value }).map_err(message)
+}
 
 /// Rows written so far by each running export, keyed by destination path,
 /// so a host can show progress through the session-free helper call while
@@ -62,7 +110,7 @@ async fn export_with_progress<F, Fut, E>(
     columns: &[String],
     request: &TablePageRequest,
     mut load: F,
-) -> Result<Value, String>
+) -> Result<Vec<u8>, String>
 where
     F: FnMut(TablePageRequest) -> Fut,
     Fut: std::future::Future<Output = Result<dbm_core::models::TablePage, E>>,
@@ -76,7 +124,7 @@ where
     })
     .await;
     set_export_progress(path, None);
-    Ok(json!({ "rows": result? }))
+    ok_json(ExportedRows { rows: result? })
 }
 
 #[derive(Deserialize)]
@@ -214,21 +262,17 @@ enum Request {
 enum Backend {
     Live(AppState),
     Mobile(AppState),
-    Demo(DemoStore),
-}
-
-struct Inner {
-    runtime: tokio::runtime::Runtime,
-    backend: Backend,
+    Demo(Mutex<DemoStore>),
 }
 
 /// Opaque session type. Its contents are private to Rust.
 pub struct DbmBridgeSession {
-    inner: Mutex<Inner>,
+    runtime: tokio::runtime::Runtime,
+    backend: Backend,
 }
 
 /// Keep mobile capabilities in the core boundary, not just hidden UI controls.
-async fn dispatch_mobile(state: &AppState, request: Request) -> Result<Value, String> {
+async fn dispatch_mobile(state: &AppState, request: Request) -> Result<Vec<u8>, String> {
     match &request {
         Request::SaveProfile { input } | Request::TestProfile { input } => {
             if !input.read_only || input.tls_mode != TlsMode::Required || input.ssh.is_some() {
@@ -247,7 +291,7 @@ async fn dispatch_mobile(state: &AppState, request: Request) -> Result<Value, St
                 .credentials
                 .delete_password(*profile_id)
                 .map_err(message)?;
-            return Ok(Value::Null);
+            return ok_json(Value::Null);
         }
         Request::ListProfiles {}
         | Request::DeleteProfile { .. }
@@ -288,23 +332,21 @@ fn clamp_mobile_request(request: Request) -> Request {
     }
 }
 
-async fn dispatch(state: &AppState, request: Request) -> Result<Value, String> {
+async fn dispatch(state: &AppState, request: Request) -> Result<Vec<u8>, String> {
     match request {
         Request::ConnectionUrl {
             input,
             include_password,
-        } => Ok(Value::String(
+        } => ok_json(
             state
                 .connection_url(&input, include_password)
                 .map_err(message)?,
-        )),
-        Request::ListProfiles {} => {
-            serde_json::to_value(state.profile_summaries().map_err(message)?)
-        }
+        ),
+        Request::ListProfiles {} => ok_json(state.profile_summaries().map_err(message)?),
         Request::SaveProfile { input } => {
             let profile = state.save_profile(input).map_err(message)?;
             state.disconnect(profile.id).await;
-            serde_json::to_value(profile)
+            ok_json(profile)
         }
         Request::TestProfile { input } => {
             let profile = profile_from_input(&input).map_err(message)?;
@@ -321,7 +363,7 @@ async fn dispatch(state: &AppState, request: Request) -> Result<Value, String> {
                 .await
                 .map_err(message)?;
             session.close().await;
-            Ok(Value::Null)
+            ok_json(Value::Null)
         }
         Request::DeleteProfile { profile_id } => {
             state.disconnect(profile_id).await;
@@ -330,13 +372,13 @@ async fn dispatch(state: &AppState, request: Request) -> Result<Value, String> {
                 .delete_password(profile_id)
                 .map_err(message)?;
             state.store.delete_profile(profile_id).map_err(message)?;
-            Ok(Value::Null)
+            ok_json(Value::Null)
         }
         Request::Connect { profile_id } => {
             let profile = state.profile(profile_id).map_err(message)?;
             let session = state.connect(profile.clone()).await.map_err(message)?;
             let databases = session.list_databases().await.map_err(message)?;
-            serde_json::to_value(WorkspaceInfo { profile, databases })
+            ok_json(WorkspaceInfo { profile, databases })
         }
         Request::ConnectDatabase {
             profile_id,
@@ -348,13 +390,13 @@ async fn dispatch(state: &AppState, request: Request) -> Result<Value, String> {
                 .map_err(message)?;
             let profile = session.profile().clone();
             let databases = session.list_databases().await.map_err(message)?;
-            serde_json::to_value(WorkspaceInfo { profile, databases })
+            ok_json(WorkspaceInfo { profile, databases })
         }
         Request::Disconnect { profile_id } => {
             state.disconnect(profile_id).await;
-            Ok(Value::Null)
+            ok_json(Value::Null)
         }
-        Request::ListDatabases { profile_id } => serde_json::to_value(
+        Request::ListDatabases { profile_id } => ok_json(
             state
                 .with_session_retry(profile_id, |session| async move {
                     session.list_databases().await
@@ -362,7 +404,7 @@ async fn dispatch(state: &AppState, request: Request) -> Result<Value, String> {
                 .await
                 .map_err(message)?,
         ),
-        Request::LoadSchemaTree { profile_id } => serde_json::to_value(
+        Request::LoadSchemaTree { profile_id } => ok_json(
             state
                 .with_session_retry(
                     profile_id,
@@ -371,7 +413,7 @@ async fn dispatch(state: &AppState, request: Request) -> Result<Value, String> {
                 .await
                 .map_err(message)?,
         ),
-        Request::LoadTablePage { request } => serde_json::to_value(
+        Request::LoadTablePage { request } => ok_json(
             state
                 .with_session_retry(request.profile_id, |session| {
                     let request = &request;
@@ -382,20 +424,20 @@ async fn dispatch(state: &AppState, request: Request) -> Result<Value, String> {
         ),
         Request::Query { mut request } => {
             request.max_rows = Some(request.max_rows.unwrap_or(10_000).clamp(1, 10_000));
-            serde_json::to_value(state.run_query(request).await.map_err(message)?)
+            ok_json(state.run_query(request).await.map_err(message)?)
         }
         Request::ListQueryHistory {
             profile_id,
             database,
             limit,
-        } => serde_json::to_value(
+        } => ok_json(
             state
                 .store
                 .list_history(profile_id, &database, limit.unwrap_or(100).clamp(1, 500))
                 .map_err(message)?,
         ),
         Request::ApplyTableMutations { batch } => {
-            serde_json::to_value(state.apply_mutations(&batch).await.map_err(message)?)
+            ok_json(state.apply_mutations(&batch).await.map_err(message)?)
         }
         Request::ExportCsv {
             request,
@@ -413,15 +455,14 @@ async fn dispatch(state: &AppState, request: Request) -> Result<Value, String> {
             )
             .await;
             set_export_progress(&path, None);
-            return Ok(json!({ "rows": result? }));
+            ok_json(ExportedRows { rows: result? })
         }
-        helper => return helper_value(helper),
+        helper => helper_value(helper),
     }
-    .map_err(message)
 }
 
 /// Editor and grid helpers that touch no database, for live and demo sessions.
-fn helper_value(request: Request) -> Result<Value, String> {
+fn helper_value(request: Request) -> Result<Vec<u8>, String> {
     match request {
         Request::ExecutionTarget {
             engine,
@@ -431,87 +472,81 @@ fn helper_value(request: Request) -> Result<Value, String> {
         } => {
             let from = utf16_to_byte(&text, selection_from);
             let to = utf16_to_byte(&text, selection_to);
-            Ok(
-                execution_target(engine, &text, from, to).map_or(Value::Null, |target| {
-                    json!({
-                        "from": byte_to_utf16(&text, target.from),
-                        "to": byte_to_utf16(&text, target.to),
-                        "sql": target.sql,
-                        "kind": target.kind,
-                    })
-                }),
-            )
+            let target =
+                execution_target(engine, &text, from, to).map(|target| Utf16ExecutionTarget {
+                    from: byte_to_utf16(&text, target.from),
+                    to: byte_to_utf16(&text, target.to),
+                    sql: target.sql,
+                    kind: target.kind,
+                });
+            ok_json(target)
         }
         Request::RequiresConfirmation { engine, text } => {
-            Ok(Value::Bool(requires_confirmation(engine, &text)))
+            ok_json(requires_confirmation(engine, &text))
         }
         Request::ResolveFullTableSelect { text, tree } => {
-            Ok(resolve_full_table_select(&text, &tree).map_or(
-                Value::Null,
-                |(schema, table)| json!({ "schema": schema, "table": table }),
-            ))
+            let resolved = resolve_full_table_select(&text, &tree)
+                .map(|(schema, table)| ResolvedTable { schema, table });
+            ok_json(resolved)
         }
         Request::Highlight { engine, text } => {
             // Tokens come back in order, so each offset is counted on from the
             // previous one. Counting each from the start of the text made a
             // long script quadratic on every keystroke.
             let mut utf16 = Utf16Offsets::new(&text);
-            Ok(Value::Array(
-                highlight(engine, &text)
-                    .into_iter()
-                    .map(|token| {
-                        let from = utf16.at(token.from);
-                        let to = utf16.at(token.to);
-                        json!({ "from": from, "to": to, "kind": token.kind })
-                    })
-                    .collect(),
-            ))
+            let tokens: Vec<Utf16Token> = highlight(engine, &text)
+                .into_iter()
+                .map(|token| Utf16Token {
+                    from: utf16.at(token.from),
+                    to: utf16.at(token.to),
+                    kind: token.kind,
+                })
+                .collect();
+            ok_json(tokens)
         }
         Request::ParseCell {
             text,
             column,
             original,
-        } => Ok(parse_cell_input(&text, &column, &original)),
-        Request::EditableText { value } => Ok(Value::String(editable_text(&value))),
-        Request::Csv { columns, rows } => Ok(Value::String(csv_document(&columns, &rows))),
-        Request::ParseConnectionUrl { url } => serde_json::to_value(parse_connection_url(&url)?),
+        } => ok_json(parse_cell_input(&text, &column, &original)),
+        Request::EditableText { value } => ok_json(editable_text(&value)),
+        Request::Csv { columns, rows } => ok_json(csv_document(&columns, &rows)),
+        Request::ParseConnectionUrl { url } => ok_json(parse_connection_url(&url)?),
         Request::FormatConnectionUrl {
             input,
             show_password,
-        } => Ok(Value::String(
-            dbm_core::connection_url::display_connection_url(&input, show_password)?,
-        )),
-        Request::ExportProgress { path } => Ok(EXPORT_PROGRESS
-            .lock()
-            .ok()
-            .and_then(|progress| progress.get(&path).copied())
-            .map_or(Value::Null, Value::from)),
-        Request::Completions { engine, prefix } => {
-            serde_json::to_value(completions(engine, &prefix))
-        }
-        Request::InlineDiff { before, after } => serde_json::to_value(inline_diff(&before, &after)),
+        } => ok_json(dbm_core::connection_url::display_connection_url(
+            &input,
+            show_password,
+        )?),
+        Request::ExportProgress { path } => ok_json(
+            EXPORT_PROGRESS
+                .lock()
+                .ok()
+                .and_then(|progress| progress.get(&path).copied()),
+        ),
+        Request::Completions { engine, prefix } => ok_json(completions(engine, &prefix)),
+        Request::InlineDiff { before, after } => ok_json(inline_diff(&before, &after)),
         #[cfg(feature = "desktop-updater")]
-        Request::UpdateCurrent {} => {
-            Ok(dbm_update::current_build().map_or(Value::Null, Value::from))
-        }
+        Request::UpdateCurrent {} => ok_json(dbm_update::current_build()),
         #[cfg(feature = "desktop-updater")]
         Request::UpdateCheck {} => {
             let Some(current) = dbm_update::current_build() else {
-                return Ok(Value::Null);
+                return ok_json(Value::Null);
             };
-            serde_json::to_value(dbm_update::check(current)?)
+            ok_json(dbm_update::check(current)?)
         }
         #[cfg(feature = "desktop-updater")]
         Request::UpdateDownload { update, directory } => {
             let path = dbm_update::download(&update, std::path::Path::new(&directory))?;
-            Ok(Value::String(path.to_string_lossy().into_owned()))
+            ok_json(path.to_string_lossy().into_owned())
         }
         #[cfg(feature = "desktop-updater")]
         Request::WhatsNew { after } => {
             let Some(current) = dbm_update::current_build() else {
-                return Ok(Value::Array(Vec::new()));
+                return ok_json([(); 0]);
             };
-            serde_json::to_value(dbm_update::days(&dbm_update::history()?, after, current))
+            ok_json(dbm_update::days(&dbm_update::history()?, after, current))
         }
         Request::DescribeSchemaRefresh {
             previous,
@@ -519,78 +554,72 @@ fn helper_value(request: Request) -> Result<Value, String> {
             kind,
         } => {
             let (changed, message) = describe_schema_refresh(&previous, &next, &kind);
-            Ok(json!({ "changed": changed, "message": message }))
+            ok_json(SchemaRefreshSummary { changed, message })
         }
-        _ => return Err("unsupported native request".into()),
+        _ => Err("unsupported native request".into()),
     }
-    .map_err(message)
 }
 
 /// Answers from the in-memory fixture. Exports and saves are refused.
-fn dispatch_demo(store: &mut DemoStore, request: Request) -> Result<Value, String> {
+fn dispatch_demo(store: &mut DemoStore, request: Request) -> Result<Vec<u8>, String> {
     match request {
         Request::ConnectionUrl {
             input,
             include_password,
-        } => Ok(Value::String(
-            dbm_core::connection_url::format_connection_url(
-                &input,
-                if include_password {
-                    input.password.as_deref()
-                } else {
-                    None
-                },
-            )?,
-        )),
-        Request::ListProfiles {} => serde_json::to_value(store.profile_summaries()),
-        Request::SaveProfile { input } => {
-            serde_json::to_value(store.save_profile(&input).map_err(message)?)
-        }
+        } => ok_json(dbm_core::connection_url::format_connection_url(
+            &input,
+            if include_password {
+                input.password.as_deref()
+            } else {
+                None
+            },
+        )?),
+        Request::ListProfiles {} => ok_json(store.profile_summaries()),
+        Request::SaveProfile { input } => ok_json(store.save_profile(&input).map_err(message)?),
         Request::DeleteProfile { profile_id } => {
             store.delete_profile(profile_id);
-            Ok(Value::Null)
+            ok_json(Value::Null)
         }
         Request::TestProfile { input } => {
             profile_from_input(&input).map_err(message)?;
-            Ok(Value::Null)
+            ok_json(Value::Null)
         }
         Request::Connect { profile_id } => {
-            serde_json::to_value(store.workspace(profile_id, None).map_err(message)?)
+            ok_json(store.workspace(profile_id, None).map_err(message)?)
         }
         Request::ConnectDatabase {
             profile_id,
             database,
-        } => serde_json::to_value(
+        } => ok_json(
             store
                 .workspace(profile_id, Some(&database))
                 .map_err(message)?,
         ),
-        Request::Disconnect { .. } => Ok(Value::Null),
+        Request::Disconnect { .. } => ok_json(Value::Null),
         Request::ListDatabases { profile_id } => {
-            serde_json::to_value(store.databases(profile_id).map_err(message)?)
+            ok_json(store.databases(profile_id).map_err(message)?)
         }
-        Request::LoadSchemaTree { profile_id } => {
-            serde_json::to_value(store.schema_tree(profile_id))
-        }
-        Request::LoadTablePage { request } => serde_json::to_value(demo::table_page(&request)),
-        Request::Query { request } => serde_json::to_value(store.run_query(&request)),
+        Request::LoadSchemaTree { profile_id } => ok_json(store.schema_tree(profile_id)),
+        Request::LoadTablePage { request } => ok_json(demo::table_page(&request)),
+        Request::Query { request } => ok_json(store.run_query(&request)),
         Request::ListQueryHistory {
             profile_id, limit, ..
-        } => serde_json::to_value(store.history(profile_id, limit.unwrap_or(100) as usize)),
-        Request::ApplyTableMutations { .. } => return Err(store.apply_mutations().unwrap_err()),
+        } => ok_json(store.history(profile_id, limit.unwrap_or(100) as usize)),
+        Request::ApplyTableMutations { .. } => Err(store.apply_mutations().unwrap_err()),
         Request::ExportCsv { .. } => unreachable!("demo exports run on the session runtime"),
-        helper => return helper_value(helper),
+        helper => helper_value(helper),
     }
-    .map_err(message)
 }
 
 fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-fn response(value: Value) -> *mut c_char {
-    // JSON escapes embedded NULs, so serialization always forms a C string.
-    CString::new(value.to_string()).map_or(ptr::null_mut(), CString::into_raw)
+fn response_bytes(mut bytes: Vec<u8>) -> *mut c_char {
+    // JSON escapes embedded NULs, so appending one forms a valid C string
+    // without allocating a second buffer.
+    bytes.push(0);
+    CString::from_vec_with_nul(bytes).map_or(ptr::null_mut(), CString::into_raw)
 }
 
 fn owned_string(value: impl Into<Vec<u8>>) -> *mut c_char {
@@ -598,7 +627,12 @@ fn owned_string(value: impl Into<Vec<u8>>) -> *mut c_char {
 }
 
 fn error_response(error: impl std::fmt::Display) -> *mut c_char {
-    response(json!({"ok": false, "error": error.to_string()}))
+    let text = error.to_string();
+    serde_json::to_vec(&ErrorEnvelope {
+        ok: false,
+        error: &text,
+    })
+    .map_or(ptr::null_mut(), response_bytes)
 }
 
 /// Creates a session. On failure returns null and writes an owned error response
@@ -665,9 +699,7 @@ unsafe fn create_session(
             .build()
             .map_err(message)?;
         let backend = create()?;
-        Ok::<_, String>(Box::new(DbmBridgeSession {
-            inner: Mutex::new(Inner { runtime, backend }),
-        }))
+        Ok::<_, String>(Box::new(DbmBridgeSession { runtime, backend }))
     }));
     match result {
         Ok(Ok(session)) => Box::into_raw(session),
@@ -698,10 +730,8 @@ pub extern "C" fn dbm_bridge_demo_session_create() -> *mut DbmBridgeSession {
             .build()
             .ok()?;
         Some(Box::into_raw(Box::new(DbmBridgeSession {
-            inner: Mutex::new(Inner {
-                runtime,
-                backend: Backend::Demo(DemoStore::new()),
-            }),
+            runtime,
+            backend: Backend::Demo(Mutex::new(DemoStore::new())),
         })))
     })
     .ok()
@@ -739,28 +769,32 @@ pub unsafe extern "C" fn dbm_bridge_session_call(
         };
         // SAFETY: Null was rejected and the caller keeps the session alive for this call.
         let session = unsafe { &*session };
-        let Ok(mut inner) = session.inner.lock() else {
-            return error_response("native bridge session is unavailable");
-        };
-        let Inner { runtime, backend } = &mut *inner;
-        let result = match backend {
-            Backend::Live(state) => runtime.block_on(dispatch(state, request)),
-            Backend::Mobile(state) => runtime.block_on(dispatch_mobile(state, request)),
-            Backend::Demo(store) => match request {
-                // Demo exports stream the fixture to the chosen file, as the
-                // other hosts' demo mode does.
-                Request::ExportCsv {
-                    request,
-                    columns,
-                    path,
-                } => runtime.block_on(export_with_progress(&path, &columns, &request, |page| {
-                    std::future::ready(Ok::<_, String>(demo::table_page(&page)))
-                })),
-                request => dispatch_demo(store, request),
-            },
+        let result = match &session.backend {
+            Backend::Live(state) => session.runtime.block_on(dispatch(state, request)),
+            Backend::Mobile(state) => session.runtime.block_on(dispatch_mobile(state, request)),
+            Backend::Demo(store) => {
+                let Ok(mut store) = store.lock() else {
+                    return error_response("native bridge session is unavailable");
+                };
+                match request {
+                    // Demo exports stream the fixture to the chosen file, as the
+                    // other hosts' demo mode does.
+                    Request::ExportCsv {
+                        request,
+                        columns,
+                        path,
+                    } => session.runtime.block_on(export_with_progress(
+                        &path,
+                        &columns,
+                        &request,
+                        |page| std::future::ready(Ok::<_, String>(demo::table_page(&page))),
+                    )),
+                    request => dispatch_demo(&mut store, request),
+                }
+            }
         };
         match result {
-            Ok(value) => response(json!({"ok": true, "value": value})),
+            Ok(bytes) => response_bytes(bytes),
             Err(error) => error_response(error),
         }
     }))
@@ -791,7 +825,7 @@ pub unsafe extern "C" fn dbm_bridge_helper_call(request: *const u8, length: usiz
             return error_response("invalid native request");
         };
         match helper_value(request) {
-            Ok(value) => response(json!({"ok": true, "value": value})),
+            Ok(bytes) => response_bytes(bytes),
             Err(error) => error_response(error),
         }
     }))
@@ -837,6 +871,7 @@ fn response_json(pointer: *mut c_char) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn mobile_profiles_persist_but_credentials_do_not_and_capabilities_fail_closed() {
@@ -872,8 +907,7 @@ mod tests {
         assert_eq!(saved["ok"], true);
         let id: Uuid = serde_json::from_value(saved["value"]["id"].clone()).unwrap();
         {
-            let inner = unsafe { &*session }.inner.lock().unwrap();
-            let Backend::Mobile(state) = &inner.backend else {
+            let Backend::Mobile(state) = &unsafe { &*session }.backend else {
                 panic!("expected mobile backend")
             };
             assert_eq!(
@@ -916,8 +950,7 @@ mod tests {
             true
         );
         {
-            let inner = unsafe { &*session }.inner.lock().unwrap();
-            let Backend::Mobile(state) = &inner.backend else {
+            let Backend::Mobile(state) = &unsafe { &*session }.backend else {
                 panic!("expected mobile backend")
             };
             assert!(state.credentials.get_password(id).unwrap().is_none());
@@ -1003,10 +1036,9 @@ mod tests {
                     "tlsMode": "required" }
             }))
             .unwrap();
-            assert_eq!(
-                helper_value(request).unwrap(),
-                Value::String(expected.into())
-            );
+            let envelope: Value = serde_json::from_slice(&helper_value(request).unwrap()).unwrap();
+            assert_eq!(envelope["ok"], true);
+            assert_eq!(envelope["value"], Value::String(expected.into()));
         }
     }
 

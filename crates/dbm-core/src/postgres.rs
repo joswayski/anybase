@@ -82,22 +82,26 @@ impl PgSession {
     }
 
     pub async fn schema_tree(&self) -> AppResult<Vec<SchemaNode>> {
-        // Both catalog queries are pipelined on the connection.
+        // Both catalog queries are pipelined on the connection. Querying
+        // pg_namespace/pg_class directly avoids information_schema's per-row
+        // privilege checks, which can take seconds on large schemas.
         let (schema_rows, table_rows) = futures_util::future::try_join(
             self.client.query(
-                "SELECT schema_name
-                 FROM information_schema.schemata
-                 WHERE schema_name NOT LIKE 'pg\\_%'
-                   AND schema_name <> 'information_schema'
-                 ORDER BY schema_name",
+                "SELECT nspname
+                 FROM pg_namespace
+                 WHERE nspname NOT LIKE 'pg\\_%'
+                   AND nspname <> 'information_schema'
+                 ORDER BY nspname",
                 &[],
             ),
             self.client.query(
-                "SELECT table_schema, table_name, table_type
-                 FROM information_schema.tables
-                 WHERE table_schema NOT LIKE 'pg\\_%'
-                   AND table_schema <> 'information_schema'
-                 ORDER BY table_schema, table_name",
+                "SELECT n.nspname, c.relname, c.relkind::text
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                   AND n.nspname NOT LIKE 'pg\\_%'
+                   AND n.nspname <> 'information_schema'
+                 ORDER BY n.nspname, c.relname",
                 &[],
             ),
         )
@@ -124,11 +128,11 @@ impl PgSession {
         for row in table_rows {
             let schema: String = row.try_get(0)?;
             let table: String = row.try_get(1)?;
-            let table_type: String = row.try_get(2)?;
+            let relkind: String = row.try_get(2)?;
             if let Some(&index) = positions.get(&schema) {
                 schemas[index].children.push(SchemaNode {
                     name: table.clone(),
-                    kind: if table_type == "VIEW" {
+                    kind: if relkind == "v" || relkind == "m" {
                         "view".into()
                     } else {
                         "table".into()

@@ -102,11 +102,12 @@ pub fn match_rows(
         .iter()
         .filter_map(|key| columns.iter().position(|c| &c.name == key))
         .collect();
-    let key = |row: &[Value]| -> Vec<Value> {
-        key_columns
-            .iter()
-            .filter_map(|&i| row.get(i).cloned())
-            .collect()
+    let matches_key = |row: &[Value], target: &[Value]| -> bool {
+        key_columns.len() == target.len()
+            && key_columns
+                .iter()
+                .zip(target)
+                .all(|(&col, expected)| row.get(col) == Some(expected))
     };
     let mut matched = Vec::new();
     let mut missing = 0;
@@ -115,7 +116,7 @@ pub fn match_rows(
             .then(|| {
                 page.rows
                     .iter()
-                    .position(|row| key(row) == edit.primary_key)
+                    .position(|row| matches_key(row, &edit.primary_key))
             })
             .flatten();
         match row {

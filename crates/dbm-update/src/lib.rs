@@ -325,12 +325,15 @@ pub fn day_label(timestamp: &str) -> Option<String> {
         .then(|| format!("{name} {day}, {year}"))
 }
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(60))
-        .user_agent(concat!("dbm-native/", env!("CARGO_PKG_VERSION")))
-        .build()
+fn agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(60))
+            .user_agent(concat!("dbm-native/", env!("CARGO_PKG_VERSION")))
+            .build()
+    })
 }
 
 /// Fetches the manifest and returns a newer build for this platform. Errors
@@ -505,7 +508,16 @@ fn fetch(url: &str, limit: u64) -> Result<Vec<u8>, String> {
         .get(url)
         .call()
         .map_err(|error| format!("Couldn't download the update: {error}"))?;
-    let mut data = Vec::new();
+    let declared = response
+        .header("Content-Length")
+        .and_then(|value| value.parse::<u64>().ok());
+    if declared.is_some_and(|len| len > limit) {
+        return Err("The update is larger than expected; it was not installed.".into());
+    }
+    let capacity = declared
+        .and_then(|len| usize::try_from(len).ok())
+        .unwrap_or(0);
+    let mut data = Vec::with_capacity(capacity);
     response
         .into_reader()
         .take(limit + 1)

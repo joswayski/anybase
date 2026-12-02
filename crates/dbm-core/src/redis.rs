@@ -559,7 +559,29 @@ impl KeyIndex {
         let mut keys = scan_keys(conn, &pattern, type_filter.as_deref()).await?;
         keys.sort_unstable();
         keys.dedup();
-        let pages_by_key = request.filters.is_empty()
+        let metadata = key_index_metadata();
+        // If any filter names an unknown column, no row can match.
+        let all_columns_valid = request.filters.iter().all(|filter| {
+            metadata
+                .columns
+                .iter()
+                .any(|column| column.name == filter.column)
+        });
+        if !all_columns_valid {
+            keys.clear();
+        } else {
+            let key_filters: Vec<_> = request
+                .filters
+                .iter()
+                .filter(|filter| filter.column == "key")
+                .map(CompiledKeyFilter::new)
+                .collect();
+            if !key_filters.is_empty() {
+                keys.retain(|key| key_filters.iter().all(|filter| filter.matches(key)));
+            }
+        }
+        let has_metadata_filters = request.filters.iter().any(|filter| filter.column != "key");
+        let pages_by_key = !has_metadata_filters
             && request
                 .order_by
                 .as_ref()
@@ -584,7 +606,7 @@ impl KeyIndex {
     ) -> AppResult<Vec<Vec<JsonValue>>> {
         let metadata = key_index_metadata();
         let mut rows = key_index_rows(conn, &self.keys).await?;
-        rows.retain(|row| row_matches(&metadata, row, &request.filters));
+        filter_rows(&metadata, &mut rows, &request.filters);
         sort_rows(&metadata, &mut rows, request.order_by.as_ref())?;
         Ok(rows)
     }
@@ -692,7 +714,7 @@ async fn key_view_rows(
     request: &TablePageRequest,
 ) -> AppResult<Vec<Vec<JsonValue>>> {
     let mut rows = load_key_rows(conn, key_type, &request.table).await?;
-    rows.retain(|row| row_matches(metadata, row, &request.filters));
+    filter_rows(metadata, &mut rows, &request.filters);
     sort_rows(metadata, &mut rows, request.order_by.as_ref())?;
     Ok(rows)
 }
@@ -1409,46 +1431,172 @@ fn type_filter(filters: &[FilterCondition]) -> Option<String> {
     })
 }
 
-fn row_matches(metadata: &TableMetadata, row: &[JsonValue], filters: &[FilterCondition]) -> bool {
-    filters.iter().all(|filter| {
-        let Some(index) = metadata
+struct CompiledKeyFilter {
+    operator: FilterOperator,
+    value: String,
+    lower: String,
+    items: Vec<String>,
+}
+
+impl CompiledKeyFilter {
+    fn new(filter: &FilterCondition) -> Self {
+        let value = filter.value.clone().unwrap_or_default();
+        let lower = match filter.operator {
+            FilterOperator::Contains | FilterOperator::StartsWith | FilterOperator::EndsWith => {
+                value.to_ascii_lowercase()
+            }
+            _ => String::new(),
+        };
+        let items = match filter.operator {
+            FilterOperator::In | FilterOperator::NotIn => value
+                .split(',')
+                .map(|item| item.trim().to_owned())
+                .collect(),
+            _ => Vec::new(),
+        };
+        Self {
+            operator: filter.operator,
+            value,
+            lower,
+            items,
+        }
+    }
+
+    fn matches(&self, key: &str) -> bool {
+        match self.operator {
+            FilterOperator::Equals => key == self.value,
+            FilterOperator::NotEquals => key != self.value,
+            FilterOperator::Contains => key.to_ascii_lowercase().contains(&self.lower),
+            FilterOperator::StartsWith => key.to_ascii_lowercase().starts_with(&self.lower),
+            FilterOperator::EndsWith => key.to_ascii_lowercase().ends_with(&self.lower),
+            FilterOperator::GreaterThan => key > self.value.as_str(),
+            FilterOperator::GreaterThanOrEqual => key >= self.value.as_str(),
+            FilterOperator::LessThan => key < self.value.as_str(),
+            FilterOperator::LessThanOrEqual => key <= self.value.as_str(),
+            FilterOperator::In => self.items.iter().any(|item| item == key),
+            FilterOperator::NotIn => self.items.iter().all(|item| item != key),
+            FilterOperator::IsNull => false,
+            FilterOperator::IsNotNull => true,
+        }
+    }
+}
+
+struct CompiledRowFilter {
+    column_index: Option<usize>,
+    operator: FilterOperator,
+    value: String,
+    lower: String,
+    items: Vec<String>,
+    int_value: Option<i64>,
+    float_value: Option<f64>,
+}
+
+impl CompiledRowFilter {
+    fn new(metadata: &TableMetadata, filter: &FilterCondition) -> Self {
+        let column_index = metadata
             .columns
             .iter()
-            .position(|column| column.name == filter.column)
-        else {
+            .position(|column| column.name == filter.column);
+        let value = filter.value.clone().unwrap_or_default();
+        let lower = match filter.operator {
+            FilterOperator::Contains | FilterOperator::StartsWith | FilterOperator::EndsWith => {
+                value.to_ascii_lowercase()
+            }
+            _ => String::new(),
+        };
+        let items = match filter.operator {
+            FilterOperator::In | FilterOperator::NotIn => value
+                .split(',')
+                .map(|item| item.trim().to_owned())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let (int_value, float_value) = match filter.operator {
+            FilterOperator::GreaterThan
+            | FilterOperator::GreaterThanOrEqual
+            | FilterOperator::LessThan
+            | FilterOperator::LessThanOrEqual => {
+                (value.parse::<i64>().ok(), value.parse::<f64>().ok())
+            }
+            _ => (None, None),
+        };
+        Self {
+            column_index,
+            operator: filter.operator,
+            value,
+            lower,
+            items,
+            int_value,
+            float_value,
+        }
+    }
+
+    fn matches(&self, row: &[JsonValue]) -> bool {
+        let Some(index) = self.column_index else {
             return false;
         };
         let cell = row.get(index).unwrap_or(&JsonValue::Null);
-        let cell_text = json_to_string(cell);
-        let value = filter.value.as_deref().unwrap_or_default();
-        match filter.operator {
-            FilterOperator::Equals => cell_text == value,
-            FilterOperator::NotEquals => cell_text != value,
-            FilterOperator::Contains => cell_text
-                .to_ascii_lowercase()
-                .contains(&value.to_ascii_lowercase()),
-            FilterOperator::StartsWith => cell_text
-                .to_ascii_lowercase()
-                .starts_with(&value.to_ascii_lowercase()),
-            FilterOperator::EndsWith => cell_text
-                .to_ascii_lowercase()
-                .ends_with(&value.to_ascii_lowercase()),
-            FilterOperator::GreaterThan => compare_json(cell, value) == Ordering::Greater,
-            FilterOperator::GreaterThanOrEqual => compare_json(cell, value) != Ordering::Less,
-            FilterOperator::LessThan => compare_json(cell, value) == Ordering::Less,
-            FilterOperator::LessThanOrEqual => compare_json(cell, value) != Ordering::Greater,
-            FilterOperator::In => value
-                .split(',')
-                .map(str::trim)
-                .any(|item| item == cell_text),
-            FilterOperator::NotIn => value
-                .split(',')
-                .map(str::trim)
-                .all(|item| item != cell_text),
+        match self.operator {
             FilterOperator::IsNull => matches!(cell, JsonValue::Null),
             FilterOperator::IsNotNull => !matches!(cell, JsonValue::Null),
+            FilterOperator::GreaterThan => self.compare(cell) == Ordering::Greater,
+            FilterOperator::GreaterThanOrEqual => self.compare(cell) != Ordering::Less,
+            FilterOperator::LessThan => self.compare(cell) == Ordering::Less,
+            FilterOperator::LessThanOrEqual => self.compare(cell) != Ordering::Greater,
+            _ => {
+                let text = json_to_cow(cell);
+                match self.operator {
+                    FilterOperator::Equals => text.as_ref() == self.value,
+                    FilterOperator::NotEquals => text.as_ref() != self.value,
+                    FilterOperator::Contains => text.to_ascii_lowercase().contains(&self.lower),
+                    FilterOperator::StartsWith => {
+                        text.to_ascii_lowercase().starts_with(&self.lower)
+                    }
+                    FilterOperator::EndsWith => text.to_ascii_lowercase().ends_with(&self.lower),
+                    FilterOperator::In => self.items.iter().any(|item| item == text.as_ref()),
+                    FilterOperator::NotIn => self.items.iter().all(|item| item != text.as_ref()),
+                    _ => unreachable!(),
+                }
+            }
         }
-    })
+    }
+
+    fn compare(&self, cell: &JsonValue) -> Ordering {
+        if let (Some(left), Some(right)) = (cell.as_i64(), self.int_value) {
+            return left.cmp(&right);
+        }
+        if let (Some(left), Some(right)) = (cell.as_f64(), self.float_value) {
+            return left.partial_cmp(&right).unwrap_or(Ordering::Equal);
+        }
+        json_to_cow(cell).as_ref().cmp(self.value.as_str())
+    }
+}
+
+fn json_to_cow(cell: &JsonValue) -> std::borrow::Cow<'_, str> {
+    match cell {
+        JsonValue::Null => std::borrow::Cow::Borrowed(""),
+        JsonValue::String(text) => std::borrow::Cow::Borrowed(text),
+        other => std::borrow::Cow::Owned(other.to_string()),
+    }
+}
+
+fn filter_rows(
+    metadata: &TableMetadata,
+    rows: &mut Vec<Vec<JsonValue>>,
+    filters: &[FilterCondition],
+) {
+    if filters.is_empty() {
+        return;
+    }
+    let compiled: Vec<_> = filters
+        .iter()
+        .map(|filter| CompiledRowFilter::new(metadata, filter))
+        .collect();
+    if compiled.iter().any(|filter| filter.column_index.is_none()) {
+        rows.clear();
+        return;
+    }
+    rows.retain(|row| compiled.iter().all(|filter| filter.matches(row)));
 }
 
 fn sort_rows(
@@ -1483,24 +1631,17 @@ fn sort_rows(
     Ok(())
 }
 
-fn compare_json(cell: &JsonValue, value: &str) -> Ordering {
-    if let (Some(left), Ok(right)) = (cell.as_i64(), value.parse::<i64>()) {
-        return left.cmp(&right);
-    }
-    if let (Some(left), Ok(right)) = (cell.as_f64(), value.parse::<f64>()) {
-        return left.partial_cmp(&right).unwrap_or(Ordering::Equal);
-    }
-    json_to_string(cell).cmp(&value.to_owned())
-}
-
 fn compare_cells(left: &JsonValue, right: &JsonValue) -> Ordering {
+    if let (JsonValue::String(left), JsonValue::String(right)) = (left, right) {
+        return left.cmp(right);
+    }
     if let (Some(left), Some(right)) = (left.as_i64(), right.as_i64()) {
         return left.cmp(&right);
     }
     if let (Some(left), Some(right)) = (left.as_f64(), right.as_f64()) {
         return left.partial_cmp(&right).unwrap_or(Ordering::Equal);
     }
-    json_to_string(left).cmp(&json_to_string(right))
+    json_to_cow(left).as_ref().cmp(json_to_cow(right).as_ref())
 }
 
 fn tokenize_redis_cli(input: &str) -> AppResult<Vec<String>> {
@@ -1760,10 +1901,9 @@ fn value_to_query_response(
             || command == "hscan" && !argv.iter().any(|arg| arg.eq_ignore_ascii_case("novalues"));
         return cursor_query_response(value, pairs, max_rows, duration_ms);
     }
-    if is_pair_command(&command, argv)
-        && let Some(rows) = pair_rows(&value)
-    {
-        return capped_query_response(
+    if is_pair_command(&command, argv) && can_pair_rows(&value) {
+        let (rows, truncated) = take_pair_rows(value, max_rows);
+        return query_response(
             vec![
                 QueryColumn {
                     name: "field".into(),
@@ -1775,7 +1915,7 @@ fn value_to_query_response(
                 },
             ],
             rows,
-            max_rows,
+            truncated,
             duration_ms,
         );
     }
@@ -1796,8 +1936,10 @@ fn value_to_query_response(
         Value::Array(items)
             if !items.is_empty() && items.iter().all(|item| matches!(item, Value::Array(_))) =>
         {
+            let truncated = items.len() > max_rows;
             let rows = items
                 .into_iter()
+                .take(max_rows)
                 .filter_map(|item| {
                     if let Value::Array(cells) = item {
                         Some(cells.into_iter().map(json_from_redis).collect::<Vec<_>>())
@@ -1813,29 +1955,33 @@ fn value_to_query_response(
                     data_type: "string".into(),
                 })
                 .collect();
-            capped_query_response(columns, rows, max_rows, duration_ms)
+            query_response(columns, rows, truncated, duration_ms)
         }
         Value::Array(items) => {
+            let truncated = items.len() > max_rows;
             let rows = items
                 .into_iter()
+                .take(max_rows)
                 .map(|item| vec![json_from_redis(item)])
                 .collect();
-            capped_query_response(
+            query_response(
                 vec![QueryColumn {
                     name: "value".into(),
                     data_type: "string".into(),
                 }],
                 rows,
-                max_rows,
+                truncated,
                 duration_ms,
             )
         }
         Value::Map(pairs) => {
+            let truncated = pairs.len() > max_rows;
             let rows = pairs
                 .into_iter()
+                .take(max_rows)
                 .map(|(field, value)| vec![json_from_redis(field), json_from_redis(value)])
                 .collect();
-            capped_query_response(
+            query_response(
                 vec![
                     QueryColumn {
                         name: "field".into(),
@@ -1847,7 +1993,7 @@ fn value_to_query_response(
                     },
                 ],
                 rows,
-                max_rows,
+                truncated,
                 duration_ms,
             )
         }
@@ -1912,8 +2058,9 @@ fn cursor_query_response(
         Value::Nil
     };
     // Keys and set members are single values even when the batch is even.
-    let rows = if let Some(pairs) = pair_rows(&items).filter(|_| pairs) {
-        let mut response = capped_query_response(
+    let (rows, truncated) = if pairs && can_pair_rows(&items) {
+        let (rows, truncated) = take_pair_rows(items, max_rows);
+        let mut response = query_response(
             vec![
                 QueryColumn {
                     name: "field".into(),
@@ -1924,41 +2071,48 @@ fn cursor_query_response(
                     data_type: "string".into(),
                 },
             ],
-            pairs,
-            max_rows,
+            rows,
+            truncated,
             duration_ms,
         );
         response.notices = vec![format!("cursor {cursor}")];
         return response;
     } else if let Value::Array(values) = items {
-        values
+        let truncated = values.len() > max_rows;
+        let rows = values
             .into_iter()
+            .take(max_rows)
             .map(|item| vec![json_from_redis(item)])
-            .collect()
+            .collect();
+        (rows, truncated)
     } else {
-        vec![vec![json_from_redis(items)]]
+        let truncated = 1 > max_rows;
+        let rows = if truncated {
+            Vec::new()
+        } else {
+            vec![vec![json_from_redis(items)]]
+        };
+        (rows, truncated)
     };
-    let mut response = capped_query_response(
+    let mut response = query_response(
         vec![QueryColumn {
             name: "value".into(),
             data_type: "string".into(),
         }],
         rows,
-        max_rows,
+        truncated,
         duration_ms,
     );
     response.notices = vec![format!("cursor {cursor}")];
     response
 }
 
-fn capped_query_response(
+fn query_response(
     columns: Vec<QueryColumn>,
-    mut rows: Vec<Vec<JsonValue>>,
-    max_rows: usize,
+    rows: Vec<Vec<JsonValue>>,
+    truncated: bool,
     duration_ms: u128,
 ) -> QueryResponse {
-    let truncated = rows.len() > max_rows;
-    rows.truncate(max_rows);
     QueryResponse {
         row_count: rows.len(),
         rows,
@@ -1981,24 +2135,22 @@ fn is_pair_command(command: &str, argv: &[String]) -> bool {
                 .any(|arg| arg.eq_ignore_ascii_case("withscores"))
 }
 
-fn pair_rows(value: &Value) -> Option<Vec<Vec<JsonValue>>> {
+fn can_pair_rows(value: &Value) -> bool {
+    matches!(value, Value::Array(items) if items.len().is_multiple_of(2))
+}
+
+fn take_pair_rows(value: Value, max_rows: usize) -> (Vec<Vec<JsonValue>>, bool) {
     let Value::Array(items) = value else {
-        return None;
+        return (Vec::new(), false);
     };
-    if items.len() % 2 != 0 {
-        return None;
+    let total_pairs = items.len() / 2;
+    let truncated = total_pairs > max_rows;
+    let mut iter = items.into_iter().take(max_rows.saturating_mul(2));
+    let mut rows = Vec::with_capacity(total_pairs.min(max_rows));
+    while let (Some(field), Some(val)) = (iter.next(), iter.next()) {
+        rows.push(vec![json_from_redis(field), json_from_redis(val)]);
     }
-    Some(
-        items
-            .chunks(2)
-            .map(|chunk| {
-                vec![
-                    json_from_redis(chunk[0].clone()),
-                    json_from_redis(chunk[1].clone()),
-                ]
-            })
-            .collect(),
-    )
+    (rows, truncated)
 }
 
 fn json_from_redis(value: Value) -> JsonValue {
@@ -3157,6 +3309,7 @@ mod tests {
         );
         restarted.disconnect(id).await;
         restarted.disconnect(other.id).await;
+        drop(restarted);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -3245,6 +3398,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(state.store.list_history(id, "3", 100).unwrap().len(), 2);
+        drop(state);
         std::fs::remove_file(path).unwrap();
     }
 
