@@ -309,10 +309,10 @@ async fn connect_client(
         Ok(connection) => return Ok(connection),
         Err(error) => error,
     };
-    // Preferred TLS only falls back when the TLS transport failed. A server
-    // reply such as WRONGPASS or NOAUTH arrived over working TLS, and
-    // retrying in plaintext would only replace it with a less useful error.
-    if !matches!(profile.tls_mode, TlsMode::Preferred) || !tls_error.is_io_error() {
+    // Preferred TLS only falls back when the TLS transport failed. Server
+    // replies (WRONGPASS/NOAUTH) and unreachable/refused errors won't succeed
+    // over plaintext either.
+    if !matches!(profile.tls_mode, TlsMode::Preferred) || !plaintext_fallback_may_help(&tls_error) {
         return Err(tls_error.into());
     }
     match open_connection(profile, password, false).await? {
@@ -322,6 +322,26 @@ async fn connect_client(
         ))),
         Err(plain_error) => Err(plain_error.into()),
     }
+}
+
+fn plaintext_fallback_may_help(error: &redis_rs::RedisError) -> bool {
+    if !error.is_io_error() {
+        return false;
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(source) = current {
+        if let Some(io) = source.downcast_ref::<std::io::Error>() {
+            return !matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::AddrNotAvailable
+            );
+        }
+        current = source.source();
+    }
+    true
 }
 
 async fn open_connection(
@@ -1936,7 +1956,10 @@ fn is_unsupported_command(command: &str, argv: &[String]) -> bool {
             | "unsubscribe"
             | "punsubscribe"
             | "ssubscribe"
+            | "sunsubscribe"
             | "monitor"
+            | "wait"
+            | "waitaof"
             | "blpop"
             | "brpop"
             | "brpoplpush"
@@ -1956,6 +1979,12 @@ fn connection_state_command_error(command: &str, argv: &[String]) -> Option<&'st
         "select" => Some(
             "SELECT is not supported in the Redis workbench; choose the database index in the sidebar instead",
         ),
+        "auth" => Some(
+            "AUTH is not supported in the Redis workbench; configure credentials in the connection profile instead",
+        ),
+        "readonly" | "readwrite" => {
+            Some("READONLY and READWRITE are not supported in the Redis workbench")
+        }
         "hello" if argv.len() > 1 => {
             Some("HELLO with arguments is not supported in the Redis workbench")
         }
@@ -2157,7 +2186,7 @@ fn value_to_query_response(
             if !items.is_empty() && items.iter().all(|item| matches!(item, Value::Array(_))) =>
         {
             let truncated = items.len() > max_rows;
-            let rows = items
+            let mut rows = items
                 .into_iter()
                 .take(max_rows)
                 .filter_map(|item| {
@@ -2169,6 +2198,11 @@ fn value_to_query_response(
                 })
                 .collect::<Vec<_>>();
             let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+            for row in &mut rows {
+                if row.len() < width {
+                    row.resize(width, JsonValue::Null);
+                }
+            }
             let columns = (0..width)
                 .map(|index| QueryColumn {
                     name: format!("column{}", index + 1),
@@ -2345,7 +2379,11 @@ fn query_response(
 }
 
 fn is_pair_command(command: &str, argv: &[String]) -> bool {
-    matches!(command, "hgetall" | "config")
+    command == "hgetall"
+        || (command == "config"
+            && argv
+                .get(1)
+                .is_some_and(|sub| sub.eq_ignore_ascii_case("get")))
         || (command == "zrange"
             || command == "zrevrange"
             || command == "zrangebyscore"
@@ -2654,6 +2692,58 @@ mod tests {
                 "0".into()
             ]
         ));
+        for (verb, args) in [
+            ("sunsubscribe", vec!["SUNSUBSCRIBE"]),
+            ("wait", vec!["WAIT", "1", "0"]),
+            ("waitaof", vec!["WAITAOF", "1", "0", "0"]),
+        ] {
+            let owned: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            assert!(is_unsupported_command(verb, &owned), "{verb}");
+        }
+        for (verb, args) in [
+            ("auth", vec!["AUTH", "secret"]),
+            ("readonly", vec!["READONLY"]),
+            ("readwrite", vec!["READWRITE"]),
+        ] {
+            let owned: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            assert!(
+                connection_state_command_error(verb, &owned).is_some(),
+                "{verb}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_help_is_not_paired_and_ragged_arrays_are_padded() {
+        let help = value_to_query_response(
+            &["CONFIG".into(), "HELP".into()],
+            Value::Array(vec![
+                Value::SimpleString("line1".into()),
+                Value::SimpleString("line2".into()),
+            ]),
+            10,
+            1,
+        );
+        assert_eq!(help.columns.len(), 1);
+        assert_eq!(help.rows.len(), 2);
+
+        let ragged = value_to_query_response(
+            &["CUSTOM".into()],
+            Value::Array(vec![
+                Value::Array(vec![Value::Int(1)]),
+                Value::Array(vec![Value::Int(2), Value::Int(3)]),
+            ]),
+            10,
+            1,
+        );
+        assert_eq!(ragged.columns.len(), 2);
+        assert_eq!(
+            ragged.rows,
+            vec![
+                vec![JsonValue::from(1), JsonValue::Null],
+                vec![JsonValue::from(2), JsonValue::from(3)],
+            ]
+        );
     }
 
     #[test]

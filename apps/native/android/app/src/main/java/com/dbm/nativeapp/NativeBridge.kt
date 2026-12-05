@@ -62,6 +62,10 @@ class BridgeClient(private val context: Context, private val io: CoroutineDispat
     internal suspend inline fun <reified T> decode(request: JsonObject): T = callAndDecode(request, serializer<T>())
     suspend fun close() = withContext(io) { handle.takeIf { it != 0L }?.let(NativeBridge::free); handle = 0 }
 
+    fun invalidateCaBundleCache() {
+        cachedCaBundlePath = null
+    }
+
     fun writePlatformCaBundle(): String {
         cachedCaBundlePath?.let { path -> if (File(path).isFile) return path }
         synchronized(this) {
@@ -75,7 +79,14 @@ class BridgeClient(private val context: Context, private val io: CoroutineDispat
             tmp.outputStream().bufferedWriter(Charsets.US_ASCII).use { out ->
                 certificates.forEach { certificate ->
                     out.appendLine("-----BEGIN CERTIFICATE-----")
-                    out.appendLine(Base64.encodeToString(certificate.encoded, Base64.NO_WRAP).chunked(64).joinToString("\n"))
+                    val encoded = Base64.encodeToString(certificate.encoded, Base64.NO_WRAP)
+                    var index = 0
+                    while (index < encoded.length) {
+                        val end = minOf(index + 64, encoded.length)
+                        out.append(encoded, index, end)
+                        out.append('\n')
+                        index = end
+                    }
                     out.appendLine("-----END CERTIFICATE-----")
                 }
             }

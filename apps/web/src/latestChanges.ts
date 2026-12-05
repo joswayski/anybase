@@ -122,11 +122,13 @@ const DIVISIONS = [
 
 export function formatRelativeTime(date: string, now: number): string {
   let duration = (new Date(date).getTime() - now) / 1_000;
+  if (!Number.isFinite(duration)) return "";
+  if (duration >= 0) return relativeTimeFormatter.format(-0, "second");
   for (const division of DIVISIONS) {
     if (Math.round(Math.abs(duration)) < division.amount) {
       return relativeTimeFormatter.format(Math.round(duration), division.unit);
     }
     duration /= division.amount;
   }
-  return relativeTimeFormatter.format(0, "second");
+  return relativeTimeFormatter.format(-0, "second");
 }

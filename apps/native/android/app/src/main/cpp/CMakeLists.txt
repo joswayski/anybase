@@ -5,4 +5,4 @@ set_target_properties(dbm_native_bridge PROPERTIES IMPORTED_LOCATION "${CMAKE_CU
 add_library(dbm_android SHARED dbm_jni.cpp)
 target_include_directories(dbm_android PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../bridge/include")
 target_link_libraries(dbm_android dbm_native_bridge android log dl m z)
-target_link_options(dbm_android PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL)
+target_link_options(dbm_android PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384)

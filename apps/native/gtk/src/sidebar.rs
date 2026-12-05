@@ -337,6 +337,9 @@ impl Workspace {
         let handle = app.clone();
         let weak = Rc::downgrade(&workspace);
         workspace.filter.connect_changed(move |entry| {
+            if handle.is_rendering() {
+                return;
+            }
             let text = entry.text().to_string();
             let Some(workspace) = weak.upgrade() else {
                 return;

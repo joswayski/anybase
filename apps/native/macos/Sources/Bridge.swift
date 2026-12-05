@@ -8,7 +8,7 @@ struct BridgeFailure: LocalizedError {
 /// Initialization, calls, and disposal are serialized on one worker queue,
 /// never AppKit's event loop. Requests are never automatically replayed.
 final class Bridge {
-    private let queue = DispatchQueue(label: "dbm.native.bridge", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "dbm.native.bridge", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private var session: OpaquePointer?
     private var stopped = false
     private let demo: Bool

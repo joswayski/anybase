@@ -35,9 +35,18 @@ fn run() -> Result<(), String> {
                 Path::new(&work),
             );
             let _ = std::fs::remove_dir_all(&work);
-            let summary = result.map_err(|error| format!("couldn't patch {old} to {new}: {error}"))?;
+            let summary = match result {
+                Ok(summary) => summary,
+                Err(error) => {
+                    let _ = std::fs::remove_file(&partial);
+                    return Err(format!("couldn't patch {old} to {new}: {error}"));
+                }
+            };
             // Renamed last, so a failed run never leaves a patch behind.
-            std::fs::rename(&partial, out).map_err(|error| format!("couldn't write {out}: {error}"))?;
+            if let Err(error) = std::fs::rename(&partial, out) {
+                let _ = std::fs::remove_file(&partial);
+                return Err(format!("couldn't write {out}: {error}"));
+            }
             println!(
                 "{}",
                 serde_json::to_string(&summary).map_err(|error| error.to_string())?

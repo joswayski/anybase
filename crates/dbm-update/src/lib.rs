@@ -700,6 +700,7 @@ fn fetch_verified_to_file(
         .map_err(|_| "The update key is invalid.".to_owned())?;
     let signature = minisign_verify::Signature::decode(&decode_text(signature, "signature")?)
         .map_err(|_| "The update signature is invalid.".to_owned())?;
+    verified_name_matches(signature.trusted_comment(), url)?;
     let mut verifier = key
         .verify_stream(&signature)
         .map_err(|_| "The update signature is invalid.".to_owned())?;
@@ -728,7 +729,7 @@ fn fetch_verified_to_file(
             .map_err(|error| format!("Couldn't save the update: {error}"))?;
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
         let mut reader = response.into_reader().take(limit + 1);
-        let mut buf = [0u8; 64 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         let mut total = 0u64;
         loop {
             let count = reader
@@ -759,7 +760,6 @@ fn fetch_verified_to_file(
         verifier.finalize().map_err(|_| {
             "The update's signature does not match; it was not installed.".to_owned()
         })?;
-        verified_name_matches(signature.trusted_comment(), url)?;
         if keys.mldsa_public_key.is_some() {
             let digest = hex_digest(hasher.finalize());
             fetch_and_verify_mldsa(&digest, url, keys.mldsa_public_key)?;

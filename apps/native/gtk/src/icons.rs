@@ -71,6 +71,9 @@ pub fn set(area: &gtk::DrawingArea, icon: Icon) {
 /// Paints `icon` centered in a `width` × `height` box with the current source.
 pub fn paint(cr: &Context, width: f64, height: f64, icon: Icon) {
     let scale = width.min(height) / 16.0;
+    if !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
     cr.save().ok();
     cr.translate(width / 2.0 - 8.0 * scale, height / 2.0 - 8.0 * scale);
     cr.scale(scale, scale);

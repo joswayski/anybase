@@ -27,8 +27,13 @@ enum Graphite {
 
 extension UIColor {
     convenience init(hex: String) {
-        let value = Int(hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted), radix: 16) ?? 0
-        self.init(red: CGFloat((value >> 16) & 255) / 255, green: CGFloat((value >> 8) & 255) / 255, blue: CGFloat(value & 255) / 255, alpha: 1)
+        let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digits = cleaned.hasPrefix("#") ? String(cleaned.dropFirst()) : cleaned
+        if digits.count == 6, let value = Int(digits, radix: 16) {
+            self.init(red: CGFloat((value >> 16) & 255) / 255, green: CGFloat((value >> 8) & 255) / 255, blue: CGFloat(value & 255) / 255, alpha: 1)
+        } else {
+            self.init(red: CGFloat(0x4c) / 255, green: CGFloat(0x9a) / 255, blue: CGFloat(0xff) / 255, alpha: 1)
+        }
     }
 }
 

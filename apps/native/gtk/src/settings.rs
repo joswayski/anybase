@@ -106,9 +106,13 @@ impl Settings {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let staged = path.with_extension("ron.tmp");
+        let staged = path.with_extension(format!("ron.{}.tmp", std::process::id()));
         if std::fs::write(&staged, text).is_ok() {
-            let _ = std::fs::rename(&staged, path);
+            if std::fs::rename(&staged, path).is_err() {
+                let _ = std::fs::remove_file(&staged);
+            }
+        } else {
+            let _ = std::fs::remove_file(&staged);
         }
     }
 }

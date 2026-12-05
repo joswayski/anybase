@@ -199,13 +199,17 @@ fn sql_segments_with(
                 .map_or(bytes.len(), |offset| index + offset);
             Some((Segment::Comment, end))
         } else if character == b'/' && next == Some(b'*') {
-            if mysql && bytes.get(index + 2) == Some(&b'!') {
+            if mysql
+                && (bytes.get(index + 2) == Some(&b'!')
+                    || (bytes.get(index + 2) == Some(&b'M') && bytes.get(index + 3) == Some(&b'!')))
+            {
                 executable_comment = true;
-                let digits = bytes[index + 3..]
+                let prefix = if bytes[index + 2] == b'M' { 4 } else { 3 };
+                let digits = bytes[index + prefix..]
                     .iter()
                     .take_while(|b| b.is_ascii_digit())
                     .count();
-                Some((Segment::Comment, index + 3 + digits))
+                Some((Segment::Comment, index + prefix + digits))
             } else {
                 Some((Segment::Comment, block_comment_end(bytes, index, !mysql)))
             }
@@ -481,8 +485,11 @@ fn delete_from_positions(lower: &str) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-/// Starts of `(^|[\s(])update\s+(only\s+)?T(\s+(as\s+)?A)?\s+set\b` where T
-/// and A contain no whitespace or parentheses.
+/// Starts of `UPDATE <target> SET ...` statements at parenthesis depth 0,
+/// handling schema-qualified quoted identifiers (`UPDATE "s"."t" SET`),
+/// `ONLY`, aliases, and MySQL multi-table `UPDATE a JOIN b ... SET`.
+/// Rejects `ON CONFLICT ... DO UPDATE SET`, `ON UPDATE SET NULL`,
+/// `SELECT ... FOR UPDATE`, and `BEFORE/AFTER UPDATE` trigger clauses.
 fn update_set_positions(lower: &str) -> impl Iterator<Item = usize> + '_ {
     lower
         .match_indices("update")
@@ -492,24 +499,82 @@ fn update_set_positions(lower: &str) -> impl Iterator<Item = usize> + '_ {
             if before.is_some_and(|c| !c.is_whitespace() && c != '(') {
                 return false;
             }
+            let prev_word = lower[..index]
+                .trim_end()
+                .rsplit(|c: char| !is_word(c))
+                .next()
+                .unwrap_or("");
+            if matches!(prev_word, "on" | "before" | "after" | "for" | "of" | "do") {
+                return false;
+            }
             let rest = &lower[index + "update".len()..];
             if !rest.starts_with(char::is_whitespace) {
                 return false;
             }
-            let words: Vec<&str> = rest.split_whitespace().take(5).collect();
-            let name = |i: usize| words.get(i).is_some_and(|w| !w.contains('('));
-            let set = |i: usize| words.get(i).is_some_and(|w| starts_with_word(w, "set"));
-            let skips: &[usize] = if words.first() == Some(&"only") {
-                &[0, 1]
-            } else {
-                &[0]
-            };
-            skips.iter().any(|&t| {
-                name(t)
-                    && (set(t + 1)
-                        || (name(t + 1) && set(t + 2))
-                        || (words.get(t + 1) == Some(&"as") && name(t + 2) && set(t + 3)))
-            })
+            let bytes = rest.as_bytes();
+            let mut pos = 0usize;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if bytes.get(pos) == Some(&b'(') {
+                return false;
+            }
+            let mut depth = 0usize;
+            let mut saw_target = false;
+            while pos < bytes.len() {
+                match bytes[pos] {
+                    b'(' => {
+                        depth += 1;
+                        pos += 1;
+                    }
+                    b')' => {
+                        if depth == 0 {
+                            return false;
+                        }
+                        depth -= 1;
+                        pos += 1;
+                    }
+                    b';' if depth == 0 => return false,
+                    b if b.is_ascii_alphabetic() || b == b'_' => {
+                        let start = pos;
+                        pos += 1;
+                        while pos < bytes.len()
+                            && (bytes[pos].is_ascii_alphanumeric()
+                                || matches!(bytes[pos], b'_' | b'$'))
+                        {
+                            pos += 1;
+                        }
+                        if depth == 0 {
+                            let word = &rest[start..pos];
+                            if word == "set" {
+                                return saw_target;
+                            }
+                            if matches!(
+                                word,
+                                "select"
+                                    | "insert"
+                                    | "delete"
+                                    | "create"
+                                    | "drop"
+                                    | "alter"
+                                    | "truncate"
+                                    | "grant"
+                                    | "revoke"
+                                    | "begin"
+                                    | "commit"
+                                    | "rollback"
+                            ) {
+                                return false;
+                            }
+                            if word != "only" {
+                                saw_target = true;
+                            }
+                        }
+                    }
+                    _ => pos += 1,
+                }
+            }
+            false
         })
 }
 
@@ -1010,21 +1075,79 @@ pub fn completions(engine: DatabaseEngine, prefix: &str) -> Vec<String> {
 /// comments, and quoted identifiers; Redis highlights the command word of each
 /// line and quoted arguments. Unlisted text keeps the default color.
 pub fn highlight(engine: DatabaseEngine, text: &str) -> Vec<Token> {
+    if engine == DatabaseEngine::Redis {
+        return highlight_redis(text);
+    }
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    for (kind, range) in sql_segments(engine, text) {
+        match kind {
+            Segment::Comment => tokens.push(Token {
+                from: range.from,
+                to: range.to,
+                kind: TokenKind::Comment,
+            }),
+            Segment::Literal => tokens.push(Token {
+                from: range.from,
+                to: range.to,
+                kind: TokenKind::String,
+            }),
+            Segment::QuotedIdentifier => tokens.push(Token {
+                from: range.from,
+                to: range.to,
+                kind: TokenKind::QuotedIdentifier,
+            }),
+            Segment::Code => {
+                let mut index = range.from;
+                while index < range.to {
+                    let character = bytes[index];
+                    if character.is_ascii_alphabetic() || character == b'_' {
+                        let start = index;
+                        index += 1;
+                        while index < range.to
+                            && (bytes[index].is_ascii_alphanumeric()
+                                || matches!(bytes[index], b'_' | b'$'))
+                        {
+                            index += 1;
+                        }
+                        if is_sql_keyword(&bytes[start..index]) {
+                            tokens.push(Token {
+                                from: start,
+                                to: index,
+                                kind: TokenKind::Keyword,
+                            });
+                        }
+                    } else if character.is_ascii_digit() {
+                        let start = index;
+                        index += 1;
+                        while index < range.to
+                            && (bytes[index].is_ascii_digit() || bytes[index] == b'.')
+                        {
+                            index += 1;
+                        }
+                        tokens.push(Token {
+                            from: start,
+                            to: index,
+                            kind: TokenKind::Number,
+                        });
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+        }
+    }
+    tokens
+}
+
+fn highlight_redis(text: &str) -> Vec<Token> {
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
     let mut index = 0;
     let mut line_start = true;
     while index < bytes.len() {
         let character = bytes[index];
-        let next = bytes.get(index + 1).copied();
         let start = index;
-        let push = |tokens: &mut Vec<Token>, to: usize, kind| {
-            tokens.push(Token {
-                from: start,
-                to,
-                kind,
-            });
-        };
         if character == b'\n' {
             line_start = true;
             index += 1;
@@ -1034,44 +1157,8 @@ pub fn highlight(engine: DatabaseEngine, text: &str) -> Vec<Token> {
             index += 1;
             continue;
         }
-        let redis = engine == DatabaseEngine::Redis;
-        let mysql = engine == DatabaseEngine::Mysql;
-        if !redis && character == b'-' && next == Some(b'-') {
-            index = text[index..]
-                .find('\n')
-                .map_or(text.len(), |end| index + end);
-            push(&mut tokens, index, TokenKind::Comment);
-        } else if mysql && character == b'#' {
-            index = text[index..]
-                .find('\n')
-                .map_or(text.len(), |end| index + end);
-            push(&mut tokens, index, TokenKind::Comment);
-        } else if !redis && character == b'/' && next == Some(b'*') {
-            index += 2;
-            let mut depth = 1usize;
-            while index < bytes.len() && depth > 0 {
-                if !mysql && bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
-                    depth += 1;
-                    index += 2;
-                } else if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
-                    depth -= 1;
-                    index += 2;
-                } else {
-                    index += 1;
-                }
-            }
-            push(&mut tokens, index, TokenKind::Comment);
-        } else if !redis
-            && character == b'$'
-            && let Some(delimiter) = dollar_quote_delimiter(text, index)
-        {
-            let body = index + delimiter.len();
-            index = text[body..]
-                .find(delimiter)
-                .map_or(text.len(), |end| body + end + delimiter.len());
-            push(&mut tokens, index, TokenKind::String);
-        } else if !redis && !mysql && matches!(character, b'e' | b'E') && next == Some(b'\'') {
-            index += 2;
+        if matches!(character, b'\'' | b'"' | b'`') {
+            index += 1;
             while index < bytes.len() {
                 if bytes[index] == b'\\' {
                     index += 1;
@@ -1080,65 +1167,31 @@ pub fn highlight(engine: DatabaseEngine, text: &str) -> Vec<Token> {
                     }
                     continue;
                 }
-                if bytes[index] == b'\'' {
-                    if bytes.get(index + 1) == Some(&b'\'') {
-                        index += 2;
-                        continue;
-                    }
-                    index += 1;
-                    break;
-                }
-                index += 1;
-            }
-            index = index.min(bytes.len());
-            push(&mut tokens, index, TokenKind::String);
-        } else if matches!(character, b'\'' | b'"' | b'`') {
-            let backslash_escapes = redis || (mysql && character != b'`');
-            index += 1;
-            while index < bytes.len() {
-                if backslash_escapes && bytes[index] == b'\\' {
-                    index += 1;
-                    if index < bytes.len() {
-                        index += text[index..].chars().next().map_or(1, char::len_utf8);
-                    }
-                    continue;
-                }
                 if bytes[index] == character {
-                    if bytes.get(index + 1) == Some(&character) && !redis {
-                        index += 2;
-                        continue;
-                    }
                     index += 1;
                     break;
                 }
                 index += 1;
             }
             index = index.min(bytes.len());
-            let kind = if character == b'\'' || redis {
-                TokenKind::String
-            } else {
-                TokenKind::QuotedIdentifier
-            };
-            push(&mut tokens, index, kind);
+            tokens.push(Token {
+                from: start,
+                to: index,
+                kind: TokenKind::String,
+            });
         } else if character.is_ascii_alphabetic() || character == b'_' {
             while index < bytes.len()
                 && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'_' | b'$'))
             {
                 index += 1;
             }
-            let keyword = if redis {
-                line_start
-            } else {
-                is_sql_keyword(&bytes[start..index])
-            };
-            if keyword {
-                push(&mut tokens, index, TokenKind::Keyword);
+            if line_start {
+                tokens.push(Token {
+                    from: start,
+                    to: index,
+                    kind: TokenKind::Keyword,
+                });
             }
-        } else if character.is_ascii_digit() && !redis {
-            while index < bytes.len() && (bytes[index].is_ascii_digit() || bytes[index] == b'.') {
-                index += 1;
-            }
-            push(&mut tokens, index, TokenKind::Number);
         } else {
             index += text[index..].chars().next().map_or(1, char::len_utf8);
         }
@@ -1600,6 +1653,10 @@ mod tests {
             (MYSQL, "DELETE FROM users # WHERE id = 5"),
             (MYSQL, "DELETE FROM users -- WHERE id = 5"),
             (MYSQL, "/*!50000 DROP TABLE users */"),
+            (MYSQL, "/*M!100000 DROP TABLE users */"),
+            (PG, "UPDATE \"public\".\"users\" SET active = false"),
+            (MYSQL, "UPDATE `app`.`users` AS u SET active = false"),
+            (MYSQL, "UPDATE a JOIN b ON a.id = b.id SET a.x = 1"),
             (MYSQL, "SELECT `a``;'`; DELETE FROM notes"),
             (PG, "SELECT E'it\\'s'; TRUNCATE t;"),
             (PG, "SELECT e'\\\\'; DELETE FROM t"),
@@ -1863,6 +1920,35 @@ mod tests {
         assert_eq!(
             highlight(PG, "SELECT 'é").last().unwrap().to,
             "SELECT 'é".len()
+        );
+        let mysql_sql = "SELECT 'it\\'s', 1--1 # note\nFROM t";
+        let mysql_kinds: Vec<_> = highlight(MYSQL, mysql_sql)
+            .into_iter()
+            .map(|t| (&mysql_sql[t.from..t.to], t.kind))
+            .collect();
+        assert_eq!(
+            mysql_kinds,
+            vec![
+                ("SELECT", TokenKind::Keyword),
+                ("'it\\'s'", TokenKind::String),
+                ("1", TokenKind::Number),
+                ("1", TokenKind::Number),
+                ("# note", TokenKind::Comment),
+                ("FROM", TokenKind::Keyword),
+            ]
+        );
+        let nested_pg = "SELECT /* outer /* inner */ still */ 1";
+        let nested_kinds: Vec<_> = highlight(PG, nested_pg)
+            .into_iter()
+            .map(|t| (&nested_pg[t.from..t.to], t.kind))
+            .collect();
+        assert_eq!(
+            nested_kinds,
+            vec![
+                ("SELECT", TokenKind::Keyword),
+                ("/* outer /* inner */ still */", TokenKind::Comment),
+                ("1", TokenKind::Number),
+            ]
         );
     }
 

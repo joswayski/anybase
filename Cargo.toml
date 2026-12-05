@@ -28,7 +28,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "sync", "ti
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
 webpki-roots = "1"

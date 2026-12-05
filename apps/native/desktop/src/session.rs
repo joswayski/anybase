@@ -66,14 +66,21 @@ pub fn save(path: &Path, session: &Session) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let staged = path.with_extension("json.new");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&staged)?;
-    std::io::Write::write_all(&mut file, &serde_json::to_vec(session)?)?;
-    file.sync_all()?;
-    std::fs::rename(&staged, path)
+    let outcome = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&staged)?;
+        std::io::Write::write_all(&mut file, &serde_json::to_vec(session)?)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&staged, path)
+    })();
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    outcome
 }
 
 /// The saved session, read once: the file is removed whether or not it parses.

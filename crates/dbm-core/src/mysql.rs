@@ -923,6 +923,18 @@ fn mysql_param(value: &JsonValue, data_type: &str) -> Value {
                     return Value::UInt(integer);
                 }
             }
+            let lower_type = data_type.trim().to_ascii_lowercase();
+            if lower_type == "bool"
+                || lower_type == "boolean"
+                || lower_type.starts_with("tinyint(1)")
+            {
+                if text.eq_ignore_ascii_case("true") {
+                    return Value::Int(1);
+                }
+                if text.eq_ignore_ascii_case("false") {
+                    return Value::Int(0);
+                }
+            }
             Value::from(text.as_str())
         }
         JsonValue::Array(_) | JsonValue::Object(_) => Value::from(value.to_string()),
@@ -1302,6 +1314,18 @@ mod tests {
             Value::from("007")
         );
         assert_eq!(mysql_param(&JsonValue::Null, "int"), Value::NULL);
+        assert_eq!(
+            mysql_param(&JsonValue::from("true"), "tinyint(1)"),
+            Value::Int(1)
+        );
+        assert_eq!(
+            mysql_param(&JsonValue::from("false"), "tinyint(1)"),
+            Value::Int(0)
+        );
+        assert_eq!(
+            mysql_param(&JsonValue::from("TRUE"), "boolean"),
+            Value::Int(1)
+        );
         assert!(!is_integer_type("interval"));
         assert!(is_integer_type("int(11)"));
     }

@@ -218,6 +218,8 @@ fn scan_sql_words(engine: DatabaseEngine, sql: &str, mut on_word: impl FnMut(&st
                 let quote = character;
                 let backslash_escapes = escape_string || (mysql && quote != '`');
                 let is_string = quote == '\'' || (mysql && quote == '"');
+                let is_quoted_ident = (!mysql && quote == '"') || (mysql && quote == '`');
+                let inspect_contents = is_string || is_quoted_ident;
                 string_buf.clear();
                 index += 1;
                 while index < bytes.len() {
@@ -227,14 +229,14 @@ fn scan_sql_words(engine: DatabaseEngine, sql: &str, mut on_word: impl FnMut(&st
                     if backslash_escapes && current == '\\' {
                         index += 1;
                         if let Some((escaped, elen)) = next_char(index) {
-                            if is_string {
+                            if inspect_contents {
                                 string_buf.push(escaped);
                             }
                             index += elen;
                         }
                     } else if current == quote {
                         if bytes.get(index + 1) == Some(&(quote as u8)) {
-                            if is_string {
+                            if inspect_contents {
                                 string_buf.push(quote);
                             }
                             index += 2;
@@ -243,13 +245,13 @@ fn scan_sql_words(engine: DatabaseEngine, sql: &str, mut on_word: impl FnMut(&st
                             break;
                         }
                     } else {
-                        if is_string {
+                        if inspect_contents {
                             string_buf.push(current);
                         }
                         index += len;
                     }
                 }
-                let emitted_read_only = is_string && {
+                let emitted_read_only = inspect_contents && {
                     let trimmed = string_buf.trim().as_bytes();
                     trimmed.len() >= b"read_only".len()
                         && trimmed[trimmed.len() - b"read_only".len()..]
@@ -679,6 +681,7 @@ mod tests {
             "SELECT set_config('default_transaction_read_only', 'off', false)",
             "DO $$ BEGIN SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE; END $$",
             "/* note */ discard all",
+            "SET \"default_transaction_read_only\" = off",
         ] {
             assert!(reenables(Postgres, sql), "{sql}");
         }
@@ -686,6 +689,7 @@ mod tests {
             "SET SESSION TRANSACTION READ WRITE",
             "SET transaction_read_only = 0",
             "SET @@session.transaction_read_only = OFF",
+            "SET @@SESSION.`transaction_read_only` = 0",
             "SET SESSION tx_read_only = 0",
             "START TRANSACTION READ WRITE",
             "/*!40101 SET SESSION TRANSACTION READ WRITE */",

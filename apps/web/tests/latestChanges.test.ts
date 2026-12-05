@@ -107,6 +107,8 @@ describe("formatRelativeTime", () => {
     ["2026-10-04T10:00:00Z", "2 hours ago"],
     ["2026-10-01T12:00:00Z", "3 days ago"],
     ["2026-08-04T12:00:00Z", "2 months ago"],
+    ["2026-10-04T12:05:00Z", "0 seconds ago"],
+    ["not-a-date", ""],
   ])("formats %s as %s", (date, expected) => {
     expect(formatRelativeTime(date, now)).toBe(expected);
   });

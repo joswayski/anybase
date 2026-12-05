@@ -76,7 +76,15 @@ fn icon_directory() -> Option<std::path::PathBuf> {
     let path = directory.join("dbm.png");
     if std::fs::read(&path).ok().as_deref() != Some(ICON) {
         std::fs::create_dir_all(&directory).ok()?;
-        std::fs::write(&path, ICON).ok()?;
+        let staged = directory.join(format!("dbm.{}.png.tmp", std::process::id()));
+        if std::fs::write(&staged, ICON).is_err() {
+            let _ = std::fs::remove_file(&staged);
+            return None;
+        }
+        if std::fs::rename(&staged, &path).is_err() {
+            let _ = std::fs::remove_file(&staged);
+            return None;
+        }
     }
     Some(root)
 }

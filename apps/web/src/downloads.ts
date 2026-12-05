@@ -49,7 +49,7 @@ export function detectDownload({ userAgent, platform, maxTouchPoints = 0 }: Plat
   if (/android|iphone|ipad|ipod|mobile/i.test(hint)) return null;
   if (/mac/i.test(hint)) return maxTouchPoints > 1 ? null : "macos";
   if (/win/i.test(hint)) return "windows";
-  if (/linux|x11|cros/i.test(hint)) return "linux";
+  if (/linux|x11|cros/i.test(hint)) return /aarch64|arm64|armv/i.test(hint) ? null : "linux";
   return null;
 }
 

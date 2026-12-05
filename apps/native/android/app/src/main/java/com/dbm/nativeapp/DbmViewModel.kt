@@ -246,7 +246,11 @@ class DbmViewModel(application: Application, val demo: Boolean = false) : Androi
             if (foreground) start()
         }
     }
-    fun foreground() { foreground = true; if (!closing) start() }
+    fun foreground() {
+        bridge.invalidateCaBundleCache()
+        foreground = true
+        if (!closing) start()
+    }
     override fun onCleared() { epoch++; CoroutineScope(Dispatchers.IO).launch { bridge.close() } }
     private fun command(name: String, id: String? = null) = buildJsonObject { put("command", name); id?.let { put("profile_id", it) } }
 }

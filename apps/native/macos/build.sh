@@ -43,6 +43,7 @@ for arch in "${arches[@]}"; do
   xcrun swiftc -swift-version 5 -O -whole-module-optimization -framework AppKit -target "$arch-apple-macosx13.0" \
     -import-objc-header "$root/apps/native/bridge/include/dbm_bridge.h" \
     -L "$dylib_dir" -ldbm_native_bridge \
+    -Xlinker -dead_strip \
     -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
     "$root"/apps/native/macos/Sources/*.swift \
     -o "$dylib_dir/dbm"
