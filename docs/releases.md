@@ -72,7 +72,8 @@ for it and then releases everything merged since.
 | `DBM-Linux-x86_64.AppImage` | Install on Linux (zstd-compressed), and updates for AppImage copies (native and former Tauri) |
 | `DBM-Linux-x64` | Native updater for a bare Linux executable |
 | `*.dbmpatch` | Patch updates from the 20 newest earlier releases (see [Patch updates](#patch-updates)) |
-| `*.sig` | Updater signature for each updater artifact (patches' signatures are in the manifest) |
+| `*.sig` | Minisign updater signature for each updater artifact (patches' signatures are in the manifest) |
+| `*.mldsa65.sig` | Optional post-quantum FIPS 204 ML-DSA-65 sidecar signature for each updater artifact and patch when the `anybase_update` ML-DSA-65 key is stored in `production/signing/release` |
 | `native-latest.json` | Native updater manifest |
 | `latest.json` | Tauri-updater-format manifest, for installs of the former Tauri app |
 | `SHA256SUMS` | Checksums of every asset |
@@ -118,8 +119,10 @@ button appears above the installed version. Failed manual checks offer
 and **Not now**. Installing downloads the platform's artifact, verifies its minisign signature
 against the public key in `crates/dbm-update` (including that the signed
 `file:` name in the trusted comment matches the artifact's URL, so release
-assets must keep the name they were signed under), saves the open tabs, swaps
-it in, and restarts.
+assets must keep the name they were signed under) — and, in builds compiled with
+`ANYBASE_UPDATE_MLDSA_PUBLIC_KEY`, also verifies the `<url>.mldsa65.sig` FIPS 204
+ML-DSA-65 post-quantum signature over the artifact name and SHA-256 — saves the
+open tabs, swaps it in, and restarts.
 When the release has a patch from the installed build, it downloads that
 instead (see [Patch updates](#patch-updates)).
 

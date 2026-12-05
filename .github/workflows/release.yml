@@ -41,6 +41,10 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  AWS_REGION: us-east-1
+  RELEASE_SIGNER_ROLE: arn:aws:iam::395451633568:role/production-dbm-release-signer
+
 jobs:
   prepare:
     name: Tag and draft the release
@@ -149,6 +153,9 @@ jobs:
     environment: release
     runs-on: macos-15
     timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
     env:
       DBM_NATIVE_BUILD: ${{ needs.prepare.outputs.build }}
       DBM_NATIVE_VERSION: ${{ needs.prepare.outputs.display_version }}
@@ -159,6 +166,30 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
+      - uses: aws-actions/configure-aws-credentials@v6.2.3
+        with:
+          role-to-assume: ${{ env.RELEASE_SIGNER_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Load optional ML-DSA-65 post-quantum updater key
+        shell: bash
+        run: |
+          set -euo pipefail
+          raw="$(aws secretsmanager get-secret-value --secret-id production/signing/release --query SecretString --output text)"
+          mldsa_pub="$(jq -r '.anybase_update.mldsa65_public_key // empty' <<<"$raw" | tr -d '\r\n')"
+          mldsa_seed="$(jq -r '.anybase_update.mldsa65_seed // empty' <<<"$raw" | tr -d '\r\n')"
+          unset raw
+          if [[ -n "$mldsa_pub" && -n "$mldsa_seed" ]]; then
+            echo "::add-mask::$mldsa_seed"
+            seed_path="$RUNNER_TEMP/anybase-mldsa65.seed"
+            (umask 077 && printf '%s' "$mldsa_seed" > "$seed_path")
+            unset mldsa_seed
+            {
+              printf 'ANYBASE_UPDATE_MLDSA_PUBLIC_KEY=%s\n' "$mldsa_pub"
+              printf 'ANYBASE_UPDATE_MLDSA_SEED_FILE=%s\n' "$seed_path"
+            } >> "$GITHUB_ENV"
+          else
+            echo "No anybase_update ML-DSA-65 key stored in production/signing/release; building minisign-only."
+          fi
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.94.0
@@ -269,9 +300,12 @@ jobs:
           spctl --assess --type open --context context:primary-signature \
             --verbose=2 "$out/DBM-macOS.dmg"
       - name: Sign the updater archives with the release key
+        shell: bash
         run: |
+          set -euo pipefail
           cargo build --locked --release -p dbm-sign
           target/release/dbm-sign target/native/release/DBM-macOS.zip target/native/release/DBM.app.tar.gz
+          rm -f "$RUNNER_TEMP/anybase-mldsa65.seed"
       # Patch updates rebuild the app file by file from the installed copy
       # (docs/releases.md#patch-updates). This checks, on a Mac, that a patch
       # from the previous release rebuilds an app that passes the updater's
@@ -300,6 +334,10 @@ jobs:
           rebuilt="$(target/release/dbm-delta apply "$previous/update.dbmpatch" "$from" \
             "$DBM_NATIVE_BUILD" "$installed" "$previous/stage")"
           codesign --verify --deep --strict --verbose=2 "$rebuilt"
+      - name: Remove temporary ML-DSA-65 seed
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/anybase-mldsa65.seed"
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos
@@ -310,6 +348,9 @@ jobs:
     name: Build and sign (${{ matrix.os }})
     needs: prepare
     environment: release
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: true
       matrix:
@@ -337,6 +378,34 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
+      - uses: aws-actions/configure-aws-credentials@v6.2.3
+        with:
+          role-to-assume: ${{ env.RELEASE_SIGNER_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Load optional ML-DSA-65 post-quantum updater key
+        shell: bash
+        run: |
+          set -euo pipefail
+          raw="$(aws secretsmanager get-secret-value --secret-id production/signing/release --query SecretString --output text)"
+          mldsa_pub="$(jq -r '.anybase_update.mldsa65_public_key // empty' <<<"$raw" | tr -d '\r\n')"
+          mldsa_seed="$(jq -r '.anybase_update.mldsa65_seed // empty' <<<"$raw" | tr -d '\r\n')"
+          unset raw
+          if [[ -n "$mldsa_pub" && -n "$mldsa_seed" ]]; then
+            echo "::add-mask::$mldsa_seed"
+            seed_path="$RUNNER_TEMP/anybase-mldsa65.seed"
+            (umask 077 && printf '%s' "$mldsa_seed" > "$seed_path")
+            unset mldsa_seed
+            seed_path_cli="$seed_path"
+            if command -v cygpath >/dev/null 2>&1; then
+              seed_path_cli="$(cygpath -m "$seed_path")"
+            fi
+            {
+              printf 'ANYBASE_UPDATE_MLDSA_PUBLIC_KEY=%s\n' "$mldsa_pub"
+              printf 'ANYBASE_UPDATE_MLDSA_SEED_FILE=%s\n' "$seed_path_cli"
+            } >> "$GITHUB_ENV"
+          else
+            echo "No anybase_update ML-DSA-65 key stored in production/signing/release; building minisign-only."
+          fi
       - name: Native Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -374,6 +443,10 @@ jobs:
           APPIMAGETOOL="$RUNNER_TEMP/appimagetool" bash apps/native/gtk/appimage.sh \
             "${{ matrix.app }}/target/release/${{ matrix.binary }}" release/DBM-Linux-x86_64.AppImage
           "${{ matrix.signer }}" release/DBM-Linux-x86_64.AppImage
+      - name: Remove temporary ML-DSA-65 seed
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/anybase-mldsa65.seed"
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ runner.os }}
@@ -386,6 +459,9 @@ jobs:
     environment: release
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
     env:
       APP_VERSION: ${{ needs.prepare.outputs.app_version }}
       DBM_UPDATE_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -394,6 +470,28 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
+      - uses: aws-actions/configure-aws-credentials@v6.2.3
+        with:
+          role-to-assume: ${{ env.RELEASE_SIGNER_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Load optional ML-DSA-65 post-quantum updater key
+        shell: bash
+        run: |
+          set -euo pipefail
+          raw="$(aws secretsmanager get-secret-value --secret-id production/signing/release --query SecretString --output text)"
+          mldsa_pub="$(jq -r '.anybase_update.mldsa65_public_key // empty' <<<"$raw" | tr -d '\r\n')"
+          mldsa_seed="$(jq -r '.anybase_update.mldsa65_seed // empty' <<<"$raw" | tr -d '\r\n')"
+          unset raw
+          if [[ -n "$mldsa_pub" && -n "$mldsa_seed" ]]; then
+            echo "::add-mask::$mldsa_seed"
+            seed_path="$RUNNER_TEMP/anybase-mldsa65.seed"
+            (umask 077 && printf '%s' "$mldsa_seed" > "$seed_path")
+            unset mldsa_seed
+            {
+              printf 'ANYBASE_UPDATE_MLDSA_PUBLIC_KEY=%s\n' "$mldsa_pub"
+              printf 'ANYBASE_UPDATE_MLDSA_SEED_FILE=%s\n' "$seed_path"
+            } >> "$GITHUB_ENV"
+          fi
       - uses: actions/download-artifact@v4
         with:
           name: release-Windows
@@ -417,6 +515,11 @@ jobs:
             apps/native/windows/installer.nsi
           cargo build --locked --release -p dbm-sign
           target/release/dbm-sign release/DBM-Windows-x64-setup.exe
+          rm -f "$RUNNER_TEMP/anybase-mldsa65.seed"
+      - name: Remove temporary ML-DSA-65 seed
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/anybase-mldsa65.seed"
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows-installer
@@ -432,6 +535,9 @@ jobs:
     environment: release
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -446,6 +552,28 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
+      - uses: aws-actions/configure-aws-credentials@v6.2.3
+        with:
+          role-to-assume: ${{ env.RELEASE_SIGNER_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Load optional ML-DSA-65 post-quantum updater key
+        shell: bash
+        run: |
+          set -euo pipefail
+          raw="$(aws secretsmanager get-secret-value --secret-id production/signing/release --query SecretString --output text)"
+          mldsa_pub="$(jq -r '.anybase_update.mldsa65_public_key // empty' <<<"$raw" | tr -d '\r\n')"
+          mldsa_seed="$(jq -r '.anybase_update.mldsa65_seed // empty' <<<"$raw" | tr -d '\r\n')"
+          unset raw
+          if [[ -n "$mldsa_pub" && -n "$mldsa_seed" ]]; then
+            echo "::add-mask::$mldsa_seed"
+            seed_path="$RUNNER_TEMP/anybase-mldsa65.seed"
+            (umask 077 && printf '%s' "$mldsa_seed" > "$seed_path")
+            unset mldsa_seed
+            {
+              printf 'ANYBASE_UPDATE_MLDSA_PUBLIC_KEY=%s\n' "$mldsa_pub"
+              printf 'ANYBASE_UPDATE_MLDSA_SEED_FILE=%s\n' "$seed_path"
+            } >> "$GITHUB_ENV"
+          fi
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.94.0
@@ -467,6 +595,11 @@ jobs:
           if (( ${#signed[@]} > 0 )); then
             target/release/dbm-sign "${signed[@]}"
           fi
+          rm -f "$RUNNER_TEMP/anybase-mldsa65.seed"
+      - name: Remove temporary ML-DSA-65 seed
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/anybase-mldsa65.seed"
       - uses: actions/upload-artifact@v4
         with:
           name: patches-${{ matrix.asset }}
@@ -575,7 +708,7 @@ jobs:
             cat "$manifest"
           done
           cp native-latest.json latest.json assets/
-          cp patches/*.dbmpatch assets/ 2>/dev/null || true
+          cp patches/*.dbmpatch patches/*.dbmpatch.mldsa65.sig assets/ 2>/dev/null || true
       - name: Add Anybase-named first-install downloads
         working-directory: assets
         run: |

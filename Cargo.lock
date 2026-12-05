@@ -675,9 +675,11 @@ dependencies = [
 name = "dbm-sign"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64",
  "minisign",
  "minisign-verify",
+ "sha2 0.10.9",
 ]
 
 [[package]]

@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub mod patch;
 
@@ -30,6 +31,28 @@ pub const PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZX
 
 /// Downloads larger than this are refused.
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+/// Sidecar `.mldsa65.sig` files carry a base64-encoded 3,309-byte FIPS 204
+/// ML-DSA-65 signature (~4.4 KiB).
+const MAX_MLDSA_SIGNATURE_BYTES: u64 = 8 * 1024;
+const MLDSA_DOMAIN: &str = "anybase-update-mldsa65-v1";
+const MLDSA65_PUBLIC_KEY_LEN: usize = 1952;
+const MLDSA65_SIGNATURE_LEN: usize = 3309;
+
+/// Optional FIPS 204 ML-DSA-65 public key embedded at build time via
+/// `ANYBASE_UPDATE_MLDSA_PUBLIC_KEY`. When present, downloaded artifacts and
+/// delta patches must pass BOTH minisign and ML-DSA-65 verification.
+pub fn mldsa_public_key() -> Option<String> {
+    if cfg!(debug_assertions)
+        && let Ok(value) = std::env::var("ANYBASE_UPDATE_MLDSA_PUBLIC_KEY")
+    {
+        let trimmed = value.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    option_env!("ANYBASE_UPDATE_MLDSA_PUBLIC_KEY")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
 
 /// This build's number, set by the release workflow through `DBM_NATIVE_BUILD`
 /// (the release date and revision, e.g. 2026092802). Development builds have
@@ -460,6 +483,85 @@ fn url_file_name(url: &str) -> Option<&str> {
     path.rsplit('/').next().filter(|name| !name.is_empty())
 }
 
+/// Inserts `.mldsa65.sig` onto the path segment of `url`, keeping any query or
+/// fragment intact.
+fn sidecar_mldsa_url(url: &str) -> String {
+    match url.find(['?', '#']) {
+        Some(index) => format!("{}.mldsa65.sig{}", &url[..index], &url[index..]),
+        None => format!("{url}.mldsa65.sig"),
+    }
+}
+
+fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
+    let bytes = bytes.as_ref();
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Canonical domain-separated message signed by `tools/dbm-sign` with FIPS 204
+/// ML-DSA-65 for an artifact or delta patch.
+pub fn mldsa_signing_message(file_name: &str, sha256_hex: &str) -> Vec<u8> {
+    format!("{MLDSA_DOMAIN}\n{file_name}\n{sha256_hex}\n").into_bytes()
+}
+
+/// Verifies a base64-encoded FIPS 204 ML-DSA-65 signature over the filename
+/// extracted from `url` and the lowercase hex SHA-256 `sha256_hex`.
+pub fn verify_mldsa_digest(
+    sha256_hex: &str,
+    url: &str,
+    signature_b64: &str,
+    public_key_b64: &str,
+) -> Result<(), String> {
+    let file_name = url_file_name(url).ok_or_else(|| {
+        "The update's post-quantum signature could not be bound to a file name; it was not installed."
+            .to_owned()
+    })?;
+    let public_key = base64::engine::general_purpose::STANDARD
+        .decode(public_key_b64.trim())
+        .map_err(|_| "The update post-quantum key is not valid base64.".to_owned())?;
+    if public_key.len() != MLDSA65_PUBLIC_KEY_LEN {
+        return Err("The update post-quantum key is invalid.".into());
+    }
+    let signature = base64::engine::general_purpose::STANDARD
+        .decode(signature_b64.trim())
+        .map_err(|_| "The update post-quantum signature is not valid base64.".to_owned())?;
+    if signature.len() != MLDSA65_SIGNATURE_LEN {
+        return Err("The update post-quantum signature is invalid.".into());
+    }
+    let message = mldsa_signing_message(file_name, sha256_hex);
+    aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ML_DSA_65, &public_key)
+        .verify(&message, &signature)
+        .map_err(|_| {
+            "The update's post-quantum signature does not match; it was not installed.".to_owned()
+        })
+}
+
+fn fetch_and_verify_mldsa(
+    sha256_hex: &str,
+    url: &str,
+    mldsa_key: Option<&str>,
+) -> Result<(), String> {
+    let Some(public_key) = mldsa_key else {
+        return Ok(());
+    };
+    let sidecar_url = sidecar_mldsa_url(url);
+    let bytes = fetch(&sidecar_url, MAX_MLDSA_SIGNATURE_BYTES).map_err(|error| {
+        format!("Couldn't download the update's post-quantum signature: {error}")
+    })?;
+    let signature_b64 = std::str::from_utf8(&bytes)
+        .map_err(|_| "The update post-quantum signature is not text.".to_owned())?;
+    verify_mldsa_digest(sha256_hex, url, signature_b64, public_key)
+}
+
+struct VerifyKeys<'a> {
+    minisign_public_key: &'a str,
+    mldsa_public_key: Option<&'a str>,
+}
+
 /// Downloads `update` into `directory`, verifies it, and returns what
 /// replaces this install: the executable, the AppImage, the macOS app
 /// archive, or, after a patch update, the rebuilt macOS app folder. Nothing
@@ -469,8 +571,13 @@ fn url_file_name(url: &str) -> Option<&str> {
 /// whole file directly to disk while streaming signature verification.
 pub fn download(update: &Available, directory: &Path) -> Result<PathBuf, String> {
     let public_key = debug_override("DBM_UPDATE_PUBLIC_KEY", PUBLIC_KEY);
+    let mldsa_key = mldsa_public_key();
+    let keys = VerifyKeys {
+        minisign_public_key: &public_key,
+        mldsa_public_key: mldsa_key.as_deref(),
+    };
     if let Some(patch) = &update.patch {
-        match patched(update.build, patch, &public_key, directory) {
+        match patched(update.build, patch, &keys, directory) {
             Ok(path) => return Ok(path),
             Err(_) => {
                 let _ = std::fs::remove_dir_all(directory.join("patched"));
@@ -481,7 +588,7 @@ pub fn download(update: &Available, directory: &Path) -> Result<PathBuf, String>
         &update.url,
         MAX_DOWNLOAD_BYTES,
         &update.signature,
-        &public_key,
+        &keys,
         directory,
         url_file_name(&update.url).unwrap_or("dbm-update"),
     )
@@ -493,11 +600,20 @@ pub fn download(update: &Available, directory: &Path) -> Result<PathBuf, String>
 fn patched(
     to_build: u64,
     patch: &Patch,
-    public_key: &str,
+    keys: &VerifyKeys<'_>,
     directory: &Path,
 ) -> Result<PathBuf, String> {
     let data = fetch(&patch.url, patch.size.min(MAX_DOWNLOAD_BYTES))?;
-    verify_artifact(&data, &patch.signature, public_key, &patch.url)?;
+    verify_artifact(
+        &data,
+        &patch.signature,
+        keys.minisign_public_key,
+        &patch.url,
+    )?;
+    if keys.mldsa_public_key.is_some() {
+        let digest = hex_digest(Sha256::digest(&data));
+        fetch_and_verify_mldsa(&digest, &patch.url, keys.mldsa_public_key)?;
+    }
     let (layout, install) = installed().map_err(|error| error.to_string())?;
     let expected = patch::Expected {
         layout,
@@ -566,25 +682,27 @@ fn safe_file_name(name: &str) -> &str {
 }
 
 /// Streams a full artifact directly to a temporary file while verifying its
-/// minisign signature in 64 KiB chunks, then atomically renames it into place.
-/// Any download, size, or signature failure deletes the temporary file.
+/// minisign signature (and computing its SHA-256 for optional ML-DSA-65
+/// hybrid verification) in 64 KiB chunks, then atomically renames it into
+/// place. Any download, size, or signature failure deletes the temporary file.
 fn fetch_verified_to_file(
     url: &str,
     limit: u64,
     signature: &str,
-    public_key: &str,
+    keys: &VerifyKeys<'_>,
     directory: &Path,
     name: &str,
 ) -> Result<PathBuf, String> {
     use std::io::Write;
 
-    let key = minisign_verify::PublicKey::decode(&decode_text(public_key, "key")?)
+    let key = minisign_verify::PublicKey::decode(&decode_text(keys.minisign_public_key, "key")?)
         .map_err(|_| "The update key is invalid.".to_owned())?;
     let signature = minisign_verify::Signature::decode(&decode_text(signature, "signature")?)
         .map_err(|_| "The update signature is invalid.".to_owned())?;
     let mut verifier = key
         .verify_stream(&signature)
         .map_err(|_| "The update signature is invalid.".to_owned())?;
+    let mut hasher = Sha256::new();
 
     let response = agent()
         .get(url)
@@ -624,6 +742,7 @@ fn fetch_verified_to_file(
             }
             let chunk = &buf[..count];
             verifier.update(chunk);
+            hasher.update(chunk);
             writer
                 .write_all(chunk)
                 .map_err(|error| format!("Couldn't save the update: {error}"))?;
@@ -640,6 +759,10 @@ fn fetch_verified_to_file(
             "The update's signature does not match; it was not installed.".to_owned()
         })?;
         verified_name_matches(signature.trusted_comment(), url)?;
+        if keys.mldsa_public_key.is_some() {
+            let digest = hex_digest(hasher.finalize());
+            fetch_and_verify_mldsa(&digest, url, keys.mldsa_public_key)?;
+        }
         std::fs::rename(&temp_path, &final_path)
             .map_err(|error| format!("Couldn't save the update: {error}"))?;
         Ok(())
@@ -959,5 +1082,68 @@ mod tests {
             provider.kx_groups.first().map(|group| group.name()),
             Some(rustls::NamedGroup::X25519MLKEM768)
         );
+    }
+
+    #[test]
+    fn mldsa_sidecar_url_preserves_query_and_fragment() {
+        assert_eq!(
+            sidecar_mldsa_url("https://example.com/DBM-Linux-x64"),
+            "https://example.com/DBM-Linux-x64.mldsa65.sig"
+        );
+        assert_eq!(
+            sidecar_mldsa_url("https://example.com/DBM-Linux-x64?raw=1#frag"),
+            "https://example.com/DBM-Linux-x64.mldsa65.sig?raw=1#frag"
+        );
+    }
+
+    #[test]
+    fn mldsa_hybrid_signature_verifies_and_rejects_tampering_or_wrong_file() {
+        use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65_SIGNING, PqdsaKeyPair};
+
+        let seed = [0x5Au8; 32];
+        let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed).unwrap();
+        let pub_b64 = base64::engine::general_purpose::STANDARD.encode(pair.public_key().as_ref());
+
+        let data = b"anybase signed release artifact";
+        let digest = hex_digest(Sha256::digest(data));
+        let url =
+            "https://github.com/joswayski/anybase/releases/download/v2026.12.05.1/DBM-Linux-x64";
+        let message = mldsa_signing_message("DBM-Linux-x64", &digest);
+        let mut sig = vec![0u8; ML_DSA_65_SIGNING.signature_len()];
+        let len = pair.sign(&message, &mut sig).unwrap();
+        sig.truncate(len);
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(&sig);
+
+        assert_eq!(
+            verify_mldsa_digest(&digest, url, &sig_b64, &pub_b64),
+            Ok(())
+        );
+        assert_eq!(
+            verify_mldsa_digest(&digest, &format!("{url}?raw=1"), &sig_b64, &pub_b64),
+            Ok(())
+        );
+        // Wrong file name is rejected.
+        assert!(
+            verify_mldsa_digest(
+                &digest,
+                "https://github.com/joswayski/anybase/releases/download/v2026.12.05.1/DBM-Windows-x64.exe",
+                &sig_b64,
+                &pub_b64
+            )
+            .is_err()
+        );
+        // Tampered digest is rejected.
+        let wrong_digest = hex_digest(Sha256::digest(b"tampered bytes"));
+        assert!(verify_mldsa_digest(&wrong_digest, url, &sig_b64, &pub_b64).is_err());
+        // Tampered signature byte is rejected.
+        let mut bad_sig = sig.clone();
+        bad_sig[0] ^= 0xFF;
+        let bad_sig_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_sig);
+        assert!(verify_mldsa_digest(&digest, url, &bad_sig_b64, &pub_b64).is_err());
+        // Different key is rejected.
+        let other = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[0xA5u8; 32]).unwrap();
+        let other_pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(other.public_key().as_ref());
+        assert!(verify_mldsa_digest(&digest, url, &sig_b64, &other_pub_b64).is_err());
     }
 }
