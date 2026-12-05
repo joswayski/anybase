@@ -222,6 +222,17 @@ pub fn render(list: &DisplayList, width: u32, height: u32, scale: f32, clear: Co
                     );
                 }
             }
+            Shape::Line { a, b, stroke } => {
+                if let Some(p) = polyline(&[*a, *b], false) {
+                    let s = SkStroke {
+                        width: stroke.width,
+                        line_cap: tiny_skia::LineCap::Round,
+                        line_join: tiny_skia::LineJoin::Round,
+                        ..Default::default()
+                    };
+                    pm.stroke_path(&p, &paint(stroke.color), &s, t, mask);
+                }
+            }
             Shape::Path {
                 points,
                 closed,

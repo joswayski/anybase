@@ -1129,8 +1129,11 @@ pub fn filter_schema_nodes(nodes: &[SchemaNode], query: &str) -> Vec<SchemaNode>
                 }
                 let children = visit(&node.children, query);
                 (!children.is_empty()).then(|| SchemaNode {
+                    name: node.name.clone(),
+                    kind: node.kind.clone(),
+                    schema: node.schema.clone(),
+                    table: node.table.clone(),
                     children,
-                    ..node.clone()
                 })
             })
             .collect()

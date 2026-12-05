@@ -54,10 +54,7 @@ enum Icon {
             }
         case .refresh:
             // Grid coordinates grow downward, as in the egui host.
-            let points = (0...20).map { i -> (CGFloat, CGFloat) in
-                let angle = (-40 + CGFloat(i) * 14) * .pi / 180
-                return (8 + 4.8 * cos(angle), 8 + 4.8 * sin(angle))
-            }
+            let points = Self.refreshArcPoints
             path.move(to: p(points[0].0, points[0].1))
             points.dropFirst().forEach { path.line(to: p($0.0, $0.1)) }
             let end = points[points.count - 1]
@@ -123,6 +120,11 @@ enum Icon {
         path.stroke()
     }
 
+    private static let refreshArcPoints: [(CGFloat, CGFloat)] = (0...20).map { i in
+        let angle = (-40 + CGFloat(i) * 14) * .pi / 180
+        return (8 + 4.8 * cos(angle), 8 + 4.8 * sin(angle))
+    }
+
     func image(size: CGFloat = 14, color: NSColor) -> NSImage {
         let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
             self.draw(in: rect, color: color)
@@ -135,8 +137,8 @@ enum Icon {
 
 /// A non-interactive icon.
 final class IconView: NSView {
-    var icon: Icon { didSet { needsDisplay = true } }
-    var color: NSColor { didSet { needsDisplay = true } }
+    var icon: Icon { didSet { if icon != oldValue { needsDisplay = true } } }
+    var color: NSColor { didSet { if color != oldValue { needsDisplay = true } } }
 
     init(_ icon: Icon, size: CGFloat = 14, color: NSColor = Graphite.muted) {
         self.icon = icon

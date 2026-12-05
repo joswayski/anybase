@@ -22,10 +22,25 @@ use crate::storage::LocalStore;
 /// limit the connection counts as lost and is reopened.
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
 
+struct ProfileLifecycle {
+    lock: Arc<Mutex<()>>,
+    generation: u64,
+}
+
+impl Default for ProfileLifecycle {
+    fn default() -> Self {
+        Self {
+            lock: Arc::new(Mutex::new(())),
+            generation: 0,
+        }
+    }
+}
+
 pub struct AppState {
     pub store: LocalStore,
     pub credentials: CredentialStore,
     pub sessions: Mutex<HashMap<Uuid, Arc<DbSession>>>,
+    lifecycle: std::sync::Mutex<HashMap<Uuid, ProfileLifecycle>>,
 }
 
 impl AppState {
@@ -34,6 +49,7 @@ impl AppState {
             store: LocalStore::new()?,
             credentials: CredentialStore::default(),
             sessions: Mutex::new(HashMap::new()),
+            lifecycle: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -42,7 +58,44 @@ impl AppState {
             store: LocalStore::from_path(path)?,
             credentials: CredentialStore::in_memory(),
             sessions: Mutex::new(HashMap::new()),
+            lifecycle: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_store(store: LocalStore) -> Self {
+        Self {
+            store,
+            credentials: CredentialStore::default(),
+            sessions: Mutex::new(HashMap::new()),
+            lifecycle: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn profile_lock(&self, profile_id: Uuid) -> Arc<Mutex<()>> {
+        let mut map = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.entry(profile_id).or_default().lock.clone()
+    }
+
+    fn generation(&self, profile_id: Uuid) -> u64 {
+        let map = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&profile_id).map_or(0, |entry| entry.generation)
+    }
+
+    fn bump_generation(&self, profile_id: Uuid) -> u64 {
+        let mut map = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.entry(profile_id).or_default();
+        entry.generation = entry.generation.wrapping_add(1);
+        entry.generation
     }
 
     pub async fn session(&self, profile_id: Uuid) -> AppResult<Arc<DbSession>> {
@@ -90,12 +143,33 @@ impl AppState {
             .collect())
     }
 
-    pub async fn connect(&self, profile: ConnectionProfile) -> AppResult<Arc<DbSession>> {
-        let password = self.credentials.get_password(profile.id)?;
-        let session = Arc::new(DbSession::connect(profile.clone(), password).await?);
+    async fn get_password_async(&self, profile_id: Uuid) -> AppResult<Option<String>> {
+        let credentials = self.credentials.clone();
+        tokio::task::spawn_blocking(move || credentials.get_password(profile_id))
+            .await
+            .map_err(|error| AppError::Credential(error.to_string()))?
+    }
+
+    async fn connect_locked(
+        &self,
+        profile: ConnectionProfile,
+        generation: u64,
+    ) -> AppResult<Arc<DbSession>> {
+        let profile_id = profile.id;
+        let password = self.get_password_async(profile_id).await?;
+        let session = Arc::new(DbSession::connect(profile, password).await?);
+        if self.generation(profile_id) != generation {
+            session.close().await;
+            return Err(AppError::NotConnected);
+        }
         let previous = {
             let mut sessions = self.sessions.lock().await;
-            sessions.insert(profile.id, session.clone())
+            if self.generation(profile_id) != generation {
+                drop(sessions);
+                session.close().await;
+                return Err(AppError::NotConnected);
+            }
+            sessions.insert(profile_id, session.clone())
         };
         if let Some(previous) = previous {
             previous.close().await;
@@ -103,18 +177,54 @@ impl AppState {
         Ok(session)
     }
 
+    pub async fn connect(&self, profile: ConnectionProfile) -> AppResult<Arc<DbSession>> {
+        let lock = self.profile_lock(profile.id);
+        let _guard = lock.lock().await;
+        let generation = self.generation(profile.id);
+        self.connect_locked(profile, generation).await
+    }
+
+    async fn reconnect_if_same(
+        &self,
+        profile_id: Uuid,
+        failed: &Arc<DbSession>,
+    ) -> AppResult<Arc<DbSession>> {
+        let lock = self.profile_lock(profile_id);
+        let _guard = lock.lock().await;
+        let current = self.sessions.lock().await.get(&profile_id).cloned();
+        match current {
+            None => Err(AppError::NotConnected),
+            Some(existing) if !Arc::ptr_eq(&existing, failed) => Ok(existing),
+            Some(_) => {
+                let generation = self.generation(profile_id);
+                self.connect_locked(failed.profile().clone(), generation)
+                    .await
+            }
+        }
+    }
+
     pub async fn connect_database(
         &self,
         profile_id: Uuid,
         database: &str,
     ) -> AppResult<Arc<DbSession>> {
-        let mut profile = self.profile(profile_id)?;
+        let store = self.store.clone();
+        let mut profile = tokio::task::spawn_blocking(move || {
+            store
+                .get_profile(profile_id)?
+                .ok_or(AppError::ProfileNotFound)
+        })
+        .await
+        .map_err(|error| AppError::Storage(error.to_string()))??;
         profile.default_database = database.trim().to_owned();
         profile.validate()?;
         let session = self.connect(profile).await?;
         // Only a successful switch replaces the saved connection target.
-        self.store
-            .remember_database(profile_id, &session.profile().default_database)?;
+        let store = self.store.clone();
+        let remembered = session.profile().default_database.clone();
+        tokio::task::spawn_blocking(move || store.remember_database(profile_id, &remembered))
+            .await
+            .map_err(|error| AppError::Storage(error.to_string()))??;
         Ok(session)
     }
 
@@ -133,7 +243,7 @@ impl AppState {
                 tracing::info!(%profile_id, "database connection lost; reconnecting");
                 // Reconnect with the session's own profile so a database the user
                 // switched to stays selected instead of reverting to the saved default.
-                let session = self.connect(session.profile().clone()).await?;
+                let session = self.reconnect_if_same(profile_id, &session).await?;
                 operation(session).await
             }
             result => result,
@@ -141,9 +251,28 @@ impl AppState {
     }
 
     pub async fn disconnect(&self, profile_id: Uuid) {
+        self.bump_generation(profile_id);
         let previous = self.sessions.lock().await.remove(&profile_id);
         if let Some(previous) = previous {
             previous.close().await;
+        }
+    }
+
+    pub async fn close_all(&self) {
+        let sessions: Vec<Arc<DbSession>> = {
+            let mut map = self.sessions.lock().await;
+            let mut lifecycle = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (&profile_id, entry) in lifecycle.iter_mut() {
+                let _ = profile_id;
+                entry.generation = entry.generation.wrapping_add(1);
+            }
+            map.drain().map(|(_, session)| session).collect()
+        };
+        for session in sessions {
+            session.close().await;
         }
     }
 
@@ -180,7 +309,8 @@ impl AppState {
         if let Some(sql) = history_text(session.profile().engine, &request.sql) {
             // The statement already ran: failing to record it must not hide
             // its result, or the user would run it again.
-            if let Err(error) = self.store.add_history(&QueryHistoryEntry {
+            let store = self.store.clone();
+            let entry = QueryHistoryEntry {
                 id: Uuid::new_v4(),
                 profile_id: request.profile_id,
                 database,
@@ -188,8 +318,12 @@ impl AppState {
                 executed_at: chrono::Utc::now(),
                 duration_ms: response.as_ref().map_or(0, |result| result.duration_ms),
                 success: response.is_ok(),
-            }) {
-                tracing::warn!(%error, "could not save query history");
+            };
+            let recorded = tokio::task::spawn_blocking(move || store.add_history(&entry)).await;
+            match recorded {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "could not save query history"),
+                Err(error) => tracing::warn!(%error, "could not save query history"),
             }
         }
         response
@@ -229,7 +363,7 @@ impl AppState {
         if result.as_ref().is_err_and(AppError::is_connection_lost) {
             // Prepare for the next explicit run, never replay the command
             // or hide its original error if reconnecting also fails.
-            let _ = self.connect(session.profile().clone()).await;
+            let _ = self.reconnect_if_same(profile_id, &session).await;
         }
         result
     }

@@ -574,10 +574,12 @@ impl Context {
                     }
                 };
                 let waited = self.time - since;
-                if waited >= TOOLTIP_DELAY && self.active.is_none() {
-                    self.paint_tooltip(rect, &text);
-                } else {
-                    self.request_repaint_after(TOOLTIP_DELAY - waited);
+                if self.active.is_none() {
+                    if waited >= TOOLTIP_DELAY {
+                        self.paint_tooltip(rect, &text);
+                    } else {
+                        self.request_repaint_after(TOOLTIP_DELAY - waited);
+                    }
                 }
             }
             None => self.tip_id = None,
@@ -1046,6 +1048,21 @@ impl Context {
 
     pub fn data<T: Clone + 'static>(&self, id: Id) -> Option<T> {
         self.memory.get(&id)?.downcast_ref::<T>().cloned()
+    }
+
+    pub fn data_ref<T: 'static>(&self, id: Id) -> Option<&T> {
+        self.memory.get(&id)?.downcast_ref::<T>()
+    }
+
+    pub fn take_data<T: 'static>(&mut self, id: Id) -> Option<T> {
+        let entry = self.memory.remove(&id)?;
+        match entry.downcast::<T>() {
+            Ok(boxed) => Some(*boxed),
+            Err(other) => {
+                self.memory.insert(id, other);
+                None
+            }
+        }
     }
 
     pub fn data_mut<T: 'static>(&mut self, id: Id, default: impl FnOnce() -> T) -> &mut T {

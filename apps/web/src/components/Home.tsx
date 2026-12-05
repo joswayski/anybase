@@ -41,7 +41,6 @@ type HomeProps = {
 };
 
 export function Home({ latestChanges, builtAt }: HomeProps) {
-  const [now, setNow] = useState(builtAt);
   // undefined until the browser has been checked; null for phones and unknown systems.
   const [platform, setPlatform] = useState<DownloadId | null | undefined>(undefined);
   const [mobile, setMobile] = useState<MobileId | null>(null);
@@ -57,10 +56,6 @@ export function Home({ latestChanges, builtAt }: HomeProps) {
     };
     setMobile(detectMobile(hints));
     setPlatform(detectDownload(hints));
-
-    setNow(Date.now());
-    const interval = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(interval);
   }, []);
 
   const [hero, ...gallery] = SCREENSHOTS;
@@ -83,6 +78,14 @@ export function Home({ latestChanges, builtAt }: HomeProps) {
 
         <div className="mt-8 min-h-11">
           <DownloadAction platform={platform} mobile={mobile} />
+          <noscript>
+            <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
+              <a href={`${REPO_URL}/releases/latest`} className="download-button">
+                Download latest release
+              </a>
+              <SourceButton />
+            </div>
+          </noscript>
         </div>
 
         <FeedbackList />
@@ -95,7 +98,14 @@ export function Home({ latestChanges, builtAt }: HomeProps) {
           aria-label={`View screenshot: ${hero.caption}`}
           onClick={() => setViewing(0)}
         >
-          <img src={hero.src} alt={hero.alt} width={1600} height={1000} className="block h-auto w-full" />
+          <img
+            src={hero.src}
+            alt={hero.alt}
+            width={1600}
+            height={1000}
+            fetchPriority="high"
+            className="block h-auto w-full"
+          />
         </button>
         <ul className="mt-3 grid grid-cols-2 gap-3">
           {gallery.map((shot, index) => (
@@ -112,6 +122,7 @@ export function Home({ latestChanges, builtAt }: HomeProps) {
                   width={1600}
                   height={1000}
                   loading="lazy"
+                  decoding="async"
                   className="block h-auto w-full"
                 />
               </button>
@@ -136,29 +147,63 @@ export function Home({ latestChanges, builtAt }: HomeProps) {
         </ul>
       </section>
 
-      <section aria-labelledby="latest-changes-heading" className="mt-14 border-t border-border pt-10">
-        <h2 id="latest-changes-heading" className="section-label">
-          Latest changes
-        </h2>
-        <ol className="mt-6 space-y-5">
-          {latestChanges.map((change) => (
-            <li key={change.sha}>
-              <a
-                href={change.url}
-                target="_blank"
-                rel="noreferrer"
-                className="text-sm font-medium leading-snug text-ink no-underline underline-offset-4 transition-colors duration-150 ease-out hover:text-accent-text hover:underline"
-              >
-                {change.title}
-              </a>
-              <p className="mt-1.5 font-mono text-[0.6875rem] text-ink-faint">
-                <time dateTime={change.committedAt}>{formatRelativeTime(change.committedAt, now)}</time>
-              </p>
-            </li>
-          ))}
-        </ol>
-      </section>
+      <LatestChanges latestChanges={latestChanges} builtAt={builtAt} />
     </main>
+  );
+}
+
+function LatestChanges({ latestChanges, builtAt }: HomeProps) {
+  const [now, setNow] = useState(builtAt);
+
+  useEffect(() => {
+    let interval: number | undefined;
+    const start = () => {
+      setNow(Date.now());
+      if (interval === undefined) {
+        interval = window.setInterval(() => setNow(Date.now()), 60_000);
+      }
+    };
+    const stop = () => {
+      if (interval !== undefined) {
+        window.clearInterval(interval);
+        interval = undefined;
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+    if (!document.hidden) start();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+
+  return (
+    <section aria-labelledby="latest-changes-heading" className="mt-14 border-t border-border pt-10">
+      <h2 id="latest-changes-heading" className="section-label">
+        Latest changes
+      </h2>
+      <ol className="mt-6 space-y-5">
+        {latestChanges.map((change) => (
+          <li key={change.sha}>
+            <a
+              href={change.url}
+              target="_blank"
+              rel="noreferrer"
+              className="text-sm font-medium leading-snug text-ink no-underline underline-offset-4 transition-colors duration-150 ease-out hover:text-accent-text hover:underline"
+            >
+              {change.title}
+            </a>
+            <p className="mt-1.5 font-mono text-[0.6875rem] text-ink-faint">
+              <time dateTime={change.committedAt}>{formatRelativeTime(change.committedAt, now)}</time>
+            </p>
+          </li>
+        ))}
+      </ol>
+    </section>
   );
 }
 

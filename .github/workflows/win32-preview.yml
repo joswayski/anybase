@@ -36,7 +36,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Self-update an installed release to the latest
         shell: pwsh
-        run: apps/native/win32/bench/update-check.ps1 -FromTag '${{ inputs.update_from }}' -Out update-check
+        env:
+          UPDATE_FROM: ${{ inputs.update_from }}
+        run: apps/native/win32/bench/update-check.ps1 -FromTag $env:UPDATE_FROM -Out update-check
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -91,11 +93,13 @@ jobs:
       - name: Benchmark egui vs Win32
         if: github.event_name == 'push' || inputs.benchmark
         shell: pwsh
+        env:
+          BENCH_RUNS: ${{ inputs.runs || '3' }}
         run: >
           apps/native/win32/bench/bench.ps1
           -Egui egui.exe
           -Win32 apps/native/win32/target/release/dbm-win32.exe
-          -Runs ${{ inputs.runs || '3' }}
+          -Runs $env:BENCH_RUNS
           -Out bench-results
       - uses: actions/upload-artifact@v4
         if: always()

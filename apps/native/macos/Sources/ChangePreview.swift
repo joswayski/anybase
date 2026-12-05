@@ -81,8 +81,10 @@ private final class ChangePreviewCard: PanelView {
 
     /// Wide enough for two value boxes of the longest changed value.
     static func idealWidth(pending: PendingRow, columns: [Column]) -> CGFloat {
-        let longest = columns.indices.map { index in
-            max(displayValue(pending.original[index]).count, displayValue(pending.changes[index]).count)
+        let longest = columns.indices.compactMap { index -> Int? in
+            guard index < pending.original.count, index < pending.changes.count,
+                  !jsonValuesEqual(pending.changes[index], pending.original[index]) else { return nil }
+            return max(displayValue(pending.original[index]).count, displayValue(pending.changes[index]).count)
         }.max() ?? 0
         return CGFloat(min(longest, 42)) * 7 * 2 + 90
     }
@@ -106,7 +108,8 @@ private final class ChangePreviewCard: PanelView {
         if deleted {
             rows.append(label("This row will be deleted when changes are saved.", font: Graphite.ui(12), color: Graphite.muted))
         } else {
-            for index in columns.indices where jsonKey(pending.changes[index]) != jsonKey(pending.original[index]) {
+            for index in columns.indices where index < pending.original.count && index < pending.changes.count
+                && !jsonValuesEqual(pending.changes[index], pending.original[index]) {
                 rows.append(Self.diffRow(column: columns[index].name,
                                          before: displayValue(pending.original[index]),
                                          after: displayValue(pending.changes[index]),

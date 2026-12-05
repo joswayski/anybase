@@ -10,7 +10,7 @@ func bool(_ value: Any?) -> Bool { (value as? NSNumber)?.boolValue ?? false }
 /// A stable key for comparing JSON values (numbers, booleans, strings, null).
 func jsonKey(_ value: Any) -> String {
     if value is NSNull { return "null" }
-    if let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys]),
+    if let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys, .withoutEscapingSlashes]),
        let text = String(data: data, encoding: .utf8) { return text }
     return String(describing: value)
 }
@@ -36,14 +36,14 @@ func jsonEqual(_ left: [Any], _ right: [Any]) -> Bool {
 func displayValue(_ value: Any) -> String {
     if value is NSNull { return "NULL" }
     if let text = value as? String { return text }
-    if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
-        return number.boolValue ? "true" : "false"
-    }
     if let number = value as? NSNumber {
+        if CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return number.boolValue ? "true" : "false"
+        }
         // JSONSerialization writes doubles with 17 significant digits
         // (17169.849999999999); print the shortest form, like JavaScript.
-        let type = String(cString: number.objCType)
-        guard type == "d" || type == "f" else { return number.stringValue }
+        let code = UInt8(bitPattern: number.objCType.pointee)
+        guard code == UInt8(ascii: "d") || code == UInt8(ascii: "f") else { return number.stringValue }
         let double = number.doubleValue
         if double.isFinite, double == double.rounded(), abs(double) < 1e15 { return String(Int64(double)) }
         return "\(double)"
@@ -86,6 +86,14 @@ enum Engine: String {
 
 struct Profile {
     let raw: [String: Any]
+    let color: NSColor
+
+    init(raw: [String: Any]) {
+        self.raw = raw
+        let hex = raw["color"] as? String ?? Graphite.defaultConnectionColor
+        self.color = NSColor(css: hex) ?? Graphite.accent
+    }
+
     var id: String { string(raw["id"]) }
     var name: String { string(raw["name"]) }
     var engine: Engine { Engine(rawValue: string(raw["engine"])) ?? .postgres }
@@ -94,7 +102,6 @@ struct Profile {
     var username: String { string(raw["username"]) }
     var database: String { string(raw["defaultDatabase"]) }
     var colorHex: String { raw["color"] as? String ?? Graphite.defaultConnectionColor }
-    var color: NSColor { NSColor(css: colorHex) ?? Graphite.accent }
     var readOnly: Bool { bool(raw["readOnly"]) }
     var openOnStartup: Bool { raw["openOnStartup"] as? Bool ?? true }
     var tlsMode: String { string(raw["tlsMode"]).isEmpty ? "preferred" : string(raw["tlsMode"]) }
@@ -496,21 +503,47 @@ enum Helpers {
     /// Matches `dbm_core::cell_values::editable_text` locally without an FFI roundtrip.
     static func editableText(_ value: Any) -> String {
         if value is NSNull { return "" }
-        return displayValue(value)
+        if let text = value as? String { return text }
+        if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return number.boolValue ? "true" : "false"
+            }
+            let code = UInt8(bitPattern: number.objCType.pointee)
+            if code == UInt8(ascii: "d") || code == UInt8(ascii: "f") {
+                return "\(number.doubleValue)"
+            }
+            return number.stringValue
+        }
+        return jsonKey(value)
     }
 
     /// Match the core CSV format locally: a loaded query result can exceed
     /// the bridge's 1 MiB request limit even with the 10,000-row safety cap.
     static func csv(columns: [String], rows: [[Any]]) -> String {
-        func record(_ values: [Any]) -> String {
-            values.map { value in
-                let text = displayValue(value)
-                // CSV delimiters are scalars, even when CRLF is one grapheme.
-                return text.unicodeScalars.contains { $0 == "\"" || $0 == "," || $0 == "\r" || $0 == "\n" }
-                    ? "\"\(text.replacingOccurrences(of: "\"", with: "\"\"", options: .literal))\"" : text
-            }.joined(separator: ",")
+        var out = ""
+        out.reserveCapacity((rows.count + 1) * max(1, columns.count) * 16)
+        func appendField(_ text: String, first: Bool) {
+            if !first { out.append(",") }
+            // CSV delimiters are scalars, even when CRLF is one grapheme.
+            if text.unicodeScalars.contains(where: { $0 == "\"" || $0 == "," || $0 == "\r" || $0 == "\n" }) {
+                out.append("\"")
+                out.append(text.replacingOccurrences(of: "\"", with: "\"\"", options: .literal))
+                out.append("\"")
+            } else {
+                out.append(text)
+            }
         }
-        return ([record(columns.map { $0 as Any })] + rows.map { record(Array($0.prefix(columns.count))) }).joined(separator: "\n")
+        for (i, col) in columns.enumerated() {
+            appendField(col, first: i == 0)
+        }
+        for row in rows {
+            out.append("\n")
+            let count = min(row.count, columns.count)
+            for i in 0..<count {
+                appendField(displayValue(row[i]), first: i == 0)
+            }
+        }
+        return out
     }
 
     static func parseConnectionURL(_ url: String) -> Result<[String: Any], Error> {

@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Link } from "@tanstack/react-router";
 import { CONTACT_EMAIL, PRODUCT_NAME } from "../site";
 
 export const PRIVACY_UPDATED = "October 6, 2026";
@@ -7,13 +8,13 @@ export const PRIVACY_UPDATED = "October 6, 2026";
 export function Privacy() {
   return (
     <main className="mx-auto w-full max-w-2xl px-6 py-16 sm:py-24">
-      <a
-        href="/"
+      <Link
+        to="/"
         className="inline-flex items-center gap-2.5 text-sm text-ink-muted no-underline transition-colors duration-150 ease-out hover:text-ink-strong"
       >
         <img src="/icon-192.png" alt="" width={24} height={24} className="h-6 w-6" />
         {PRODUCT_NAME}
-      </a>
+      </Link>
 
       <h1 className="mt-10 text-2xl font-semibold tracking-tight text-ink-strong sm:text-3xl">Privacy policy</h1>
       <p className="mt-3 text-xs text-ink-faint">Last updated {PRIVACY_UPDATED}</p>

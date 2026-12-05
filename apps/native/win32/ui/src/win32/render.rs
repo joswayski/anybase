@@ -211,13 +211,15 @@ impl Text {
             }
             l
         };
-        cache
-            .map
-            .entry(style_key)
-            .or_default()
-            .insert(text.to_owned(), (layout.clone(), frame));
-        cache.count += 1;
-        cache.used += 1;
+        if text.len() <= 1024 {
+            cache
+                .map
+                .entry(style_key)
+                .or_default()
+                .insert(text.to_owned(), (layout.clone(), frame));
+            cache.count += 1;
+            cache.used += 1;
+        }
         Ok(layout)
     }
 
@@ -229,10 +231,11 @@ impl Text {
         if cache.count > 2 * cache.used + 256 {
             let keep = cache.frame.saturating_sub(1);
             let mut remaining = 0usize;
-            for bucket in cache.map.values_mut() {
+            cache.map.retain(|_, bucket| {
                 bucket.retain(|_, (_, used)| *used >= keep);
                 remaining += bucket.len();
-            }
+                !bucket.is_empty()
+            });
             cache.count = remaining;
         }
         cache.frame += 1;
@@ -542,6 +545,15 @@ impl Renderer {
                     };
                     dc.DrawEllipse(&e, self.set(stroke.color), stroke.width, None);
                 }
+                Shape::Line { a, b, stroke } => {
+                    dc.DrawLine(
+                        pt(*a),
+                        pt(*b),
+                        self.set(stroke.color),
+                        stroke.width,
+                        &self.round,
+                    );
+                }
                 Shape::Path {
                     points,
                     closed,
@@ -730,8 +742,17 @@ impl Renderer {
                     D2D1_FIGURE_BEGIN_HOLLOW
                 },
             );
-            let rest: Vec<Vector2> = points[1..].iter().map(|p| pt(*p)).collect();
-            sink.AddLines(&rest);
+            let rest = &points[1..];
+            if rest.len() <= 32 {
+                let mut stack = [Vector2 { X: 0.0, Y: 0.0 }; 32];
+                for (dst, src) in stack.iter_mut().zip(rest) {
+                    *dst = pt(*src);
+                }
+                sink.AddLines(&stack[..rest.len()]);
+            } else {
+                let rest: Vec<Vector2> = rest.iter().map(|p| pt(*p)).collect();
+                sink.AddLines(&rest);
+            }
             sink.EndFigure(if closed {
                 D2D1_FIGURE_END_CLOSED
             } else {
@@ -740,6 +761,10 @@ impl Renderer {
             sink.Close().ok()?;
             Some(geo)
         }
+    }
+
+    pub fn text(&self) -> Rc<Text> {
+        self.text.clone()
     }
 
     /// Renders `list` off screen at `scale` and writes a PNG.

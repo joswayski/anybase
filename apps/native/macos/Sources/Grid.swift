@@ -318,42 +318,73 @@ final class GridRowView: NSTableRowView {
 /// numeric alignment, staged-edit fill and dot, staged-delete strikethrough,
 /// and a copy button for the full value.
 final class GridCellView: NSView {
-    var value: Any = NSNull() { didSet { needsDisplay = true } }
+    var value: Any = NSNull() {
+        didSet {
+            isNullValue = value is NSNull
+            previewText = Self.makePreview(value)
+            needsDisplay = true
+        }
+    }
     var rightAligned = false
     var modified = false
     var deleted = false
     /// A collapsed column shows a faint "…" instead of the value.
-    var collapsed = false { didSet { copyButton.isHidden = collapsed || !hovering; needsDisplay = true } }
+    var collapsed = false {
+        didSet {
+            copyButton?.isHidden = collapsed || !hovering
+            if collapsed != oldValue { needsDisplay = true }
+        }
+    }
+    private var isNullValue = true
+    private var previewText = "NULL"
     private var hovering = false
     /// While a header's collapse/expand control is hovered, other columns
     /// dim and the target column is washed, as `.column-action-*` does.
     var columnAction = ColumnAction.none {
         didSet {
             if columnAction != oldValue {
-                copyButton.alphaValue = columnAction == .dimmed ? 0.38 : 1
+                copyButton?.alphaValue = columnAction == .dimmed ? 0.38 : 1
                 needsDisplay = true
             }
         }
     }
 
-    private lazy var copyButton = GButton(icon: .copy, style: .icon, tooltip: "Copy value") { [weak self] in
-        guard let self else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(displayValue(self.value), forType: .string)
+    private var copyButton: GButton?
+
+    private func ensureCopyButton() -> GButton {
+        if let copyButton { return copyButton }
+        let button = GButton(icon: .copy, style: .icon, tooltip: "Copy value") { [weak self] in
+            guard let self else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(displayValue(self.value), forType: .string)
+        }
+        button.alphaValue = columnAction == .dimmed ? 0.38 : 1
+        addSubview(button)
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: 28),
+            button.heightAnchor.constraint(equalToConstant: 28),
+            button.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            button.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        copyButton = button
+        return button
+    }
+
+    private static func makePreview(_ value: Any) -> String {
+        let raw: String
+        if let text = value as? String {
+            raw = String(text.prefix(200))
+        } else {
+            let text = displayValue(value)
+            raw = String(text.prefix(200))
+        }
+        return raw.contains("\n") ? raw.replacingOccurrences(of: "\n", with: " ") : raw
     }
 
     enum ColumnAction { case none, target, dimmed }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        addSubview(copyButton)
-        copyButton.isHidden = true
-        NSLayoutConstraint.activate([
-            copyButton.widthAnchor.constraint(equalToConstant: 28),
-            copyButton.heightAnchor.constraint(equalToConstant: 28),
-            copyButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-            copyButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -366,17 +397,23 @@ final class GridCellView: NSView {
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
                                        owner: self, userInfo: nil))
         hovering = window.map { visibleRect.contains(convert($0.mouseLocationOutsideOfEventStream, from: nil)) } ?? false
-        copyButton.isHidden = collapsed || !hovering
+        if hovering && !collapsed {
+            ensureCopyButton().isHidden = false
+        } else {
+            copyButton?.isHidden = true
+        }
     }
 
     override func mouseEntered(with event: NSEvent) {
         hovering = true
-        copyButton.isHidden = collapsed
+        if !collapsed {
+            ensureCopyButton().isHidden = false
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
         hovering = false
-        copyButton.isHidden = true
+        copyButton?.isHidden = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -401,10 +438,7 @@ final class GridCellView: NSView {
             dots.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2))
             return
         }
-        let isNull = value is NSNull
-        var text = displayValue(value)
-        if text.count > 200 { text = String(text.prefix(200)) }
-        if text.contains("\n") { text = text.replacingOccurrences(of: "\n", with: " ") }
+        let isNull = isNullValue
         var attributes: [NSAttributedString.Key: Any] = [
             .font: isNull ? Graphite.italicMono(12) : Graphite.mono(12),
             .foregroundColor: (deleted ? Graphite.danger : isNull ? Graphite.faint : modified ? Graphite.textStrong : Graphite.text)
@@ -412,10 +446,10 @@ final class GridCellView: NSView {
             .paragraphStyle: rightAligned ? Graphite.truncateRight : Graphite.truncateLeft,
         ]
         if deleted { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-        let string = NSAttributedString(string: text, attributes: attributes)
-        let height = string.size().height
-        string.draw(with: NSRect(x: 10, y: (bounds.height - height) / 2, width: bounds.width - 46, height: height),
-                    options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        let height = Graphite.mono12LineHeight
+        (previewText as NSString).draw(with: NSRect(x: 10, y: (bounds.height - height) / 2, width: bounds.width - 46, height: height),
+                                       options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                                       attributes: attributes)
     }
 
     override func accessibilityRole() -> NSAccessibility.Role? { .cell }

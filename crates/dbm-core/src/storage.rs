@@ -251,9 +251,9 @@ impl LocalStore {
         transaction
             .prepare_cached(
                 "DELETE FROM query_history
-                 WHERE profile_id = ?1 AND id NOT IN (
-                     SELECT id FROM query_history
-                     WHERE profile_id = ?1 ORDER BY executed_at DESC LIMIT 500
+                 WHERE rowid IN (
+                     SELECT rowid FROM query_history
+                     WHERE profile_id = ?1 ORDER BY executed_at DESC LIMIT -1 OFFSET 500
                  )",
             )?
             .execute([&profile_id])?;

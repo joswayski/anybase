@@ -18,15 +18,21 @@ static jbyteArray bytes(JNIEnv *env, const char *text) {
 
 extern "C" JNIEXPORT jlong JNICALL Java_com_dbm_nativeapp_NativeBridge_create(JNIEnv *env, jobject, jbyteArray path) {
     const jsize size = env->GetArrayLength(path);
-    std::vector<uint8_t> data(size);
-    if (size > 0) env->GetByteArrayRegion(path, 0, size, reinterpret_cast<jbyte *>(data.data()));
+    uint8_t stack[1024];
+    std::vector<uint8_t> heap;
+    uint8_t *buf = stack;
+    if (size > static_cast<jsize>(sizeof(stack))) {
+        heap.resize(static_cast<size_t>(size));
+        buf = heap.data();
+    }
+    if (size > 0) env->GetByteArrayRegion(path, 0, size, reinterpret_cast<jbyte *>(buf));
     char *error = nullptr;
-    auto session = dbm_bridge_mobile_session_create(data.data(), data.size(), &error);
+    auto session = dbm_bridge_mobile_session_create(buf, static_cast<size_t>(size), &error);
     if (!session) {
         std::string message = error ? error : "Unable to create DBM session";
         dbm_bridge_response_free(error);
         jclass type = env->FindClass("java/lang/IllegalStateException");
-        env->ThrowNew(type, message.c_str());
+        if (type) env->ThrowNew(type, message.c_str());
     }
     return reinterpret_cast<jlong>(session);
 }
@@ -37,9 +43,15 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_dbm_nativeapp_NativeBridge_createDem
 
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_dbm_nativeapp_NativeBridge_call(JNIEnv *env, jobject, jlong handle, jbyteArray request) {
     const jsize size = env->GetArrayLength(request);
-    std::vector<uint8_t> data(size);
-    if (size > 0) env->GetByteArrayRegion(request, 0, size, reinterpret_cast<jbyte *>(data.data()));
-    char *response = dbm_bridge_session_call(reinterpret_cast<DbmBridgeSession *>(handle), data.data(), data.size());
+    uint8_t stack[1024];
+    std::vector<uint8_t> heap;
+    uint8_t *buf = stack;
+    if (size > static_cast<jsize>(sizeof(stack))) {
+        heap.resize(static_cast<size_t>(size));
+        buf = heap.data();
+    }
+    if (size > 0) env->GetByteArrayRegion(request, 0, size, reinterpret_cast<jbyte *>(buf));
+    char *response = dbm_bridge_session_call(reinterpret_cast<DbmBridgeSession *>(handle), buf, static_cast<size_t>(size));
     jbyteArray result = bytes(env, response);
     dbm_bridge_response_free(response);
     return result;

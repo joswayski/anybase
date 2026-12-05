@@ -11,7 +11,7 @@ final class AppModel: ObservableObject {
     @Published var database = ""
     @Published var schema: [SchemaItem] = [] { didSet { schemaRevision &+= 1 } }
     private(set) var schemaRevision = 0
-    @Published var sql = ""
+    var sql = ""
     @Published private(set) var lastExecuted: String?
     @Published var queryGrid = GridData()
     @Published var tableGrid = GridData()

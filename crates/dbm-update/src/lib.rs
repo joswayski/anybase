@@ -407,6 +407,18 @@ fn verify_signature(data: &[u8], signature: &str, public_key: &str) -> Result<St
     Ok(signature.trusted_comment().to_owned())
 }
 
+fn verified_name_matches(trusted: &str, url: &str) -> Result<(), String> {
+    let signed_name = trusted
+        .split('\t')
+        .find_map(|field| field.strip_prefix("file:"));
+    match signed_name {
+        Some(name) if Some(name) != url_file_name(url) => {
+            Err("The update's signature is for a different file; it was not installed.".into())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Verifies an artifact downloaded from `url`. `tools/dbm-sign` (like the
 /// Tauri signer before it) signs `timestamp:<secs>\tfile:<name>` as the
 /// trusted comment, using the same file name the release publishes, so a
@@ -420,15 +432,7 @@ fn verify_artifact(
     url: &str,
 ) -> Result<(), String> {
     let trusted = verify_signature(data, signature, public_key)?;
-    let signed_name = trusted
-        .split('\t')
-        .find_map(|field| field.strip_prefix("file:"));
-    match signed_name {
-        Some(name) if Some(name) != url_file_name(url) => {
-            Err("The update's signature is for a different file; it was not installed.".into())
-        }
-        _ => Ok(()),
-    }
+    verified_name_matches(&trusted, url)
 }
 
 /// The last path segment of `url`, without a query or fragment.
@@ -440,22 +444,27 @@ fn url_file_name(url: &str) -> Option<&str> {
 /// Downloads `update` into `directory`, verifies it, and returns what
 /// replaces this install: the executable, the AppImage, the macOS app
 /// archive, or, after a patch update, the rebuilt macOS app folder. Nothing
-/// is written unless the signature verifies. With a patch from this build, it
+/// is committed unless the signature verifies. With a patch from this build, it
 /// downloads the patch and rebuilds the release from the installed copy; if
-/// anything about that fails, it downloads the whole file.
+/// anything about that fails, it removes partial patch files and downloads the
+/// whole file directly to disk while streaming signature verification.
 pub fn download(update: &Available, directory: &Path) -> Result<PathBuf, String> {
     let public_key = debug_override("DBM_UPDATE_PUBLIC_KEY", PUBLIC_KEY);
-    if let Some(patch) = &update.patch
-        && let Ok(path) = patched(update.build, patch, &public_key, directory)
-    {
-        return Ok(path);
+    if let Some(patch) = &update.patch {
+        match patched(update.build, patch, &public_key, directory) {
+            Ok(path) => return Ok(path),
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(directory.join("patched"));
+            }
+        }
     }
-    let data = fetch(&update.url, MAX_DOWNLOAD_BYTES)?;
-    verify_artifact(&data, &update.signature, &public_key, &update.url)?;
-    save(
+    fetch_verified_to_file(
+        &update.url,
+        MAX_DOWNLOAD_BYTES,
+        &update.signature,
+        &public_key,
         directory,
         url_file_name(&update.url).unwrap_or("dbm-update"),
-        &data,
     )
 }
 
@@ -529,17 +538,99 @@ fn fetch(url: &str, limit: u64) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-fn save(directory: &Path, name: &str, data: &[u8]) -> Result<PathBuf, String> {
-    let name = if name.contains(['\\', ':']) {
+fn safe_file_name(name: &str) -> &str {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':']) {
         "dbm-update"
     } else {
         name
-    };
+    }
+}
+
+/// Streams a full artifact directly to a temporary file while verifying its
+/// minisign signature in 64 KiB chunks, then atomically renames it into place.
+/// Any download, size, or signature failure deletes the temporary file.
+fn fetch_verified_to_file(
+    url: &str,
+    limit: u64,
+    signature: &str,
+    public_key: &str,
+    directory: &Path,
+    name: &str,
+) -> Result<PathBuf, String> {
+    use std::io::Write;
+
+    let key = minisign_verify::PublicKey::decode(&decode_text(public_key, "key")?)
+        .map_err(|_| "The update key is invalid.".to_owned())?;
+    let signature = minisign_verify::Signature::decode(&decode_text(signature, "signature")?)
+        .map_err(|_| "The update signature is invalid.".to_owned())?;
+    let mut verifier = key
+        .verify_stream(&signature)
+        .map_err(|_| "The update signature is invalid.".to_owned())?;
+
+    let response = agent()
+        .get(url)
+        .call()
+        .map_err(|error| format!("Couldn't download the update: {error}"))?;
+    let declared = response
+        .header("Content-Length")
+        .and_then(|value| value.parse::<u64>().ok());
+    if declared.is_some_and(|len| len > limit) {
+        return Err("The update is larger than expected; it was not installed.".into());
+    }
+
+    let name = safe_file_name(name);
     std::fs::create_dir_all(directory)
         .map_err(|error| format!("Couldn't prepare the update folder: {error}"))?;
-    let path = directory.join(name);
-    std::fs::write(&path, data).map_err(|error| format!("Couldn't save the update: {error}"))?;
-    Ok(path)
+    let final_path = directory.join(name);
+    let temp_path = directory.join(format!(".{name}.part"));
+    let _ = std::fs::remove_file(&temp_path);
+
+    let outcome = (|| -> Result<(), String> {
+        let file = std::fs::File::create(&temp_path)
+            .map_err(|error| format!("Couldn't save the update: {error}"))?;
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        let mut reader = response.into_reader().take(limit + 1);
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let count = reader
+                .read(&mut buf)
+                .map_err(|error| format!("The update download was interrupted: {error}"))?;
+            if count == 0 {
+                break;
+            }
+            total = total.saturating_add(count as u64);
+            if total > limit {
+                return Err("The update is larger than expected; it was not installed.".into());
+            }
+            let chunk = &buf[..count];
+            verifier.update(chunk);
+            writer
+                .write_all(chunk)
+                .map_err(|error| format!("Couldn't save the update: {error}"))?;
+        }
+        writer
+            .flush()
+            .map_err(|error| format!("Couldn't save the update: {error}"))?;
+        let file = writer
+            .into_inner()
+            .map_err(|error| format!("Couldn't save the update: {}", error.error()))?;
+        let _ = file.sync_all();
+        drop(file);
+        verifier.finalize().map_err(|_| {
+            "The update's signature does not match; it was not installed.".to_owned()
+        })?;
+        verified_name_matches(signature.trusted_comment(), url)?;
+        std::fs::rename(&temp_path, &final_path)
+            .map_err(|error| format!("Couldn't save the update: {error}"))?;
+        Ok(())
+    })();
+
+    if let Err(error) = outcome {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    Ok(final_path)
 }
 
 #[cfg(test)]

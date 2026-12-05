@@ -79,9 +79,6 @@ impl View {
             ui.ctx.cancel_close();
             app.show_error(blocker);
         }
-        if !app.pending_requests.is_empty() {
-            ui.ctx.request_repaint_after(0.25);
-        }
         let save = shortcuts(app, ui);
         // A dialog owns the keyboard: nothing behind it sees keys or text.
         let withheld = app.modal_open().then(|| ui.ctx.withhold_keys());
@@ -127,11 +124,32 @@ impl View {
             .eq(self.tab_ids.iter().copied())
         {
             let open: Vec<u64> = app.tabs.iter().map(|t| t.id).collect();
-            for closed in self.tab_ids.iter().filter(|id| !open.contains(id)) {
-                ui.ctx.remove_data(dbm_ui::Id::new(("sql-editor", *closed)));
+            for &closed in self.tab_ids.iter().filter(|id| !open.contains(id)) {
+                ui.ctx.remove_data(dbm_ui::Id::new(("sql-editor", closed)));
                 ui.ctx
-                    .remove_data(dbm_ui::Id::new(("result-widths", *closed)));
-                ui.ctx.remove_data(dbm_ui::Id::new(("result", *closed)));
+                    .remove_data(dbm_ui::Id::new(("result-widths", closed)));
+                ui.ctx
+                    .remove_data(dbm_ui::Id::new(("result", closed)).with("scroll"));
+                ui.ctx.remove_data(dbm_ui::Id::new(("tab-rect", closed)));
+                for embedded in [false, true] {
+                    ui.ctx
+                        .remove_data(dbm_ui::Id::new(("grid", closed, embedded)).with("scroll"));
+                    ui.ctx.remove_data(
+                        dbm_ui::Id::new(("inspector", closed, embedded)).with("scroll"),
+                    );
+                    ui.ctx.remove_data(dbm_ui::Id::new((
+                        "filter-controls-width",
+                        closed,
+                        embedded,
+                    )));
+                    ui.ctx
+                        .remove_data(dbm_ui::Id::new(("limit", closed, embedded)));
+                    ui.ctx
+                        .remove_data(dbm_ui::Id::new(("column-action", closed, embedded)));
+                    ui.ctx.remove_data(
+                        dbm_ui::Id::new(("change-preview", closed, embedded)).with("height"),
+                    );
+                }
             }
             self.tab_ids = open;
         }

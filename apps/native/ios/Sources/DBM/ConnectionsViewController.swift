@@ -300,7 +300,7 @@ final class ProfileFormViewController: UIViewController, UITextFieldDelegate {
     /// Copies the controls into the draft as the user types.
     private func read() {
         draft.name = name.text ?? ""; draft.color = colorField.text ?? ""; draft.host = host.text ?? ""
-        if let value = Int(port.text ?? "") { draft.port = value } else if (port.text ?? "").isEmpty { draft.port = 0 }
+        draft.port = Int(port.text ?? "") ?? 0
         draft.username = username.text ?? ""; draft.database = database.text ?? ""; draft.password = password.text ?? ""
         render()
     }

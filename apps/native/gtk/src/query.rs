@@ -61,6 +61,8 @@ pub struct QueryView {
     /// Coalesces highlight / active-statement / run-button updates per idle turn.
     pending_editor_sync: Cell<bool>,
     needs_highlight: Cell<bool>,
+    last_active_line: Cell<Option<i32>>,
+    last_active_range: Cell<Option<(i32, i32)>>,
     gutter_layout: RefCell<Option<gtk::pango::Layout>>,
 }
 
@@ -330,6 +332,8 @@ impl QueryView {
             writing: Cell::new(false),
             pending_editor_sync: Cell::new(false),
             needs_highlight: Cell::new(false),
+            last_active_line: Cell::new(None),
+            last_active_range: Cell::new(None),
             gutter_layout: RefCell::new(None),
         });
         view.connect(app, &scroller);
@@ -349,16 +353,26 @@ impl QueryView {
             .vadjustment()
             .connect_value_changed(move |_| gutter.queue_draw());
         let handle = app.clone();
+        let weak = Rc::downgrade(self);
         self.run.connect_clicked(move |_| {
+            let view = weak.upgrade();
             handle.update(|state| {
+                if let Some(view) = &view {
+                    view.sync_selection_now(state);
+                }
                 if let Some(sql) = target(state, tab_id).map(|t| t.sql) {
                     state.run_query(tab_id, sql, false, false);
                 }
             });
         });
         let handle = app.clone();
+        let weak = Rc::downgrade(self);
         self.selection_run.connect_clicked(move |_| {
+            let view = weak.upgrade();
             handle.update(|state| {
+                if let Some(view) = &view {
+                    view.sync_selection_now(state);
+                }
                 if let Some(sql) = target(state, tab_id).map(|t| t.sql) {
                     state.run_query(tab_id, sql, false, false);
                 }
@@ -424,6 +438,7 @@ impl QueryView {
             if control && matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter) {
                 view.close_completion();
                 handle.update(|state| {
+                    view.sync_selection_now(state);
                     if let Some(sql) = target(state, tab_id).map(|t| t.sql) {
                         state.run_query(tab_id, sql, false, false);
                     }
@@ -528,15 +543,21 @@ impl QueryView {
         self.writing.set(false);
     }
 
+    /// Synchronizes the buffer's current selection into `state` immediately so
+    /// run actions never see a stale selection from a deferred idle sync.
+    pub fn sync_selection_now(&self, state: &mut State) {
+        if let Some(tab) = state.tabs.iter_mut().find(|t| t.id == self.tab_id) {
+            tab.selection = self.selection_bytes(&tab.sql);
+        }
+    }
+
     fn selection_bytes(&self, text: &str) -> (usize, usize) {
-        let byte = |iter: &gtk::TextIter| {
-            text.char_indices()
-                .nth(iter.offset() as usize)
-                .map_or(text.len(), |(i, _)| i)
-        };
         let insert = self.buffer.iter_at_mark(&self.buffer.get_insert());
         let bound = self.buffer.iter_at_mark(&self.buffer.selection_bound());
-        (byte(&bound), byte(&insert))
+        (
+            char_to_byte(text, bound.offset() as usize),
+            char_to_byte(text, insert.offset() as usize),
+        )
     }
 
     fn schedule_editor_sync(self: &Rc<Self>, app: &App, highlight: bool) {
@@ -552,19 +573,14 @@ impl QueryView {
             let Some(view) = weak.upgrade() else { return };
             view.pending_editor_sync.set(false);
             let do_highlight = view.needs_highlight.replace(false);
-            let text = view
-                .buffer
-                .text(&view.buffer.start_iter(), &view.buffer.end_iter(), false)
-                .to_string();
-            let (from, to) = view.selection_bytes(&text);
             let mut selection_moved = false;
             handle.quiet(|state| {
-                if let Some(tab) = state.tabs.iter_mut().find(|t| t.id == view.tab_id)
-                    && tab.sql == text
-                    && tab.selection != (from, to)
-                {
-                    tab.selection = (from, to);
-                    selection_moved = true;
+                if let Some(tab) = state.tabs.iter_mut().find(|t| t.id == view.tab_id) {
+                    let (from, to) = view.selection_bytes(&tab.sql);
+                    if tab.selection != (from, to) {
+                        tab.selection = (from, to);
+                        selection_moved = true;
+                    }
                 }
             });
             if !do_highlight && !selection_moved {
@@ -573,22 +589,28 @@ impl QueryView {
             if selection_moved && !do_highlight {
                 view.close_completion();
             }
-            let offsets = char_offsets(&text);
-            if do_highlight {
-                view.highlight(&text, &offsets);
-            }
-            let active_target = view.mark_active(&text, &offsets, from, to);
-            if let Ok(state) = handle.state.try_borrow() {
+            if let Ok(state) = handle.state.try_borrow()
+                && let Some(tab) = state.tab(view.tab_id)
+            {
+                if do_highlight {
+                    view.highlight(&tab.sql);
+                    view.last_active_line.set(None);
+                    view.last_active_range.set(None);
+                }
+                let active_target = view.mark_active(&tab.sql, tab.selection.0, tab.selection.1);
                 view.refresh_run_controls(&state, active_target.as_ref());
             }
         });
     }
 
-    fn highlight(&self, text: &str, chars: &[usize]) {
+    fn highlight(&self, text: &str) {
         let (start, end) = self.buffer.bounds();
         for tag in &self.tags.kinds {
             self.buffer.remove_tag(tag, &start, &end);
         }
+        let ascii = text.is_ascii();
+        let mut iter = self.buffer.start_iter();
+        let mut byte_pos = 0usize;
         for token in highlight(self.engine, text) {
             let tag = &self.tags.kinds[match token.kind {
                 TokenKind::Keyword => 0,
@@ -597,11 +619,31 @@ impl QueryView {
                 TokenKind::Comment => 3,
                 TokenKind::QuotedIdentifier => 4,
             }];
-            let from = self.buffer.iter_at_offset(chars[token.from] as i32);
-            let to = self
-                .buffer
-                .iter_at_offset(chars[token.to.min(text.len())] as i32);
-            self.buffer.apply_tag(tag, &from, &to);
+            let token_from = token.from.min(text.len());
+            let token_to = token.to.min(text.len());
+            if token_from < byte_pos {
+                iter.set_offset(byte_to_char(text, token_from) as i32);
+                byte_pos = token_from;
+            } else if token_from > byte_pos {
+                let delta = if ascii {
+                    token_from - byte_pos
+                } else {
+                    text[byte_pos..token_from].chars().count()
+                };
+                byte_pos = token_from;
+                iter.forward_chars(delta as i32);
+            }
+            let from_iter = iter;
+            if token_to > byte_pos {
+                let delta = if ascii {
+                    token_to - byte_pos
+                } else {
+                    text[byte_pos..token_to].chars().count()
+                };
+                byte_pos = token_to;
+                iter.forward_chars(delta as i32);
+            }
+            self.buffer.apply_tag(tag, &from_iter, &iter);
         }
     }
 
@@ -609,31 +651,40 @@ impl QueryView {
     fn mark_active(
         &self,
         text: &str,
-        chars: &[usize],
         from: usize,
         to: usize,
     ) -> Option<dbm_core::sql_text::ExecutionTarget> {
-        let (start, end) = self.buffer.bounds();
-        self.buffer.remove_tag(&self.tags.active, &start, &end);
-        self.buffer.remove_tag(&self.tags.line, &start, &end);
         let insert = self.buffer.iter_at_mark(&self.buffer.get_insert());
-        let mut line_start = insert;
-        line_start.set_line_offset(0);
-        let mut line_end = insert;
-        if !line_end.ends_line() {
-            line_end.forward_to_line_end();
+        let line_num = insert.line();
+        if self.last_active_line.get() != Some(line_num) {
+            let (start, end) = self.buffer.bounds();
+            self.buffer.remove_tag(&self.tags.line, &start, &end);
+            let mut line_start = insert;
+            line_start.set_line_offset(0);
+            let mut line_end = insert;
+            if !line_end.ends_line() {
+                line_end.forward_to_line_end();
+            }
+            self.buffer
+                .apply_tag(&self.tags.line, &line_start, &line_end);
+            self.last_active_line.set(Some(line_num));
         }
-        self.buffer
-            .apply_tag(&self.tags.line, &line_start, &line_end);
         let target = execution_target(self.engine, text, from, to);
-        if from == to
-            && let Some(target) = &target
-        {
-            let a = self.buffer.iter_at_offset(chars[target.from] as i32);
-            let b = self
-                .buffer
-                .iter_at_offset(chars[target.to.min(text.len())] as i32);
-            self.buffer.apply_tag(&self.tags.active, &a, &b);
+        let active_range = (from == to).then_some(target.as_ref()).flatten().map(|t| {
+            (
+                byte_to_char(text, t.from.min(text.len())) as i32,
+                byte_to_char(text, t.to.min(text.len())) as i32,
+            )
+        });
+        if self.last_active_range.get() != active_range {
+            let (start, end) = self.buffer.bounds();
+            self.buffer.remove_tag(&self.tags.active, &start, &end);
+            if let Some((a_off, b_off)) = active_range {
+                let a = self.buffer.iter_at_offset(a_off);
+                let b = self.buffer.iter_at_offset(b_off);
+                self.buffer.apply_tag(&self.tags.active, &a, &b);
+            }
+            self.last_active_range.set(active_range);
         }
         target
     }
@@ -666,6 +717,7 @@ impl QueryView {
         );
         let mut layout_slot = self.gutter_layout.borrow_mut();
         let layout = layout_slot.get_or_insert_with(|| area.create_pango_layout(None));
+        pangocairo::functions::update_layout(cr, layout);
         let mut number = String::with_capacity(8);
         let visible = self.editor.visible_rect();
         let (mut iter, _) = self.editor.line_at_y(visible.y());
@@ -789,9 +841,10 @@ impl QueryView {
         if start > to || !text.is_char_boundary(start) {
             return;
         }
-        let chars = char_offsets(&text);
-        let mut from = self.buffer.iter_at_offset(chars[start] as i32);
-        let mut end = self.buffer.iter_at_offset(chars[to] as i32);
+        let from_off = byte_to_char(&text, start) as i32;
+        let end_off = byte_to_char(&text, to) as i32;
+        let mut from = self.buffer.iter_at_offset(from_off);
+        let mut end = self.buffer.iter_at_offset(end_off);
         self.writing.set(true);
         self.buffer.delete(&mut from, &mut end);
         self.buffer.insert(&mut from, word);
@@ -1055,26 +1108,41 @@ pub fn target(state: &State, tab_id: u64) -> Option<dbm_core::sql_text::Executio
     )
 }
 
-/// The character offset of every byte position (and the end), for mapping
-/// the core's byte ranges onto GTK's character offsets.
-fn char_offsets(text: &str) -> Vec<usize> {
-    let mut offsets = vec![0; text.len() + 1];
-    let mut chars = 0;
-    for (index, ch) in text.char_indices() {
-        for slot in &mut offsets[index..index + ch.len_utf8()] {
-            *slot = chars;
-        }
-        chars += 1;
+/// Maps a UTF-8 byte offset onto a GTK character offset without allocating a
+/// full offset table.
+fn byte_to_char(text: &str, byte_offset: usize) -> usize {
+    let clamped = byte_offset.min(text.len());
+    if text.is_ascii() {
+        clamped
+    } else {
+        text[..text.floor_char_boundary(clamped)].chars().count()
     }
-    offsets[text.len()] = chars;
-    offsets
+}
+
+/// Maps a GTK character offset onto a UTF-8 byte offset.
+fn char_to_byte(text: &str, char_offset: usize) -> usize {
+    if text.is_ascii() {
+        char_offset.min(text.len())
+    } else {
+        text.char_indices()
+            .nth(char_offset)
+            .map_or(text.len(), |(i, _)| i)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn char_offsets_map_multibyte_text() {
-        let offsets = super::char_offsets("aé;b");
-        assert_eq!(offsets, vec![0, 1, 1, 2, 3, 4]);
+    fn byte_and_char_offsets_map_multibyte_text() {
+        let text = "aé;b";
+        let expected = [0, 1, 1, 2, 3, 4];
+        for (byte, &ch) in expected.iter().enumerate() {
+            assert_eq!(super::byte_to_char(text, byte), ch);
+        }
+        assert_eq!(super::char_to_byte(text, 0), 0);
+        assert_eq!(super::char_to_byte(text, 1), 1);
+        assert_eq!(super::char_to_byte(text, 2), 3);
+        assert_eq!(super::char_to_byte(text, 3), 4);
+        assert_eq!(super::char_to_byte(text, 4), 5);
     }
 }

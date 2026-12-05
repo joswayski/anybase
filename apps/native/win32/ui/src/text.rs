@@ -247,20 +247,23 @@ impl Fonts {
             });
             return;
         }
+        let fkey = self.ensure_ascii(font);
+        let mut ascii = self.ascii.borrow_mut();
+        let table = ascii.get_mut(&fkey).expect("ascii table initialized");
         let mut line_start = 0;
         let mut width = 0.0;
         // The last break opportunity: byte offset after a space, and the
         // line width up to (and excluding) that space.
         let mut last_break: Option<(usize, f32)> = None;
-        let chars: Vec<(usize, char)> = text.char_indices().collect();
-        let mut i = 0;
-        while i < chars.len() {
-            let (offset, c) = chars[i];
-            let w = self.advance(c, font);
+        let mut offset = 0;
+        while offset < text.len() {
+            let c = text[offset..].chars().next().expect("valid char boundary");
+            let clen = c.len_utf8();
+            let w = self.advance_with_table(c, font, table);
             if c == ' ' {
-                last_break = Some((offset + 1, width));
+                last_break = Some((offset + clen, width));
                 width += w;
-                i += 1;
+                offset += clen;
                 continue;
             }
             if width + w > max_width && offset > line_start {
@@ -274,7 +277,7 @@ impl Fonts {
                         // Re-measure from the break to this character.
                         width = text[at..offset]
                             .chars()
-                            .map(|c| self.advance(c, font))
+                            .map(|c| self.advance_with_table(c, font, table))
                             .sum();
                     }
                     _ => {
@@ -289,7 +292,7 @@ impl Fonts {
                 continue;
             }
             width += w;
-            i += 1;
+            offset += clen;
         }
         out.push(Line {
             range: base + line_start..base + text.len(),
@@ -302,8 +305,14 @@ impl Fonts {
         let mut out = Vec::with_capacity(line.len() + 1);
         let mut x = 0.0;
         out.push(0.0);
+        if line.is_empty() {
+            return out;
+        }
+        let fkey = self.ensure_ascii(font);
+        let mut ascii = self.ascii.borrow_mut();
+        let table = ascii.get_mut(&fkey).expect("ascii table initialized");
         for c in line.chars() {
-            x += self.advance(c, font);
+            x += self.advance_with_table(c, font, table);
             out.push(x);
         }
         out

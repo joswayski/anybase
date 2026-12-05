@@ -484,10 +484,10 @@ impl Workbench {
         let digits = line_count.to_string().len().max(1);
         let gutter_w = 12.0 + ui.ctx.fonts.width(&"9".repeat(digits), font) + 10.0;
         let (gutter, text_rect) = rect.split_left(gutter_w);
-        let st = EditState::load(ui, editor_id).unwrap_or_default();
+        let scroll = EditState::scroll(ui, editor_id);
         let origin = pos2(
-            text_rect.left() + EDITOR_MARGIN.x - st.scroll.x,
-            text_rect.top() + EDITOR_MARGIN.y - st.scroll.y,
+            text_rect.left() + EDITOR_MARGIN.x - scroll.x,
+            text_rect.top() + EDITOR_MARGIN.y - scroll.y,
         );
         let full_width = Rect::from_ltrb(text_rect.left(), 0.0, rect.right(), 0.0);
         {
@@ -498,7 +498,7 @@ impl Workbench {
                 rect.top()..=rect.bottom(),
                 Stroke::new(1.0, theme::HAIRLINE),
             );
-            let first = ((st.scroll.y / lh).floor().max(0.0)) as usize;
+            let first = ((scroll.y / lh).floor().max(0.0)) as usize;
             let visible = (rect.height() / lh).ceil() as usize + 2;
             for n in first..(first + visible).min(line_count) {
                 let label = (n + 1).to_string();
@@ -576,7 +576,7 @@ impl Workbench {
             .colors(&colors)
             .name("SQL editor")
             .show_in(ui, text_rect);
-        tab.selection = out.state.selection;
+        tab.selection = out.selection;
         // Open or refine keyword completion after typing an identifier.
         let (from, to) = tab.selection;
         if out.response.changed && from == to {
@@ -604,7 +604,11 @@ impl Workbench {
             completion = None;
         }
         if let Some(open) = &completion {
-            let lines = layout_lines(&tab.sql, true);
+            let lines = if out.response.changed {
+                layout_lines(&tab.sql, true)
+            } else {
+                lines
+            };
             let (line, x) = locate(&ui.ctx.fonts, &tab.sql, &lines, font, to);
             let o = out.text_origin;
             let anchor = Pos2 {
@@ -900,7 +904,7 @@ impl Workbench {
         let widths_id = Id::new(("result-widths", tab_id));
         let mut widths: Vec<f32> = c
             .ctx
-            .data::<Vec<f32>>(widths_id)
+            .take_data::<Vec<f32>>(widths_id)
             .filter(|w| w.len() == result.columns.len())
             .unwrap_or_else(|| {
                 // Like the desktop's auto-width table, columns share the full

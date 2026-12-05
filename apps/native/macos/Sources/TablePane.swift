@@ -80,7 +80,8 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
     private var bodyBelowMessage: NSLayoutConstraint?
     private var overlayTimer: Timer?
     private var columnSignature = ""
-    private var loadedRevision: UInt64 = .max
+    private var loadedRevision: (state: ObjectIdentifier, revision: UInt64)?
+    private var retiringColumns = false
     private var editor: GTextField?
     private var editingCell: (row: Int, column: Int)?
 
@@ -325,8 +326,9 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         if state.loading { endEditingOverlay() }
         reloadFilters()
         reloadGridColumns()
-        if editor == nil, loadedRevision != state.dataRevision {
-            loadedRevision = state.dataRevision
+        let revisionKey = (state: ObjectIdentifier(state), revision: state.dataRevision)
+        if editor == nil, loadedRevision?.state != revisionKey.state || loadedRevision?.revision != revisionKey.revision {
+            loadedRevision = revisionKey
             grid.reloadData()
         }
         if grid.selectedRowIndexes != state.selected {
@@ -479,7 +481,12 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
 
     private func reloadGridColumns() {
         guard let page = state.page else {
-            grid.tableColumns.forEach(grid.removeTableColumn)
+            if !grid.tableColumns.isEmpty {
+                retiringColumns = true
+                grid.reloadData()
+                retiringColumns = false
+                grid.tableColumns.forEach(grid.removeTableColumn)
+            }
             columnSignature = ""
             return
         }
@@ -489,6 +496,10 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
             columnSignature = signature
             adjustingColumns = true
             defer { adjustingColumns = false }
+            retiringColumns = true
+            grid.reloadData()
+            retiringColumns = false
+            loadedRevision = nil
             grid.tableColumns.forEach(grid.removeTableColumn)
             for (index, column) in page.columns.enumerated() {
                 grid.addGridColumn(id: String(index), title: column.name, dataType: column.dataType,
@@ -514,7 +525,7 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
 
     // MARK: Grid data
 
-    func numberOfRows(in tableView: NSTableView) -> Int { state.page?.rows.count ?? 0 }
+    func numberOfRows(in tableView: NSTableView) -> Int { retiringColumns ? 0 : (state.page?.rows.count ?? 0) }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         let mark = state.pending[row].map { $0.deleted ? RowMark.deleted : .modified } ?? .none
@@ -558,7 +569,7 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         reloadGridColumns()
         reloadFilters()
         if editor == nil {
-            loadedRevision = state.dataRevision
+            loadedRevision = (ObjectIdentifier(state), state.dataRevision)
             grid.reloadData()
         }
     }
@@ -575,7 +586,7 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         adjustingColumns = false
         reloadFilters()
         if editor == nil {
-            loadedRevision = state.dataRevision
+            loadedRevision = (ObjectIdentifier(state), state.dataRevision)
             grid.reloadData()
         }
     }
@@ -588,7 +599,8 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard let tableColumn, let index = Int(tableColumn.identifier.rawValue), let page = state.page else { return nil }
+        guard let tableColumn, let index = Int(tableColumn.identifier.rawValue), let page = state.page,
+              page.columns.indices.contains(index), page.rows.indices.contains(row) else { return nil }
         let cell = (tableView.makeView(withIdentifier: .init("grid-cell"), owner: nil) as? GridCellView) ?? {
             let view = GridCellView()
             view.identifier = .init("grid-cell")
@@ -597,7 +609,10 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         let pending = state.pending[row]
         cell.rightAligned = page.columns[index].numeric
         cell.deleted = pending?.deleted ?? false
-        cell.modified = pending.map { !jsonValuesEqual($0.changes[index], $0.original[index]) } ?? false
+        cell.modified = pending.map {
+            $0.changes.indices.contains(index) && $0.original.indices.contains(index)
+                && !jsonValuesEqual($0.changes[index], $0.original[index])
+        } ?? false
         cell.value = state.value(row: row, column: index)
         cell.collapsed = state.collapsedColumns.contains(index)
         cell.columnAction = actionColumn.map { $0 == index ? GridCellView.ColumnAction.target : .dimmed } ?? GridCellView.ColumnAction.none
@@ -793,6 +808,11 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
     }
 
     private func clearFilters() {
+        endEditingOverlay()
+        guard state.pending.isEmpty else {
+            showMessage(.error(pendingRefreshError))
+            return
+        }
         state.filters = state.page?.columns.first.map { [FilterDraft(column: $0.name)] } ?? []
         state.applied = []
         state.pageIndex = 0
@@ -928,6 +948,8 @@ final class InspectorView: PanelView {
     private var editors: [GTextField] = []
     private var notes: [NSTextField] = []
     private var shownRow: Int?
+    private weak var shownState: TableState?
+    private var committingBeforeSwitch = false
     private var shownSignature = ""
     private weak var tab: WorkTab?
     private var onStaged: (() -> Void)?
@@ -975,6 +997,19 @@ final class InspectorView: PanelView {
         self.onStaged = onStaged
         guard let state = tab.tableState, let page = state.page else { return }
         let single = state.selected.count == 1 ? state.selected.first.flatMap { page.rows.indices.contains($0) ? $0 : nil } : nil
+        // End any active inspector edit before changing `shownRow` so an in-flight
+        // edit commits to its own row rather than staging onto the newly selected row.
+        if shownRow != single || shownState !== state || state.loading {
+            if editors.contains(where: { $0.currentEditor() != nil }) {
+                if shownState !== state || state.loading {
+                    shownRow = nil
+                }
+                committingBeforeSwitch = true
+                window?.makeFirstResponder(nil)
+                committingBeforeSwitch = false
+            }
+        }
+        shownState = state
         empty.isHidden = single != nil
         scroll.isHidden = single == nil
         footer.isHidden = single == nil || !editable
@@ -1002,7 +1037,7 @@ final class InspectorView: PanelView {
 
         let rowChanged = shownRow != row
         shownRow = row
-        let signature = "\(page.columns.map(\.name))|\(editable)|\(deleted)"
+        let signature = "\(page.columns.map { "\($0.name):\($0.dataType)" })|\(editable)|\(deleted)"
         if signature != shownSignature {
             shownSignature = signature
             fields.arrangedSubviews.forEach { $0.removeFromSuperview() }
@@ -1067,9 +1102,15 @@ final class InspectorView: PanelView {
     }
 
     private func commit(column: Int, text: String) {
-        guard let row = shownRow, let state = tab?.tableState, state.selected.first == row else { return }
+        guard let row = shownRow, let state = tab?.tableState, state === shownState, !state.loading,
+              let page = state.page, page.rows.indices.contains(row), page.columns.indices.contains(column) else { return }
+        if text == Helpers.editableText(state.value(row: row, column: column)) { return }
         state.stage(row: row, column: column, text: text)
-        onStaged?()
+        if committingBeforeSwitch {
+            DispatchQueue.main.async { [weak self] in self?.onStaged?() }
+        } else {
+            onStaged?()
+        }
     }
 
     private func toggleDelete() {

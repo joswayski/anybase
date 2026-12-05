@@ -24,6 +24,8 @@ pub enum Shape {
         radii: Vec2,
         stroke: Stroke,
     },
+    /// A single straight segment, stored inline with no heap `Vec`.
+    Line { a: Pos2, b: Pos2, stroke: Stroke },
     Path {
         points: Vec<Pos2>,
         closed: bool,
@@ -164,6 +166,11 @@ impl<'a> Painter<'a> {
                 radii,
                 stroke: Stroke::new(stroke.width, self.fade(stroke.color)),
             },
+            Shape::Line { a, b, stroke } => Shape::Line {
+                a,
+                b,
+                stroke: Stroke::new(stroke.width, self.fade(stroke.color)),
+            },
             Shape::Path {
                 points,
                 closed,
@@ -271,7 +278,7 @@ impl<'a> Painter<'a> {
     }
 
     pub fn line_segment(&mut self, [a, b]: [Pos2; 2], stroke: Stroke) {
-        self.line(vec![a, b], stroke);
+        self.add(Shape::Line { a, b, stroke });
     }
 
     /// A 1 px horizontal rule at `y` (crisp when `y` is on a half pixel).
@@ -363,8 +370,18 @@ impl<'a> Painter<'a> {
         color: Color32,
         max_width: f32,
     ) -> (f32, bool) {
-        let (shown, elided) = self.fonts.truncate(text, font, max_width.max(0.0));
-        let w = self.text_mid(x, y, &shown, font, color);
+        let (shown, w, elided) = self
+            .fonts
+            .truncate_with_width(text, font, max_width.max(0.0));
+        self.text(
+            Pos2 {
+                x,
+                y: y - font.line_height() / 2.0,
+            },
+            shown,
+            font,
+            color,
+        );
         (w, elided)
     }
 
@@ -394,6 +411,17 @@ fn shape_bounds(shape: &Shape) -> Rect {
             radii,
             stroke,
         } => Rect::from_center_size(*center, (*radii + Vec2::splat(stroke.width)) * 2.0),
+        Shape::Line { a, b, stroke } => Rect::from_min_max(
+            Pos2 {
+                x: a.x.min(b.x),
+                y: a.y.min(b.y),
+            },
+            Pos2 {
+                x: a.x.max(b.x),
+                y: a.y.max(b.y),
+            },
+        )
+        .expand(stroke.width),
         Shape::Path { points, stroke, .. } => points
             .iter()
             .fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(*p, *p)))

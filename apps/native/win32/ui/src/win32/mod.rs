@@ -112,7 +112,11 @@ impl Platform for WinPlatform {
                 if !ptr.is_null() {
                     std::ptr::copy_nonoverlapping(w.as_ptr(), ptr, w.len());
                     let _ = GlobalUnlock(mem);
-                    let _ = SetClipboardData(13 /* CF_UNICODETEXT */, Some(HANDLE(mem.0)));
+                    if SetClipboardData(13 /* CF_UNICODETEXT */, Some(HANDLE(mem.0))).is_err() {
+                        let _ = GlobalFree(Some(mem));
+                    }
+                } else {
+                    let _ = GlobalFree(Some(mem));
                 }
             }
             let _ = CloseClipboard();
@@ -468,7 +472,33 @@ impl State {
                 self.renderer
                     .present(&out.list, self.scale, BACKGROUND, u32::from(sync))
             {
-                eprintln!("present failed: {e}");
+                let code = e.code();
+                if code == D2DERR_RECREATE_TARGET
+                    || code == DXGI_ERROR_DEVICE_REMOVED
+                    || code == DXGI_ERROR_DEVICE_RESET
+                {
+                    let (w, h) = self.size_px;
+                    match render::Renderer::new(
+                        Some(self.hwnd),
+                        self.renderer.text(),
+                        w.max(1),
+                        h.max(1),
+                    ) {
+                        Ok(rebuilt) => {
+                            self.renderer = rebuilt;
+                            self.last_list = None;
+                            let _ = self.renderer.present(
+                                &out.list,
+                                self.scale,
+                                BACKGROUND,
+                                u32::from(sync),
+                            );
+                        }
+                        Err(rebuild_err) => eprintln!("renderer recreate failed: {rebuild_err}"),
+                    }
+                } else {
+                    eprintln!("present failed: {e}");
+                }
             }
             self.frames += 1;
             self.write_frame_log();
@@ -897,6 +927,7 @@ unsafe fn handle(s: &mut State, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRES
                         None => return Some(LRESULT(0)),
                     }
                 } else {
+                    s.high_surrogate = None;
                     String::from_utf16_lossy(&[unit])
                 };
                 let ctrl = modifiers().ctrl && !modifiers().alt;
@@ -908,7 +939,12 @@ unsafe fn handle(s: &mut State, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRES
                 }
                 Some(LRESULT(0))
             }
+            WM_CAPTURECHANGED => {
+                s.push(Event::PointerGone);
+                Some(LRESULT(0))
+            }
             WM_KILLFOCUS => {
+                s.high_surrogate = None;
                 s.push(Event::FocusLost);
                 Some(LRESULT(0))
             }

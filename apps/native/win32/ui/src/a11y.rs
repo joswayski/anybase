@@ -123,10 +123,7 @@ impl Tree {
     }
 
     pub fn get(&self, id: u64) -> Option<&Node> {
-        self.by_id
-            .get(&id)
-            .and_then(|&index| self.nodes.get(index))
-            .or_else(|| self.nodes.iter().find(|n| n.id == id))
+        self.by_id.get(&id).and_then(|&index| self.nodes.get(index))
     }
 
     pub fn children(&self, id: Option<u64>) -> impl Iterator<Item = &Node> {

@@ -6,18 +6,18 @@ import AppKit
 final class GButton: NSButton {
     enum Style { case primary, secondary, toolbar, danger, dangerFilled, link, icon }
 
-    var style: Style { didSet { invalidate() } }
-    var icon: Icon? { didSet { invalidate() } }
-    var shortcut: String? { didSet { invalidate() } }
+    var style: Style { didSet { if style != oldValue { invalidate() } } }
+    var icon: Icon? { didSet { if icon != oldValue { invalidate() } } }
+    var shortcut: String? { didSet { if shortcut != oldValue { invalidate() } } }
     /// Toggle highlight, e.g. the inspector button while the inspector is open.
-    var isOn = false { didSet { needsDisplay = true } }
+    var isOn = false { didSet { if isOn != oldValue { needsDisplay = true } } }
     var handler: (() -> Void)?
-    var labelFont = Graphite.ui(12.5, .medium) { didSet { invalidate() } }
-    var minHeight: CGFloat = 28 { didSet { invalidate() } }
+    var labelFont = Graphite.ui(12.5, .medium) { didSet { if labelFont != oldValue { invalidate() } } }
+    var minHeight: CGFloat = 28 { didSet { if minHeight != oldValue { invalidate() } } }
     /// Draws the icon after the title, e.g. a menu chevron.
-    var iconTrailing = false { didSet { needsDisplay = true } }
+    var iconTrailing = false { didSet { if iconTrailing != oldValue { needsDisplay = true } } }
     /// Overrides the label color, e.g. `.secondary-button.danger-text`.
-    var tint: NSColor? { didSet { needsDisplay = true } }
+    var tint: NSColor? { didSet { if tint != oldValue { needsDisplay = true } } }
     private var hovering = false
     private var tracking: NSTrackingArea?
 
@@ -171,8 +171,16 @@ final class GButton: NSButton {
 
 /// Small rounded label, e.g. "Read-only" or "truncated".
 final class Chip: NSView {
-    var text: String { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
-    var color: NSColor { didSet { needsDisplay = true } }
+    var text: String {
+        didSet {
+            if text != oldValue {
+                setAccessibilityLabel(text)
+                invalidateIntrinsicContentSize()
+                needsDisplay = true
+            }
+        }
+    }
+    var color: NSColor { didSet { if color != oldValue { needsDisplay = true } } }
 
     init(_ text: String, color: NSColor) {
         self.text = text
@@ -229,16 +237,46 @@ func eyebrow(_ text: String) -> NSTextField {
 
 /// Text field cell with Graphite bezel, padding, and vertically centered text.
 final class GTextFieldCell: NSTextFieldCell {
+    private final class StyleOverrides {
+        var fill: NSColor?
+        var stroke: NSColor?
+    }
+
     var focused = false
     /// Leading room, widened for a search icon.
     var leftInset: CGFloat = 8
+    /// Keep reference-typed overrides in NSCell's ObjC-managed storage so
+    /// NSCopyObject (swiftlang/swift#47333) cannot over-release them on copy.
+    private var overrides: StyleOverrides {
+        if let existing = representedObject as? StyleOverrides { return existing }
+        let box = StyleOverrides()
+        representedObject = box
+        return box
+    }
     /// Bezel colors for states such as the inspector's changed field.
-    var fillOverride: NSColor?
-    var strokeOverride: NSColor?
+    var fillOverride: NSColor? {
+        get { (representedObject as? StyleOverrides)?.fill }
+        set { overrides.fill = newValue }
+    }
+    var strokeOverride: NSColor? {
+        get { (representedObject as? StyleOverrides)?.stroke }
+        set { overrides.stroke = newValue }
+    }
     /// No bezel at all, like the inspector's read-only fields.
     var plain = false
     /// The grid's in-cell editor: square, edit-surface fill, inner accent line.
     var gridEditor = false
+
+    override func copy(with zone: NSZone? = nil) -> Any {
+        let cell = super.copy(with: zone) as! GTextFieldCell
+        if let existing = representedObject as? StyleOverrides {
+            let copy = StyleOverrides()
+            copy.fill = existing.fill
+            copy.stroke = existing.stroke
+            cell.representedObject = copy
+        }
+        return cell
+    }
 
     override func titleRect(forBounds rect: NSRect) -> NSRect {
         let inset = NSRect(x: rect.minX + leftInset, y: rect.minY, width: max(0, rect.width - leftInset - 8), height: rect.height)

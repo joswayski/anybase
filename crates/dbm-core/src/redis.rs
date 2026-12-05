@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 use redis_rs::aio::MultiplexedConnection;
 use redis_rs::{Client, Cmd, ConnectionAddr, ConnectionInfo, RedisConnectionInfo, Value};
 use serde_json::Value as JsonValue;
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
@@ -13,7 +12,7 @@ use crate::export::RowSink;
 use crate::models::{
     ConnectionProfile, DatabaseRef, FilterCondition, FilterOperator, MutationBatch, MutationResult,
     OrderSpec, QueryColumn, QueryResponse, RowMutation, SchemaNode, TableColumn, TableMetadata,
-    TablePage, TablePageRequest, TlsMode, parse_redis_database,
+    TablePage, TablePageRequest, TlsMode, json_integer, parse_redis_database,
 };
 
 const MAX_PAGE_SIZE: u32 = 1_000;
@@ -35,7 +34,9 @@ const KEY_TYPES: [&str; 6] = ["string", "hash", "list", "set", "zset", "stream"]
 
 pub struct RedisSession {
     profile: ConnectionProfile,
-    connection: Mutex<MultiplexedConnection>,
+    /// `MultiplexedConnection` is already `Clone + Send + Sync` and multiplexes
+    /// concurrent commands over its internal channel without an outer mutex.
+    connection: MultiplexedConnection,
 }
 
 impl RedisSession {
@@ -48,7 +49,7 @@ impl RedisSession {
         let connection = connect_client(&profile, password.as_deref()).await?;
         Ok(Self {
             profile,
-            connection: Mutex::new(connection),
+            connection,
         })
     }
 
@@ -57,11 +58,8 @@ impl RedisSession {
     }
 
     pub(crate) async fn check_connection(&self) -> AppResult<()> {
-        let mut conn = self.conn().await;
-        match redis_rs::cmd("PING")
-            .query_async::<String>(&mut *conn)
-            .await
-        {
+        let mut conn = self.conn();
+        match redis_rs::cmd("PING").query_async::<String>(&mut conn).await {
             Ok(_) => Ok(()),
             // An ACL rejection still proves the server replied. Do not require
             // PING permission to run commands this user is allowed to execute.
@@ -70,12 +68,12 @@ impl RedisSession {
         }
     }
 
-    async fn conn(&self) -> tokio::sync::MutexGuard<'_, MultiplexedConnection> {
-        self.connection.lock().await
+    fn conn(&self) -> MultiplexedConnection {
+        self.connection.clone()
     }
 
     pub async fn list_databases(&self) -> AppResult<Vec<DatabaseRef>> {
-        let mut conn = self.conn().await;
+        let mut conn = self.conn();
         if cluster_enabled(&mut conn).await? {
             return Ok(vec![DatabaseRef {
                 name: "0".into(),
@@ -94,7 +92,7 @@ impl RedisSession {
     }
 
     pub async fn schema_tree(&self) -> AppResult<Vec<SchemaNode>> {
-        let mut conn = self.conn().await;
+        let mut conn = self.conn();
         let mut nodes = vec![SchemaNode {
             name: "Keys".into(),
             kind: "schema".into(),
@@ -134,7 +132,7 @@ impl RedisSession {
     }
 
     pub async fn table_page(&self, request: &TablePageRequest) -> AppResult<TablePage> {
-        let mut conn = self.conn().await;
+        let mut conn = self.conn();
         if request.schema == "keys" && request.table == "all" {
             return keys_table_page(&mut conn, request).await;
         }
@@ -150,7 +148,7 @@ impl RedisSession {
         request: &TablePageRequest,
         sink: &mut RowSink<'_>,
     ) -> AppResult<u64> {
-        let mut conn = self.conn().await;
+        let mut conn = self.conn();
         let mut sent = 0;
         if request.schema == "keys" && request.table == "all" {
             let keys = KeyIndex::scan(&mut conn, request).await?;
@@ -204,8 +202,8 @@ impl RedisSession {
             cmd.arg(arg);
         }
         let started = Instant::now();
-        let mut conn = self.conn().await;
-        let value: Value = cmd.query_async(&mut *conn).await?;
+        let mut conn = self.conn();
+        let value: Value = cmd.query_async(&mut conn).await?;
         Ok(value_to_query_response(
             &argv,
             value,
@@ -218,7 +216,7 @@ impl RedisSession {
         if self.profile.read_only {
             return Err(AppError::Unsupported("profile is read-only".into()));
         }
-        let mut conn = self.conn().await;
+        let mut conn = self.conn();
         if batch.schema == "keys" && batch.table == "all" {
             return apply_key_index_mutations(&mut conn, batch).await;
         }
@@ -409,25 +407,34 @@ fn connection_info(
 }
 
 async fn cluster_enabled(conn: &mut MultiplexedConnection) -> AppResult<bool> {
-    let info: Result<String, _> = redis_rs::cmd("INFO").arg("cluster").query_async(conn).await;
-    Ok(info.is_ok_and(|value| {
-        value
+    match redis_rs::cmd("INFO")
+        .arg("cluster")
+        .query_async::<String>(conn)
+        .await
+    {
+        Ok(value) => Ok(value
             .lines()
-            .any(|line| line.trim().eq_ignore_ascii_case("cluster_enabled:1"))
-    }))
+            .any(|line| line.trim().eq_ignore_ascii_case("cluster_enabled:1"))),
+        Err(error) if error.is_connection_dropped() || error.is_io_error() => Err(error.into()),
+        Err(_) => Ok(false),
+    }
 }
 
 async fn database_count(conn: &mut MultiplexedConnection) -> AppResult<i64> {
-    let values: Result<Vec<String>, _> = redis_rs::cmd("CONFIG")
+    match redis_rs::cmd("CONFIG")
         .arg("GET")
         .arg("databases")
-        .query_async(conn)
-        .await;
-    Ok(values
-        .ok()
-        .and_then(|values| values.get(1)?.parse::<i64>().ok())
-        .filter(|count| *count > 0)
-        .unwrap_or(16))
+        .query_async::<Vec<String>>(conn)
+        .await
+    {
+        Ok(values) => Ok(values
+            .get(1)
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|count| *count > 0)
+            .unwrap_or(16)),
+        Err(error) if error.is_connection_dropped() || error.is_io_error() => Err(error.into()),
+        Err(_) => Ok(16),
+    }
 }
 
 /// One SCAN pass that fills every sidebar folder with up to
@@ -476,7 +483,7 @@ async fn scan_keys(
     conn: &mut MultiplexedConnection,
     pattern: &str,
     mut key_type: Option<&str>,
-) -> AppResult<Vec<String>> {
+) -> AppResult<(Vec<String>, bool)> {
     let mut cursor = 0;
     let mut keys = Vec::new();
     loop {
@@ -485,7 +492,7 @@ async fn scan_keys(
                 cursor = next;
                 keys.extend(batch);
                 if cursor == 0 {
-                    return Ok(keys);
+                    return Ok((keys, key_type.is_some()));
                 }
             }
             Err(error) if key_type.is_some() && is_scan_type_unsupported(&error) => {
@@ -556,7 +563,8 @@ impl KeyIndex {
         let type_filter = type_filter(&request.filters);
         // Offset pagination needs the complete keyspace in a deterministic order.
         // SCAN can repeat keys, so deduplicate before counting or slicing.
-        let mut keys = scan_keys(conn, &pattern, type_filter.as_deref()).await?;
+        let (mut keys, type_filtered_server_side) =
+            scan_keys(conn, &pattern, type_filter.as_deref()).await?;
         keys.sort_unstable();
         keys.dedup();
         let metadata = key_index_metadata();
@@ -580,7 +588,26 @@ impl KeyIndex {
                 keys.retain(|key| key_filters.iter().all(|filter| filter.matches(key)));
             }
         }
-        let has_metadata_filters = request.filters.iter().any(|filter| filter.column != "key");
+        let type_equals_count = request
+            .filters
+            .iter()
+            .filter(|filter| {
+                filter.column == "type" && matches!(filter.operator, FilterOperator::Equals)
+            })
+            .count();
+        let has_metadata_filters = request.filters.iter().any(|filter| {
+            if filter.column == "key" {
+                return false;
+            }
+            if type_filtered_server_side
+                && type_equals_count == 1
+                && filter.column == "type"
+                && matches!(filter.operator, FilterOperator::Equals)
+            {
+                return false;
+            }
+            true
+        });
         let pages_by_key = !has_metadata_filters
             && request
                 .order_by
@@ -660,17 +687,13 @@ async fn key_index_rows(
             pipe.cmd("TTL").arg(key);
         }
         let values: Vec<Value> = pipe.query_async(conn).await?;
-        for (index, key) in chunk.iter().enumerate() {
-            let key_type = values
-                .get(index * 2)
-                .cloned()
+        let mut iter = values.into_iter();
+        for key in chunk {
+            let key_type = iter
+                .next()
                 .map(value_as_string)
                 .unwrap_or_else(|| "none".into());
-            let ttl = values
-                .get(index * 2 + 1)
-                .cloned()
-                .and_then(value_as_i64)
-                .unwrap_or(-2);
+            let ttl = iter.next().and_then(value_as_i64).unwrap_or(-2);
             if key_type == "none" {
                 continue;
             }
@@ -754,9 +777,76 @@ async fn key_table_page(
             .map(|(index, value)| {
                 vec![
                     JsonValue::from(u64::from(request.offset) + index as u64),
-                    bulk_to_json(&value),
+                    bulk_bytes_to_json(value),
                 ]
             })
+            .collect();
+        (rows, total, has_more)
+    } else if key_type == "zset"
+        && request.filters.is_empty()
+        && request
+            .order_by
+            .as_ref()
+            .is_none_or(|order| order.column == "score" && !order.descending)
+    {
+        // Ordinary sorted-set browsing slices by rank instead of ZRANGE 0 -1.
+        let (total, values): (u64, Vec<Vec<u8>>) = redis_rs::pipe()
+            .cmd("ZCARD")
+            .arg(&request.table)
+            .cmd("ZRANGE")
+            .arg(&request.table)
+            .arg(request.offset)
+            .arg(u64::from(request.offset) + u64::from(limit))
+            .arg("WITHSCORES")
+            .query_async(conn)
+            .await?;
+        let pair_count = values.len() / 2;
+        let has_more = pair_count > take;
+        let mut iter = values.into_iter().take(take.saturating_mul(2));
+        let mut rows = Vec::with_capacity(pair_count.min(take));
+        while let (Some(member), Some(score)) = (iter.next(), iter.next()) {
+            rows.push(vec![
+                bulk_bytes_to_json(member),
+                score_json(&String::from_utf8_lossy(&score)),
+            ]);
+        }
+        (rows, total, has_more)
+    } else if key_type == "stream"
+        && request.filters.is_empty()
+        && request.offset == 0
+        && request
+            .order_by
+            .as_ref()
+            .is_none_or(|order| order.column == "id")
+    {
+        // First page of a stream fetches COUNT (limit + 1) instead of every entry.
+        let descending = request
+            .order_by
+            .as_ref()
+            .is_some_and(|order| order.descending);
+        let mut pipe = redis_rs::pipe();
+        pipe.cmd("XLEN").arg(&request.table);
+        if descending {
+            pipe.cmd("XREVRANGE")
+                .arg(&request.table)
+                .arg("+")
+                .arg("-")
+                .arg("COUNT")
+                .arg(u64::from(limit) + 1);
+        } else {
+            pipe.cmd("XRANGE")
+                .arg(&request.table)
+                .arg("-")
+                .arg("+")
+                .arg("COUNT")
+                .arg(u64::from(limit) + 1);
+        }
+        let (total, entries): (u64, Vec<Value>) = pipe.query_async(conn).await?;
+        let has_more = entries.len() > take;
+        let rows = entries
+            .into_iter()
+            .take(take)
+            .filter_map(stream_entry_row)
             .collect();
         (rows, total, has_more)
     } else {
@@ -787,6 +877,16 @@ async fn key_table_page(
     })
 }
 
+fn stream_entry_row(entry: Value) -> Option<Vec<JsonValue>> {
+    let Value::Array(parts) = entry else {
+        return None;
+    };
+    let mut iter = parts.into_iter();
+    let id = json_from_redis(iter.next()?);
+    let fields = iter.next().unwrap_or(Value::Nil);
+    Some(vec![id, json_from_redis(fields)])
+}
+
 async fn inspect_type(conn: &mut MultiplexedConnection, key: &str) -> AppResult<String> {
     let key_type: String = redis_rs::cmd("TYPE").arg(key).query_async(conn).await?;
     Ok(key_type)
@@ -807,15 +907,12 @@ async fn load_key_rows(
         }
         "hash" => {
             let values: Vec<Vec<u8>> = redis_rs::cmd("HGETALL").arg(key).query_async(conn).await?;
-            Ok(values
-                .chunks(2)
-                .filter_map(|chunk| {
-                    Some(vec![
-                        bulk_to_json(chunk.first()?),
-                        bulk_to_json(chunk.get(1)?),
-                    ])
-                })
-                .collect())
+            let mut iter = values.into_iter();
+            let mut rows = Vec::with_capacity(iter.len() / 2);
+            while let (Some(field), Some(val)) = (iter.next(), iter.next()) {
+                rows.push(vec![bulk_bytes_to_json(field), bulk_bytes_to_json(val)]);
+            }
+            Ok(rows)
         }
         "list" => {
             let values: Vec<Vec<u8>> = redis_rs::cmd("LRANGE")
@@ -830,7 +927,7 @@ async fn load_key_rows(
                 .map(|(index, value)| {
                     vec![
                         JsonValue::Number(i64::try_from(index).unwrap_or(i64::MAX).into()),
-                        bulk_to_json(&value),
+                        bulk_bytes_to_json(value),
                     ]
                 })
                 .collect())
@@ -838,8 +935,8 @@ async fn load_key_rows(
         "set" => {
             let values: Vec<Vec<u8>> = redis_rs::cmd("SMEMBERS").arg(key).query_async(conn).await?;
             Ok(values
-                .iter()
-                .map(|member| vec![bulk_to_json(member)])
+                .into_iter()
+                .map(|member| vec![bulk_bytes_to_json(member)])
                 .collect())
         }
         "zset" => {
@@ -850,15 +947,15 @@ async fn load_key_rows(
                 .arg("WITHSCORES")
                 .query_async(conn)
                 .await?;
-            Ok(values
-                .chunks(2)
-                .filter_map(|chunk| {
-                    Some(vec![
-                        bulk_to_json(chunk.first()?),
-                        score_json(&String::from_utf8_lossy(chunk.get(1)?)),
-                    ])
-                })
-                .collect())
+            let mut iter = values.into_iter();
+            let mut rows = Vec::with_capacity(iter.len() / 2);
+            while let (Some(member), Some(score)) = (iter.next(), iter.next()) {
+                rows.push(vec![
+                    bulk_bytes_to_json(member),
+                    score_json(&String::from_utf8_lossy(&score)),
+                ]);
+            }
+            Ok(rows)
         }
         "stream" => {
             let entries: Vec<Value> = redis_rs::cmd("XRANGE")
@@ -867,17 +964,7 @@ async fn load_key_rows(
                 .arg("+")
                 .query_async(conn)
                 .await?;
-            Ok(entries
-                .into_iter()
-                .filter_map(|entry| {
-                    let Value::Array(parts) = entry else {
-                        return None;
-                    };
-                    let id = json_from_redis(parts.first()?.clone());
-                    let fields = parts.get(1).cloned().unwrap_or(Value::Nil);
-                    Some(vec![id, json_from_redis(fields)])
-                })
-                .collect())
+            Ok(entries.into_iter().filter_map(stream_entry_row).collect())
         }
         other => Err(AppError::Unsupported(format!(
             "Redis type {other} is not supported in the table viewer"
@@ -1466,9 +1553,9 @@ impl CompiledKeyFilter {
         match self.operator {
             FilterOperator::Equals => key == self.value,
             FilterOperator::NotEquals => key != self.value,
-            FilterOperator::Contains => key.to_ascii_lowercase().contains(&self.lower),
-            FilterOperator::StartsWith => key.to_ascii_lowercase().starts_with(&self.lower),
-            FilterOperator::EndsWith => key.to_ascii_lowercase().ends_with(&self.lower),
+            FilterOperator::Contains => contains_ascii_ci(key, &self.lower),
+            FilterOperator::StartsWith => starts_with_ascii_ci(key, &self.lower),
+            FilterOperator::EndsWith => ends_with_ascii_ci(key, &self.lower),
             FilterOperator::GreaterThan => key > self.value.as_str(),
             FilterOperator::GreaterThanOrEqual => key >= self.value.as_str(),
             FilterOperator::LessThan => key < self.value.as_str(),
@@ -1479,6 +1566,50 @@ impl CompiledKeyFilter {
             FilterOperator::IsNotNull => true,
         }
     }
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let limit = h.len() - n.len();
+    for start in 0..=limit {
+        if h[start].to_ascii_lowercase() == first
+            && h[start..start + n.len()]
+                .iter()
+                .zip(n)
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn starts_with_ascii_ci(haystack: &str, prefix_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let p = prefix_lower.as_bytes();
+    h.len() >= p.len()
+        && h[..p.len()]
+            .iter()
+            .zip(p)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+}
+
+fn ends_with_ascii_ci(haystack: &str, suffix_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let s = suffix_lower.as_bytes();
+    h.len() >= s.len()
+        && h[h.len() - s.len()..]
+            .iter()
+            .zip(s)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
 }
 
 struct CompiledRowFilter {
@@ -1548,11 +1679,9 @@ impl CompiledRowFilter {
                 match self.operator {
                     FilterOperator::Equals => text.as_ref() == self.value,
                     FilterOperator::NotEquals => text.as_ref() != self.value,
-                    FilterOperator::Contains => text.to_ascii_lowercase().contains(&self.lower),
-                    FilterOperator::StartsWith => {
-                        text.to_ascii_lowercase().starts_with(&self.lower)
-                    }
-                    FilterOperator::EndsWith => text.to_ascii_lowercase().ends_with(&self.lower),
+                    FilterOperator::Contains => contains_ascii_ci(text.as_ref(), &self.lower),
+                    FilterOperator::StartsWith => starts_with_ascii_ci(text.as_ref(), &self.lower),
+                    FilterOperator::EndsWith => ends_with_ascii_ci(text.as_ref(), &self.lower),
                     FilterOperator::In => self.items.iter().any(|item| item == text.as_ref()),
                     FilterOperator::NotIn => self.items.iter().all(|item| item != text.as_ref()),
                     _ => unreachable!(),
@@ -2002,7 +2131,7 @@ fn value_to_query_response(
                 name: "result".into(),
                 data_type: "integer".into(),
             }],
-            rows: vec![vec![JsonValue::Number(number.into())]],
+            rows: vec![vec![json_integer(number)]],
             row_count: 1,
             // The integer is the reply (DBSIZE, LLEN, TTL), not a change count.
             affected_rows: None,
@@ -2156,8 +2285,8 @@ fn take_pair_rows(value: Value, max_rows: usize) -> (Vec<Vec<JsonValue>>, bool) 
 fn json_from_redis(value: Value) -> JsonValue {
     match value {
         Value::Nil => JsonValue::Null,
-        Value::Int(value) => JsonValue::Number(value.into()),
-        Value::BulkString(bytes) => bulk_to_json(&bytes),
+        Value::Int(value) => json_integer(value),
+        Value::BulkString(bytes) => bulk_bytes_to_json(bytes),
         Value::Array(items) => JsonValue::Array(items.into_iter().map(json_from_redis).collect()),
         Value::SimpleString(value) => JsonValue::String(value),
         Value::Okay => JsonValue::String("OK".into()),
@@ -2180,6 +2309,16 @@ fn json_from_redis(value: Value) -> JsonValue {
         Value::Attribute { data, .. } => json_from_redis(*data),
         other => JsonValue::String(format!("{other:?}")),
     }
+}
+
+fn bulk_bytes_to_json(bytes: Vec<u8>) -> JsonValue {
+    if bytes.len() <= MAX_VALUE_BYTES {
+        match String::from_utf8(bytes) {
+            Ok(text) => return JsonValue::String(text),
+            Err(error) => return bulk_to_json(error.as_bytes()),
+        }
+    }
+    bulk_to_json(&bytes)
 }
 
 fn bulk_to_json(bytes: &[u8]) -> JsonValue {
@@ -2881,7 +3020,7 @@ mod tests {
         let log: Vec<Value> = redis_rs::cmd("SLOWLOG")
             .arg("GET")
             .arg(10)
-            .query_async(&mut *session.conn().await)
+            .query_async(&mut session.conn())
             .await
             .unwrap();
         let ranges: Vec<Vec<String>> = log
@@ -3101,12 +3240,12 @@ mod tests {
         };
         let expected: Vec<_> = (0..5_100).map(|i| format!("item:{i:04}")).collect();
         {
-            let mut conn = session.conn().await;
+            let mut conn = session.conn();
             let mut pipe = redis_rs::pipe();
             for key in &expected {
                 pipe.cmd("SET").arg(key).arg("value").ignore();
             }
-            pipe.query_async::<()>(&mut *conn).await.unwrap();
+            pipe.query_async::<()>(&mut conn).await.unwrap();
         }
         let mut request = TablePageRequest {
             profile_id: session.profile().id,
@@ -3315,12 +3454,10 @@ mod tests {
 
     #[tokio::test]
     async fn shared_workbench_records_success_and_failure_in_active_database() {
-        use crate::keyring_store::CredentialStore;
         use crate::models::{QueryRequest, SaveProfileInput};
         use crate::session::DbSession;
         use crate::state::AppState;
         use crate::storage::LocalStore;
-        use std::collections::HashMap;
         use std::sync::Arc;
 
         let Some((_server, writable)) = start_test_redis().await else {
@@ -3350,11 +3487,8 @@ mod tests {
         profile.default_database = "3".into();
         let id = profile.id;
         let session = DbSession::connect(profile, None).await.unwrap();
-        let state = AppState {
-            store,
-            credentials: CredentialStore::default(),
-            sessions: Mutex::new(HashMap::from([(id, Arc::new(session))])),
-        };
+        let state = AppState::from_store(store);
+        state.sessions.lock().await.insert(id, Arc::new(session));
         let response = state
             .run_query(QueryRequest {
                 profile_id: id,
@@ -3422,7 +3556,7 @@ mod tests {
             return;
         };
         {
-            let mut conn = session.conn().await;
+            let mut conn = session.conn();
             redis_rs::pipe()
                 .cmd("SET")
                 .arg(b"bin:\xff".as_slice())
@@ -3456,7 +3590,7 @@ mod tests {
                 .arg(2)
                 .arg("ok")
                 .ignore()
-                .query_async::<()>(&mut *conn)
+                .query_async::<()>(&mut conn)
                 .await
                 .unwrap();
         }
@@ -3528,7 +3662,7 @@ mod tests {
             return;
         };
         {
-            let mut conn = session.conn().await;
+            let mut conn = session.conn();
             let mut pipe = redis_rs::pipe();
             for index in 0..2_345 {
                 pipe.cmd("SET").arg(format!("k:{index:05}")).arg(1).ignore();
@@ -3539,7 +3673,7 @@ mod tests {
             }
             pipe.ignore();
             pipe.cmd("CONFIG").arg("RESETSTAT").ignore();
-            pipe.query_async::<()>(&mut *conn).await.unwrap();
+            pipe.query_async::<()>(&mut conn).await.unwrap();
         }
         let session = crate::session::DbSession::Redis(session);
         let request = TablePageRequest {
@@ -3614,7 +3748,7 @@ mod tests {
             return;
         };
         {
-            let mut conn = session.conn().await;
+            let mut conn = session.conn();
             let mut pipe = redis_rs::pipe();
             for index in 0..600 {
                 pipe.cmd("SET").arg(format!("s:{index:03}")).arg(1).ignore();
@@ -3633,7 +3767,7 @@ mod tests {
                     .ignore();
             }
             pipe.cmd("CONFIG").arg("RESETSTAT").ignore();
-            pipe.query_async::<()>(&mut *conn).await.unwrap();
+            pipe.query_async::<()>(&mut conn).await.unwrap();
         }
         let tree = session.schema_tree().await.unwrap();
         let folder = |schema: &str| {
@@ -3677,19 +3811,19 @@ mod tests {
             eprintln!("skipping live Redis test because redis-server is unavailable");
             return;
         };
-        let mut conn = session.conn().await;
+        let mut conn = session.conn();
         let mut pipe = redis_rs::pipe();
         // No folder but strings can fill, so only the budget ends the pass.
         for index in 0..20_000 {
             pipe.cmd("SET").arg(format!("s:{index:05}")).arg(1).ignore();
         }
         pipe.cmd("CONFIG").arg("RESETSTAT").ignore();
-        pipe.query_async::<()>(&mut *conn).await.unwrap();
+        pipe.query_async::<()>(&mut conn).await.unwrap();
         let folders = tree_keys(&mut conn, 3_000).await.unwrap();
         assert_eq!(folders[0].len(), TREE_KEYS_PER_TYPE);
         let stats: String = redis_rs::cmd("INFO")
             .arg("commandstats")
-            .query_async(&mut *conn)
+            .query_async(&mut conn)
             .await
             .unwrap();
         let types = stats
@@ -3708,26 +3842,26 @@ mod tests {
             eprintln!("skipping live Redis test because redis-server is unavailable");
             return;
         };
-        let mut conn = session.conn().await;
+        let mut conn = session.conn();
         // Redis 5 answers SCAN … TYPE with the same reply as this bad option.
         let syntax = redis_rs::cmd("SCAN")
             .arg(0)
             .arg("BOGUS")
             .arg(1)
-            .query_async::<Value>(&mut *conn)
+            .query_async::<Value>(&mut conn)
             .await
             .unwrap_err();
         assert!(is_scan_type_unsupported(&syntax), "{syntax:?}");
         let wrong_type = redis_rs::cmd("SET")
             .arg("list")
             .arg(1)
-            .query_async::<Value>(&mut *conn)
+            .query_async::<Value>(&mut conn)
             .await
             .and(
                 redis_rs::cmd("LPUSH")
                     .arg("list")
                     .arg(1)
-                    .query_async::<Value>(&mut *conn)
+                    .query_async::<Value>(&mut conn)
                     .await,
             )
             .unwrap_err();
@@ -3954,7 +4088,7 @@ mod tests {
         );
         assert_eq!(session.apply_mutations(&edit).await.unwrap().applied, 1);
         {
-            let mut conn = session.conn().await;
+            let mut conn = session.conn();
             let result = apply_string_mutations(&mut conn, "deleted", &[&edit.mutations[0]])
                 .await
                 .unwrap();
@@ -4070,7 +4204,7 @@ mod tests {
         };
         let long = "a".repeat(MAX_VALUE_BYTES + 10);
         {
-            let mut conn = session.conn().await;
+            let mut conn = session.conn();
             redis_rs::pipe()
                 .cmd("SET")
                 .arg("bin")
@@ -4099,7 +4233,7 @@ mod tests {
                 .arg("s")
                 .arg(b"\xff".as_slice())
                 .ignore()
-                .query_async::<()>(&mut *conn)
+                .query_async::<()>(&mut conn)
                 .await
                 .unwrap();
         }

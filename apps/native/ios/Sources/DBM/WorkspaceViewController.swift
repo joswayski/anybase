@@ -6,7 +6,8 @@ import UIKit
 final class WorkspaceViewController: UIViewController, UITextViewDelegate {
     let model: AppModel
     private var renderer: ModelRenderer?
-    private lazy var sidebar = SourceListView(model: model, close: nil)
+    private var sidebar: SourceListView?
+    private var rootRow: UIStackView!
     private let titleLabel = label(size: 13, bold: true), subtitle = label(size: 11, color: Graphite.faint)
     private let colorDot = dot(Graphite.accent)
     private var explorerButton: UIButton!
@@ -84,8 +85,8 @@ final class WorkspaceViewController: UIViewController, UITextViewDelegate {
         gridMinimum.isActive = true
 
         let workbench = vstack([header, tabScroll, queryBar, editorBox, tableBar, grid, footer])
-        let row = hstack([sidebar, workbench], spacing: 0, alignment: .fill)
-        sidebar.size(250, nil); sidebar.isHidden = true
+        let row = hstack([workbench], spacing: 0, alignment: .fill)
+        rootRow = row
         let footerBackground = UIView(); footerBackground.backgroundColor = Graphite.chrome
         let topBackground = UIView(); topBackground.backgroundColor = Graphite.chrome
         for background in [footerBackground, topBackground] { view.addSubview(background); background.translatesAutoresizingMaskIntoConstraints = false }
@@ -108,11 +109,25 @@ final class WorkspaceViewController: UIViewController, UITextViewDelegate {
         super.viewWillLayoutSubviews()
         let isWide = view.bounds.width >= 700
         guard isWide != wide else { return }
-        wide = isWide; sidebar.isHidden = !isWide; explorerButton.isHidden = isWide
-        if isWide { explorer?.dismiss(animated: false) }
+        wide = isWide; explorerButton.isHidden = isWide
+        if isWide {
+            if sidebar == nil {
+                let list = SourceListView(model: model, close: nil)
+                list.size(250, nil)
+                rootRow.insertArrangedSubview(list, at: 0)
+                sidebar = list
+            }
+            sidebar?.isHidden = false
+            explorer?.dismiss(animated: false)
+        } else {
+            sidebar?.isHidden = true
+        }
     }
 
-    func textViewDidChange(_ textView: UITextView) { model.sql = textView.text }
+    func textViewDidChange(_ textView: UITextView) {
+        model.sql = textView.text
+        run.isEnabled = !textView.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private func bar(_ container: UIView, _ views: [UIView], spacing: CGFloat) {
         let stack = hstack(views, spacing: spacing)
@@ -207,7 +222,7 @@ final class SourceListView: UIView {
     private let tree = vstack([], spacing: 2)
     private let schemaTitle = label(size: 11, bold: true, color: Graphite.muted)
     private var refreshSchema: UIButton!, addConnection: UIButton!
-    private struct ProfilesSignature: Equatable { let profiles: [Profile]; let activeID: String?; let loading: Bool }
+    private struct ProfilesSignature: Equatable { let profiles: [Profile]; let activeID: String? }
     private struct DatabasesSignature: Equatable { let databases: [String]; let database: String }
     private struct TreeSignature: Equatable {
         let schemaRevision: Int
@@ -218,7 +233,6 @@ final class SourceListView: UIView {
         let showingTable: Bool
         let activeColor: String?
         let activeEngine: Engine?
-        let loading: Bool
     }
     private var expanded: Set<SchemaItem.ID> = []
     private var needsRender = false
@@ -292,11 +306,15 @@ final class SourceListView: UIView {
         }
         needsRender = false
         let active = model.active
-        let profilesKey = ProfilesSignature(profiles: model.profiles, activeID: active?.id, loading: model.loading)
+        let profilesKey = ProfilesSignature(profiles: model.profiles, activeID: active?.id)
         if profilesKey != shownProfiles {
             shownProfiles = profilesKey
             for stack in [activeRow, otherRows] { stack.arrangedSubviews.forEach { $0.removeFromSuperview() } }
             for profile in model.profiles { (profile.id == active?.id ? activeRow : otherRows).addArrangedSubview(row(profile)) }
+        }
+        let enabled = !model.loading
+        for stack in [activeRow, otherRows] {
+            for case let control as UIControl in stack.arrangedSubviews { control.isEnabled = enabled }
         }
         activeSection.isHidden = active == nil
         schemaTitle.text = active?.engine == .redis ? "Keys" : "Schema"
@@ -310,9 +328,10 @@ final class SourceListView: UIView {
                 UIAction(title: name, state: name == model.database ? .on : .off) { [weak self] _ in self?.model.switchDatabase(name) }
             })
         }
-        refreshSchema.isEnabled = !model.loading; addConnection.isEnabled = !model.loading
-        databasePicker.isEnabled = !model.loading; filter.isEnabled = !model.loading
+        refreshSchema.isEnabled = enabled; addConnection.isEnabled = enabled
+        databasePicker.isEnabled = enabled; filter.isEnabled = enabled
         renderTree()
+        for case let control as UIControl in tree.arrangedSubviews { control.isEnabled = enabled }
     }
 
     private func row(_ profile: Profile) -> UIView {
@@ -341,8 +360,7 @@ final class SourceListView: UIView {
             selectedTable: model.selectedTable?.table,
             showingTable: model.showingTable,
             activeColor: model.active?.color,
-            activeEngine: model.active?.engine,
-            loading: model.loading
+            activeEngine: model.active?.engine
         )
         guard key != shownTree else { return }
         shownTree = key
@@ -350,11 +368,15 @@ final class SourceListView: UIView {
         add(model.schema, depth: 0, filter: filterText)
     }
 
+    private func matches(_ node: SchemaItem, filter: String) -> Bool {
+        if node.name.localizedCaseInsensitiveContains(filter) { return true }
+        return node.children?.contains(where: { matches($0, filter: filter) }) ?? false
+    }
+
     private func add(_ items: [SchemaItem], depth: Int, filter: String) {
         let redis = model.active?.engine == .redis
         let color = UIColor(hex: model.active?.color ?? "#4c9aff")
-        for node in items where filter.isEmpty || node.name.localizedCaseInsensitiveContains(filter)
-            || node.children?.contains(where: { $0.name.localizedCaseInsensitiveContains(filter) }) == true {
+        for node in items where filter.isEmpty || matches(node, filter: filter) {
             let indent = CGFloat(depth) * 14
             let item: UIButton
             if let schema = node.schema, let table = node.table {
@@ -382,7 +404,10 @@ final class SourceListView: UIView {
             item.accessibilityLabel = node.name; item.accessibilityIdentifier = "schema-item-\(node.name)"
             item.isEnabled = !model.loading; item.size(nil, 36)
             tree.addArrangedSubview(item)
-            if node.table == nil, expanded.contains(node.id) || !filter.isEmpty { add(node.children ?? [], depth: depth + 1, filter: filter) }
+            if node.table == nil, expanded.contains(node.id) || !filter.isEmpty {
+                let childFilter = !filter.isEmpty && node.name.localizedCaseInsensitiveContains(filter) ? "" : filter
+                add(node.children ?? [], depth: depth + 1, filter: childFilter)
+            }
         }
     }
 
@@ -464,8 +489,13 @@ final class RowsView: UIScrollView {
         let reset = shownID == nil || data.offset != self.data.offset || data.rows.count != self.data.rows.count || data.columns != self.data.columns
         shownID = data.id
         self.data = data
-        visible.values.forEach { $0.removeFromSuperview(); pool.append($0) }
+        for view in visible.values {
+            view.prepareForReuse()
+            view.removeFromSuperview()
+            if !data.rows.isEmpty { pool.append(view) }
+        }
         visible = [:]
+        if data.rows.isEmpty { pool.removeAll() }
         contentSize = CGSize(width: 1, height: CGFloat(data.rows.count) * GridView.rowHeight)
         if reset { contentOffset.y = -adjustedContentInset.top }
         setNeedsLayout()
@@ -478,6 +508,7 @@ final class RowsView: UIScrollView {
         let last = min(data.rows.count - 1, Int((contentOffset.y + bounds.height) / GridView.rowHeight) + 2)
         guard first <= last else { return }
         for (index, view) in visible where !(first...last).contains(index) {
+            view.prepareForReuse()
             view.removeFromSuperview(); pool.append(view); visible[index] = nil
         }
         for index in first...last where visible[index] == nil {
@@ -497,6 +528,7 @@ final class RowsView: UIScrollView {
 
 /// One result row: one label per column, read by VoiceOver as a single element.
 final class RowView: UIView {
+    private let separator = UIView()
     private var labels: [UILabel] = []
     private var rowIndex = 0
     private var rowValues: [Any] = []
@@ -504,10 +536,21 @@ final class RowView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         isAccessibilityElement = true
-        let line = UIView(); line.backgroundColor = Graphite.hairline; line.autoresizingMask = [.flexibleWidth, .flexibleTopMargin]
-        line.frame = CGRect(x: 0, y: GridView.rowHeight - 0.5, width: 0, height: 0.5); addSubview(line)
+        separator.backgroundColor = Graphite.hairline
+        addSubview(separator)
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        separator.frame = CGRect(x: 0, y: bounds.height - 0.5, width: bounds.width, height: 0.5)
+    }
+
+    func prepareForReuse() {
+        rowValues = []
+        rowColumns = []
+        for cell in labels { cell.text = nil }
+    }
 
     override var accessibilityLabel: String? {
         get {
@@ -532,7 +575,10 @@ final class RowView: UIView {
         }
         for (column, cell) in labels.enumerated() {
             cell.isHidden = column >= columns.count
-            guard column < columns.count else { continue }
+            guard column < columns.count else {
+                cell.text = nil
+                continue
+            }
             let value: Any? = column < row.count ? row[column] : nil
             cell.text = value.map(cellText) ?? ""
             cell.textColor = value is NSNull ? Graphite.faint : Graphite.text
@@ -541,4 +587,12 @@ final class RowView: UIView {
     }
 }
 
-private func cellText(_ value: Any) -> String { display(value) }
+private func cellText(_ value: Any) -> String {
+    let raw: String
+    if let text = value as? String {
+        raw = String(text.prefix(200))
+    } else {
+        raw = String(display(value).prefix(200))
+    }
+    return raw.contains("\n") ? raw.replacingOccurrences(of: "\n", with: " ") : raw
+}

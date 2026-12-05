@@ -418,14 +418,12 @@ impl App {
             let Some(tab) = run else {
                 return glib::Propagation::Proceed;
             };
-            let in_editor = match self.views.borrow().get(&tab) {
-                Some(View::Query(view)) => view.editor.has_focus(),
-                _ => true,
+            let query_view = match self.views.borrow().get(&tab) {
+                Some(View::Query(view)) if !view.editor.has_focus() => view.clone(),
+                _ => return glib::Propagation::Proceed,
             };
-            if in_editor {
-                return glib::Propagation::Proceed;
-            }
             self.update(|state| {
+                query_view.sync_selection_now(state);
                 if let Some(sql) = query::target(state, tab).map(|t| t.sql) {
                     state.run_query(tab, sql, false, false);
                 }
@@ -891,6 +889,9 @@ pub fn set_text(label: &gtk::Label, text: &str) {
 /// Swaps a widget's connection color class.
 pub fn set_color_class(widget: &impl IsA<gtk::Widget>, color: &str) {
     let class = ui::color_class(color);
+    if widget.has_css_class(&class) {
+        return;
+    }
     for existing in widget.css_classes() {
         if existing.starts_with("c-") && existing != class {
             widget.remove_css_class(&existing);

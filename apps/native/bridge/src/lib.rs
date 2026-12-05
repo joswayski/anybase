@@ -1,11 +1,12 @@
 //! In-process C ABI for native hosts.
 //!
 //! A session pointer is owned by its caller until [`dbm_bridge_session_free`].
-//! Calls on one session are serialized internally and may come from different
-//! threads, but freeing a session concurrently with a call is invalid. Response
-//! pointers are UTF-8, NUL-terminated allocations owned by this library; each
-//! non-null response must be passed exactly once to [`dbm_bridge_response_free`].
+//! Calls on one session may come from different threads concurrently, but
+//! freeing a session concurrently with a call is invalid. Response pointers are
+//! UTF-8, NUL-terminated allocations owned by this library; each non-null
+//! response must be passed exactly once to [`dbm_bridge_response_free`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 #[cfg(test)]
 use std::ffi::CStr;
@@ -13,6 +14,7 @@ use std::ffi::{CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 use dbm_core::{
     cell_values::{editable_text, parse_cell_input},
@@ -98,9 +100,17 @@ static EXPORT_PROGRESS: LazyLock<Mutex<HashMap<String, u64>>> =
 fn set_export_progress(path: &str, rows: Option<u64>) {
     if let Ok(mut progress) = EXPORT_PROGRESS.lock() {
         match rows {
-            Some(rows) => progress.insert(path.to_owned(), rows),
-            None => progress.remove(path),
-        };
+            Some(rows) => {
+                if let Some(slot) = progress.get_mut(path) {
+                    *slot = rows;
+                } else {
+                    progress.insert(path.to_owned(), rows);
+                }
+            }
+            None => {
+                progress.remove(path);
+            }
+        }
     }
 }
 
@@ -259,6 +269,128 @@ enum Request {
     },
 }
 
+#[derive(Deserialize)]
+struct CommandTag<'a> {
+    #[serde(borrow)]
+    command: Cow<'a, str>,
+}
+
+/// Deserializes a bridge request without buffering large payloads (`csv`,
+/// `highlight`, `executionTarget`, `resolveFullTableSelect`,
+/// `describeSchemaRefresh`, `applyTableMutations`, `query`) into an
+/// intermediate `serde::Content` tree.
+fn parse_request(bytes: &[u8]) -> Result<Request, serde_json::Error> {
+    let tag: CommandTag<'_> = serde_json::from_slice(bytes)?;
+    match tag.command.as_ref() {
+        "highlight" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Wire {
+                #[serde(rename = "command")]
+                _command: serde::de::IgnoredAny,
+                engine: DatabaseEngine,
+                text: String,
+            }
+            let wire: Wire = serde_json::from_slice(bytes)?;
+            Ok(Request::Highlight {
+                engine: wire.engine,
+                text: wire.text,
+            })
+        }
+        "executionTarget" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Wire {
+                #[serde(rename = "command")]
+                _command: serde::de::IgnoredAny,
+                engine: DatabaseEngine,
+                text: String,
+                selection_from: usize,
+                selection_to: usize,
+            }
+            let wire: Wire = serde_json::from_slice(bytes)?;
+            Ok(Request::ExecutionTarget {
+                engine: wire.engine,
+                text: wire.text,
+                selection_from: wire.selection_from,
+                selection_to: wire.selection_to,
+            })
+        }
+        "csv" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Wire {
+                #[serde(rename = "command")]
+                _command: serde::de::IgnoredAny,
+                columns: Vec<String>,
+                rows: Vec<Vec<Value>>,
+            }
+            let wire: Wire = serde_json::from_slice(bytes)?;
+            Ok(Request::Csv {
+                columns: wire.columns,
+                rows: wire.rows,
+            })
+        }
+        "resolveFullTableSelect" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Wire {
+                #[serde(rename = "command")]
+                _command: serde::de::IgnoredAny,
+                text: String,
+                tree: Vec<SchemaNode>,
+            }
+            let wire: Wire = serde_json::from_slice(bytes)?;
+            Ok(Request::ResolveFullTableSelect {
+                text: wire.text,
+                tree: wire.tree,
+            })
+        }
+        "describeSchemaRefresh" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Wire {
+                #[serde(rename = "command")]
+                _command: serde::de::IgnoredAny,
+                previous: Vec<SchemaNode>,
+                next: Vec<SchemaNode>,
+                kind: String,
+            }
+            let wire: Wire = serde_json::from_slice(bytes)?;
+            Ok(Request::DescribeSchemaRefresh {
+                previous: wire.previous,
+                next: wire.next,
+                kind: wire.kind,
+            })
+        }
+        "applyTableMutations" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Wire {
+                #[serde(rename = "command")]
+                _command: serde::de::IgnoredAny,
+                batch: MutationBatch,
+            }
+            let wire: Wire = serde_json::from_slice(bytes)?;
+            Ok(Request::ApplyTableMutations { batch: wire.batch })
+        }
+        "query" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Wire {
+                #[serde(rename = "command")]
+                _command: serde::de::IgnoredAny,
+                request: QueryRequest,
+            }
+            let wire: Wire = serde_json::from_slice(bytes)?;
+            Ok(Request::Query {
+                request: wire.request,
+            })
+        }
+        _ => serde_json::from_slice(bytes),
+    }
+}
+
 enum Backend {
     Live(AppState),
     Mobile(AppState),
@@ -266,9 +398,22 @@ enum Backend {
 }
 
 /// Opaque session type. Its contents are private to Rust.
+/// `backend` is declared before `runtime` so open database clients drop while
+/// the Tokio runtime is still alive.
 pub struct DbmBridgeSession {
-    runtime: tokio::runtime::Runtime,
     backend: Backend,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Drop for DbmBridgeSession {
+    fn drop(&mut self) {
+        if let Backend::Live(state) | Backend::Mobile(state) = &self.backend {
+            let _ = self.runtime.block_on(tokio::time::timeout(
+                Duration::from_secs(2),
+                state.close_all(),
+            ));
+        }
+    }
 }
 
 /// Keep mobile capabilities in the core boundary, not just hidden UI controls.
@@ -377,7 +522,13 @@ async fn dispatch(state: &AppState, request: Request) -> Result<Vec<u8>, String>
         Request::Connect { profile_id } => {
             let profile = state.profile(profile_id).map_err(message)?;
             let session = state.connect(profile.clone()).await.map_err(message)?;
-            let databases = session.list_databases().await.map_err(message)?;
+            let databases = match session.list_databases().await {
+                Ok(databases) => databases,
+                Err(error) => {
+                    state.disconnect(profile_id).await;
+                    return Err(message(error));
+                }
+            };
             ok_json(WorkspaceInfo { profile, databases })
         }
         Request::ConnectDatabase {
@@ -764,7 +915,7 @@ pub unsafe extern "C" fn dbm_bridge_session_call(
         }
         // SAFETY: The caller guarantees `length` readable bytes for non-null `request`.
         let bytes = unsafe { std::slice::from_raw_parts(request, length) };
-        let Ok(request) = serde_json::from_slice::<Request>(bytes) else {
+        let Ok(request) = parse_request(bytes) else {
             return error_response("invalid native request");
         };
         // SAFETY: Null was rejected and the caller keeps the session alive for this call.
@@ -772,26 +923,26 @@ pub unsafe extern "C" fn dbm_bridge_session_call(
         let result = match &session.backend {
             Backend::Live(state) => session.runtime.block_on(dispatch(state, request)),
             Backend::Mobile(state) => session.runtime.block_on(dispatch_mobile(state, request)),
-            Backend::Demo(store) => {
-                let Ok(mut store) = store.lock() else {
-                    return error_response("native bridge session is unavailable");
-                };
-                match request {
-                    // Demo exports stream the fixture to the chosen file, as the
-                    // other hosts' demo mode does.
-                    Request::ExportCsv {
-                        request,
-                        columns,
-                        path,
-                    } => session.runtime.block_on(export_with_progress(
-                        &path,
-                        &columns,
-                        &request,
-                        |page| std::future::ready(Ok::<_, String>(demo::table_page(&page))),
-                    )),
-                    request => dispatch_demo(&mut store, request),
+            Backend::Demo(store) => match request {
+                // Demo exports stream the fixture to the chosen file, as the
+                // other hosts' demo mode does. No DemoStore state is touched.
+                Request::ExportCsv {
+                    request,
+                    columns,
+                    path,
+                } => session.runtime.block_on(export_with_progress(
+                    &path,
+                    &columns,
+                    &request,
+                    |page| std::future::ready(Ok::<_, String>(demo::table_page(&page))),
+                )),
+                request => {
+                    let Ok(mut store) = store.lock() else {
+                        return error_response("native bridge session is unavailable");
+                    };
+                    dispatch_demo(&mut store, request)
                 }
-            }
+            },
         };
         match result {
             Ok(bytes) => response_bytes(bytes),
@@ -821,7 +972,7 @@ pub unsafe extern "C" fn dbm_bridge_helper_call(request: *const u8, length: usiz
         }
         // SAFETY: The caller guarantees `length` readable bytes for non-null `request`.
         let bytes = unsafe { std::slice::from_raw_parts(request, length) };
-        let Ok(request) = serde_json::from_slice::<Request>(bytes) else {
+        let Ok(request) = parse_request(bytes) else {
             return error_response("invalid native request");
         };
         match helper_value(request) {

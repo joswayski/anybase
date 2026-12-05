@@ -30,8 +30,8 @@ data class ProfileDraft(val id: String? = null, val name: String = "", val color
 
 enum class Screen { Connections, Form, Query, Explorer, Browse }
 data class UiState(val screen: Screen = Screen.Connections, val profiles: List<Profile> = emptyList(),
-    val draft: ProfileDraft = ProfileDraft(), val active: Profile? = null, val databases: List<DatabaseRef> = emptyList(),
-    val database: String = "", val tree: List<SchemaNode> = emptyList(), val sql: String = "SELECT 1",
+    val active: Profile? = null, val databases: List<DatabaseRef> = emptyList(),
+    val database: String = "", val tree: List<SchemaNode> = emptyList(),
     val lastExecuted: String? = null,
     val queryColumns: List<String> = emptyList(), val queryRows: List<List<JsonElement>> = emptyList(),
     val columns: List<String> = emptyList(), val rows: List<List<JsonElement>> = emptyList(),

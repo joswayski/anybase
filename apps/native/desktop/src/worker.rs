@@ -292,9 +292,16 @@ async fn execute_live(state: &Arc<AppState>, command: Command) -> Result<Payload
             Payload::Deleted(id)
         }
         Command::Connect(id) => {
-            let profile = state.profile(id).map_err(string_error)?;
+            let state_copy = state.clone();
+            let profile = blocking(move || state_copy.profile(id).map_err(string_error)).await?;
             let session = state.connect(profile).await.map_err(string_error)?;
-            let databases = session.list_databases().await.map_err(string_error)?;
+            let databases = match session.list_databases().await {
+                Ok(databases) => databases,
+                Err(error) => {
+                    state.disconnect(id).await;
+                    return Err(string_error(error));
+                }
+            };
             Payload::Workspace(WorkspaceInfo {
                 profile: session.profile().clone(),
                 databases,
@@ -335,7 +342,10 @@ async fn execute_live(state: &Arc<AppState>, command: Command) -> Result<Payload
         }
         Command::Table(request) => Payload::Table(live_table_page(state, request).await?),
         Command::Mutate(batch) => {
-            let profile = state.profile(batch.profile_id).map_err(string_error)?;
+            let state_copy = state.clone();
+            let profile_id = batch.profile_id;
+            let profile =
+                blocking(move || state_copy.profile(profile_id).map_err(string_error)).await?;
             if profile.read_only {
                 return Err("This connection is read-only.".into());
             }

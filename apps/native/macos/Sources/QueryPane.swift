@@ -17,6 +17,10 @@ final class SQLTextView: NSTextView {
     private(set) var activeRange: NSRange?
     private var completing = false
     private var cachedCompletion: (range: NSRange, items: [String])?
+    private var lastCurrentLineRect: NSRect?
+    private var cachedTargetKey: (engine: Engine, text: String, selection: NSRange)?
+    private var cachedTarget: Helpers.Target?
+    private var highlightWorkItem: DispatchWorkItem?
 
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -140,9 +144,14 @@ final class SQLTextView: NSTextView {
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
-        // Repaint the current-line band.
-        needsDisplay = true
-        enclosingScrollView?.verticalRulerView?.needsDisplay = true
+        // Only repaint the current-line band and ruler when the caret moved to a different line.
+        let nextLine = currentLineRect
+        if nextLine != lastCurrentLineRect {
+            if let prev = lastCurrentLineRect { setNeedsDisplay(prev) }
+            if let nextLine { setNeedsDisplay(nextLine) }
+            lastCurrentLineRect = nextLine
+            enclosingScrollView?.verticalRulerView?.needsDisplay = true
+        }
     }
 
     /// The line holding the insertion point, in view coordinates.
@@ -169,7 +178,24 @@ final class SQLTextView: NSTextView {
         return Helpers.completions(engine: engine, prefix: (string as NSString).substring(with: charRange))
     }
 
+    func scheduleRehighlight() {
+        highlightWorkItem?.cancel()
+        highlightWorkItem = nil
+        if (textStorage?.length ?? 0) <= 4096 {
+            rehighlight()
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in
+            self?.highlightWorkItem = nil
+            self?.rehighlight()
+        }
+        highlightWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: item)
+    }
+
     func rehighlight() {
+        highlightWorkItem?.cancel()
+        highlightWorkItem = nil
         guard let storage = textStorage, let layoutManager else { return }
         let full = NSRange(location: 0, length: storage.length)
         layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: full)
@@ -190,7 +216,16 @@ final class SQLTextView: NSTextView {
     /// Recomputes the outlined statement; returns the current run target.
     @discardableResult
     func updateActiveStatement() -> Helpers.Target? {
-        let target = Helpers.executionTarget(engine: engine, text: string, selection: selectedRange())
+        let currentText = string
+        let currentSelection = selectedRange()
+        let target: Helpers.Target?
+        if let key = cachedTargetKey, key.engine == engine, key.selection == currentSelection, key.text == currentText {
+            target = cachedTarget
+        } else {
+            target = Helpers.executionTarget(engine: engine, text: currentText, selection: currentSelection)
+            cachedTargetKey = (engine, currentText, currentSelection)
+            cachedTarget = target
+        }
         let active = target.flatMap { $0.selection ? nil : $0.range }
         if active != activeRange {
             activeRange = active
@@ -206,7 +241,8 @@ final class SQLTextView: NSTextView {
             NSColor(white: 1, alpha: 0.025).setFill()
             line.fill()
         }
-        guard let activeRange, let layoutManager else { return }
+        guard let activeRange, let layoutManager, let storage = textStorage,
+              activeRange.location != NSNotFound, NSMaxRange(activeRange) <= storage.length else { return }
         let glyphs = layoutManager.glyphRange(forCharacterRange: activeRange, actualCharacterRange: nil)
         guard glyphs.length > 0 else { return }
         let first = layoutManager.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
@@ -755,7 +791,7 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
     func textDidChange(_ notification: Notification) {
         tab.sql = editor.string
         (editorScroll.verticalRulerView as? LineNumberRuler)?.invalidateLineCache()
-        editor.rehighlight()
+        editor.scheduleRehighlight()
         updateEditorActions()
     }
 

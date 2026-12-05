@@ -5,13 +5,19 @@ import android.util.Base64
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.DeserializationStrategy
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 import kotlinx.serialization.serializer
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.security.KeyStore
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
+
+@Serializable
+private class BridgeEnvelope<T>(val ok: Boolean = false, val value: T? = null, val error: String? = null)
 
 internal object NativeBridge {
     init { System.loadLibrary("dbm_android") }
@@ -34,20 +40,23 @@ class BridgeClient(private val context: Context, private val io: CoroutineDispat
         check(handle != 0L) { "Unable to create bridge session" }
     }
 
-    private fun callSync(request: JsonObject): JsonElement {
+    @OptIn(ExperimentalSerializationApi::class)
+    private fun <T> callSync(request: JsonObject, valueSerializer: KSerializer<T>): T? {
         val current = handle
         check(current != 0L) { "Session is closed" }
         val reply = NativeBridge.call(current, request.toString().encodeToByteArray())
             ?: error("Bridge returned no response")
-        val envelope = json.parseToJsonElement(reply.decodeToString()).jsonObject
-        if (envelope["ok"]?.jsonPrimitive?.booleanOrNull != true) error(envelope["error"]?.jsonPrimitive?.content ?: "Bridge call failed")
-        return envelope["value"] ?: JsonNull
+        val envelope = json.decodeFromStream(BridgeEnvelope.serializer(valueSerializer), ByteArrayInputStream(reply))
+        if (!envelope.ok) error(envelope.error ?: "Bridge call failed")
+        return envelope.value
     }
 
-    suspend fun call(request: JsonObject): JsonElement = withContext(io) { callSync(request) }
+    suspend fun call(request: JsonObject): JsonElement = withContext(io) {
+        callSync(request, JsonElement.serializer()) ?: JsonNull
+    }
 
-    @PublishedApi internal suspend fun <T> callAndDecode(request: JsonObject, deserializer: DeserializationStrategy<T>): T = withContext(io) {
-        json.decodeFromJsonElement(deserializer, callSync(request))
+    @PublishedApi internal suspend fun <T> callAndDecode(request: JsonObject, valueSerializer: KSerializer<T>): T = withContext(io) {
+        callSync(request, valueSerializer) ?: error("Bridge returned no value")
     }
 
     internal suspend inline fun <reified T> decode(request: JsonObject): T = callAndDecode(request, serializer<T>())
@@ -62,12 +71,17 @@ class BridgeClient(private val context: Context, private val io: CoroutineDispat
             val certificates = factory.trustManagers.filterIsInstance<X509TrustManager>().flatMap { it.acceptedIssuers.toList() }
             check(certificates.isNotEmpty()) { "Android trust store has no accepted issuers" }
             val target = File(context.filesDir, "android-ca-bundle.pem")
-            target.outputStream().bufferedWriter(Charsets.US_ASCII).use { out ->
+            val tmp = File(context.filesDir, "android-ca-bundle.pem.tmp")
+            tmp.outputStream().bufferedWriter(Charsets.US_ASCII).use { out ->
                 certificates.forEach { certificate ->
                     out.appendLine("-----BEGIN CERTIFICATE-----")
                     out.appendLine(Base64.encodeToString(certificate.encoded, Base64.NO_WRAP).chunked(64).joinToString("\n"))
                     out.appendLine("-----END CERTIFICATE-----")
                 }
+            }
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
             }
             cachedCaBundlePath = target.absolutePath
             return target.absolutePath

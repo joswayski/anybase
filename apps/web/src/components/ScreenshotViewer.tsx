@@ -50,13 +50,25 @@ export function ScreenshotViewer({ shots, index, onIndexChange, onClose }: Scree
   }, [open]);
 
   useEffect(() => {
+    if (!open) {
+      setZoomed(false);
+      return;
+    }
     const viewport = window.visualViewport;
-    if (!open || !viewport) return;
+    if (!viewport) return;
     const updateZoom = () => setZoomed(viewport.scale > 1);
     updateZoom();
     viewport.addEventListener("resize", updateZoom);
     return () => viewport.removeEventListener("resize", updateZoom);
   }, [open]);
+
+  useEffect(() => {
+    if (index === null || shots.length < 2) return;
+    for (const step of [-1, 1]) {
+      const next = new Image();
+      next.src = shots[stepIndex(index, step, shots.length)].src;
+    }
+  }, [index, shots]);
 
   function step(direction: number) {
     if (index !== null) onIndexChange(stepIndex(index, direction, shots.length));

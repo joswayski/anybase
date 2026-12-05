@@ -56,7 +56,7 @@ pub fn parse_cell_input(text: &str, column: &TableColumn, original: &Value) -> V
             return Value::Bool(normalized == "true");
         }
         if let Ok(integer) = trimmed.parse::<i64>() {
-            return Value::from(integer);
+            return crate::models::json_integer(integer);
         }
         return Value::String(trimmed.into());
     }

@@ -23,7 +23,9 @@
 //! Release tooling makes patches with `tools/dbm-delta`, which proves each one
 //! by rebuilding the new release from the earlier one exactly as a client does.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(feature = "generate")]
+use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -264,10 +266,11 @@ pub fn apply(
         Layout::AppImage => {
             let image = stage.join("update.AppImage");
             pack_appimage(&root, &image)?;
-            // Read back what was written, so the image is checked too.
-            let check = stage.join("check");
-            unpack_appimage(&image, &check)?;
-            verify_tree(&check, &expected_tree)?;
+            // Verify the rebuilt squashfs directly in memory instead of
+            // unpacking a third copy to disk, then drop intermediate staging dirs.
+            verify_appimage(&image, &expected_tree)?;
+            let _ = fs::remove_dir_all(&base);
+            let _ = fs::remove_dir_all(&root);
             image
         }
     })
@@ -666,6 +669,7 @@ fn unxz(data: &[u8], limit: u64) -> io::Result<Vec<u8>> {
 }
 
 /// xz at its strongest setting, with a dictionary no larger than the data.
+#[cfg(feature = "generate")]
 fn xz(data: &[u8]) -> io::Result<Vec<u8>> {
     let mut options = lzma_rust2::XzOptions::with_preset(9);
     let lzma = &mut options.lzma_options;
@@ -683,6 +687,7 @@ fn xz(data: &[u8]) -> io::Result<Vec<u8>> {
 /// patch's diff stream. xz codes a match of at most 273 bytes, so megabytes of
 /// unchanged bytes otherwise cost kilobytes; shorter runs compress better as
 /// they are (measured on dbm's executables).
+#[cfg(feature = "generate")]
 const ZERO_RUN: usize = 4096;
 
 /// A bsdiff patch from `old` to `new`, as one xz stream of: the lengths of
@@ -693,6 +698,7 @@ const ZERO_RUN: usize = 4096;
 /// bytes in the old file. The diff stream, mostly zeros, alternates a literal
 /// run (its length as a LEB128 varint, then its bytes) with the length of a
 /// zero run (a varint).
+#[cfg(feature = "generate")]
 fn bsdiff(old: &[u8], new: &[u8]) -> io::Result<Vec<u8>> {
     // qbsdiff writes bsdiff 4 (a 32-byte header, then bzip2 control, diff
     // and extra streams); the fastest bzip2 is enough, as it is undone here.
@@ -726,6 +732,7 @@ fn bsdiff(old: &[u8], new: &[u8]) -> io::Result<Vec<u8>> {
     xz(&payload)
 }
 
+#[cfg(feature = "generate")]
 fn encode_zero_runs(diff: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut literal_start = 0;
@@ -852,6 +859,7 @@ impl<'a> DiffCursor<'a> {
     }
 }
 
+#[cfg(feature = "generate")]
 fn put_varint(out: &mut Vec<u8>, mut value: u64) {
     loop {
         let byte = (value & 0x7f) as u8;
@@ -956,11 +964,121 @@ mod appimage {
         let shoff = u64::from_le_bytes(head[0x28..0x30].try_into().map_err(io::Error::other)?);
         let entsize = u64::from(u16::from_le_bytes([head[0x3a], head[0x3b]]));
         let count = u64::from(u16::from_le_bytes([head[0x3c], head[0x3d]]));
-        Ok(shoff + entsize * count)
+        let section_bytes = entsize
+            .checked_mul(count)
+            .ok_or_else(|| error("the AppImage ELF header overflows"))?;
+        let offset = shoff
+            .checked_add(section_bytes)
+            .ok_or_else(|| error("the AppImage ELF header overflows"))?;
+        if offset > MAX_FILE_BYTES {
+            return Err(error("the AppImage runtime is too large"));
+        }
+        Ok(offset)
     }
 
     fn squashfs_error(error: backhand::BackhandError) -> io::Error {
         io::Error::other(format!("squashfs: {error}"))
+    }
+
+    /// Verifies `image` directly in memory by hashing its runtime and squashfs
+    /// entries without unpacking a second copy to disk.
+    pub fn verify(image: &Path, expected: &BTreeMap<String, Node>) -> io::Result<()> {
+        let offset = offset(image)?;
+        let mut actual = BTreeMap::new();
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut runtime_reader = fs::File::open(image)?.take(offset);
+        let mut runtime_size = 0u64;
+        loop {
+            let count = runtime_reader.read(&mut buf)?;
+            if count == 0 {
+                break;
+            }
+            runtime_size += count as u64;
+            hasher.update(&buf[..count]);
+        }
+        if runtime_size != offset {
+            return Err(error("the AppImage is cut short"));
+        }
+        actual.insert(
+            RUNTIME.to_owned(),
+            Node::File {
+                mode: Some(0o644),
+                size: runtime_size,
+                sha256: hex(&hasher.finalize()),
+            },
+        );
+        let reader = io::BufReader::new(fs::File::open(image)?);
+        let squashfs =
+            FilesystemReader::from_reader_with_offset(reader, offset).map_err(squashfs_error)?;
+        for node in squashfs.files() {
+            let name = node
+                .fullpath
+                .to_str()
+                .ok_or_else(|| error("an AppImage path is not UTF-8"))?
+                .trim_start_matches('/');
+            let mode = Some(u32::from(node.header.permissions) & 0o777);
+            if name.is_empty() {
+                actual.insert(ROOT.to_owned(), Node::Dir { mode });
+                continue;
+            }
+            if !safe_path(name) {
+                return Err(error(format!("the AppImage has an unsafe path {name:?}")));
+            }
+            let key = format!("{ROOT}/{name}");
+            match &node.inner {
+                InnerNode::Dir(_) => {
+                    actual.insert(key, Node::Dir { mode });
+                }
+                InnerNode::File(file) => {
+                    let mut file_reader = squashfs.file(file).reader();
+                    let mut file_hasher = Sha256::new();
+                    let mut file_size = 0u64;
+                    loop {
+                        let count = file_reader.read(&mut buf)?;
+                        if count == 0 {
+                            break;
+                        }
+                        file_size += count as u64;
+                        file_hasher.update(&buf[..count]);
+                    }
+                    actual.insert(
+                        key,
+                        Node::File {
+                            mode,
+                            size: file_size,
+                            sha256: hex(&file_hasher.finalize()),
+                        },
+                    );
+                }
+                InnerNode::Symlink(link) => {
+                    let target = link
+                        .link
+                        .to_str()
+                        .ok_or_else(|| error("an AppImage link is not UTF-8"))?;
+                    if !link_stays_inside(&key, target) {
+                        return Err(error(format!(
+                            "the AppImage link {name:?} leaves the image"
+                        )));
+                    }
+                    actual.insert(
+                        key,
+                        Node::Symlink {
+                            target: target.to_owned(),
+                        },
+                    );
+                }
+                _ => {
+                    return Err(error(format!(
+                        "the AppImage has an unsupported entry {name:?}"
+                    )));
+                }
+            }
+        }
+        if actual != *expected {
+            return Err(error("the rebuilt release does not match the patch"));
+        }
+        Ok(())
     }
 
     /// Unpacks `image` into `destination` as `runtime` and `root/…`.
@@ -1081,7 +1199,7 @@ mod appimage {
 }
 
 #[cfg(target_os = "linux")]
-use appimage::{pack as pack_appimage, unpack as unpack_appimage};
+use appimage::{pack as pack_appimage, unpack as unpack_appimage, verify as verify_appimage};
 
 #[cfg(not(target_os = "linux"))]
 fn unpack_appimage(_: &Path, _: &Path) -> io::Result<()> {
@@ -1093,9 +1211,15 @@ fn pack_appimage(_: &Path, _: &Path) -> io::Result<()> {
     Err(error("AppImages are only patched on Linux"))
 }
 
+#[cfg(not(target_os = "linux"))]
+fn verify_appimage(_: &Path, _: &BTreeMap<String, Node>) -> io::Result<()> {
+    Err(error("AppImages are only patched on Linux"))
+}
+
 // Release tooling: making a patch from two published releases.
 
 /// What [`generate`] reports about the patch it wrote.
+#[cfg(feature = "generate")]
 #[derive(Debug, Serialize)]
 pub struct Summary {
     pub size: u64,
@@ -1106,6 +1230,7 @@ pub struct Summary {
 
 /// The layout of a release file or folder: an app bundle folder, an
 /// AppImage, or a single executable.
+#[cfg(feature = "generate")]
 pub fn layout_of(path: &Path) -> Layout {
     if path.is_dir() {
         Layout::Bundle
@@ -1123,6 +1248,7 @@ pub fn layout_of(path: &Path) -> Layout {
 /// using `work` as scratch space, and proves it by rebuilding `target` from
 /// `base` exactly as a client does. Both are release files or app folders of
 /// the same [`layout_of`].
+#[cfg(feature = "generate")]
 pub fn generate(
     base: &Path,
     from_build: u64,
@@ -1302,7 +1428,7 @@ pub fn generate(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "generate"))]
 mod tests {
     use super::*;
 

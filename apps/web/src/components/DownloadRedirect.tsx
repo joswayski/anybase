@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { Link } from "@tanstack/react-router";
 import { detectDownload, detectMobile, DOWNLOADS, TESTFLIGHT_URL } from "../downloads";
 import { PRODUCT_NAME } from "../site";
 
@@ -31,9 +32,9 @@ export function DownloadRedirect() {
     <main className="mx-auto w-full max-w-2xl px-6 py-16 sm:py-24">
       <p className="text-sm text-ink-secondary">
         Opening the {PRODUCT_NAME} download for your device…{" "}
-        <a href="/" className="text-link">
+        <Link to="/" className="text-link">
           See all downloads
-        </a>
+        </Link>
       </p>
     </main>
   );

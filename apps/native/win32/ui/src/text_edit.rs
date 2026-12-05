@@ -33,6 +33,12 @@ impl EditState {
         ui.ctx.data::<EditState>(id)
     }
 
+    pub fn scroll(ui: &Ui, id: Id) -> Vec2 {
+        ui.ctx
+            .data_ref::<EditState>(id)
+            .map_or(Vec2::ZERO, |s| s.scroll)
+    }
+
     pub fn store(self, ui: &mut Ui, id: Id) {
         ui.ctx.insert_data(id, self);
     }
@@ -84,7 +90,10 @@ pub struct TextEditOutput {
     pub response: Response,
     /// Where the text starts (top-left of the first line, before scrolling).
     pub text_origin: Pos2,
-    pub state: EditState,
+    /// Current (anchor, caret) byte offsets.
+    pub selection: (usize, usize),
+    /// Current scroll offset.
+    pub scroll: Vec2,
     /// Enter pressed in a single-line field (it then loses focus).
     pub submitted: bool,
     /// Escape pressed while focused (it then loses focus).
@@ -242,7 +251,7 @@ impl<'t> TextEdit<'t> {
         sense.takes_keys = true;
         sense.plain_cursor = true;
         let mut response = ui.interact(rect, id, sense);
-        let mut st = ui.ctx.data::<EditState>(id).unwrap_or_default();
+        let mut st = ui.ctx.take_data::<EditState>(id).unwrap_or_default();
         let len = self.text.len();
         st.selection.0 = clamp_boundary(self.text, st.selection.0.min(len));
         st.selection.1 = clamp_boundary(self.text, st.selection.1.min(len));
@@ -274,10 +283,10 @@ impl<'t> TextEdit<'t> {
         // Pointer: place caret, extend with Shift, select words on double click.
         let origin = pos2(inner.left() - st.scroll.x, inner.top() - st.scroll.y);
         let mut cached_lines: Option<Vec<LineSpan>> = None;
-        let focused = ui.ctx.has_focus(id);
         let has_pointer_edit = (response.pressed || response.dragged) && self.interactive;
-        let has_key_events = focused && self.interactive && !ui.ctx.events_empty();
-        if has_pointer_edit || has_key_events {
+        let mut focused = ui.ctx.has_focus(id);
+        let has_pending_keys = self.interactive && !ui.ctx.events_empty();
+        if has_pointer_edit || (focused && has_pending_keys) {
             let lines = {
                 let shown = display(self.text, password);
                 let lines = layout_lines(&shown, self.multiline);
@@ -289,6 +298,7 @@ impl<'t> TextEdit<'t> {
                     );
                     if response.pressed {
                         ui.ctx.request_focus(id);
+                        focused = ui.ctx.has_focus(id);
                         st.blink_from = ui.ctx.time();
                         if response.double_clicked {
                             let (a, b) = word_at(self.text, at);
@@ -308,7 +318,7 @@ impl<'t> TextEdit<'t> {
                 }
                 lines
             };
-            if has_key_events {
+            if focused && has_pending_keys {
                 let events = ui.ctx.take_events();
                 let mut rest = Vec::new();
                 for event in events {
@@ -365,6 +375,7 @@ impl<'t> TextEdit<'t> {
                     }
                 }
                 ui.ctx.put_back_events(rest);
+                focused = ui.ctx.has_focus(id);
             }
             if !response.changed {
                 cached_lines = Some(lines);
@@ -501,6 +512,14 @@ impl<'t> TextEdit<'t> {
                 };
                 p.text(origin, self.hint, hf, HINT_COLOR);
             }
+            // Binary-search spans once for the first visible line, then advance linearly.
+            let mut span_idx = if spans.is_empty() {
+                0
+            } else {
+                lines
+                    .get(first)
+                    .map_or(0, |line| spans.partition_point(|(s, _)| *s <= line.start))
+            };
             for (i, line) in lines.iter().enumerate().skip(first).take(visible) {
                 let y = origin.y + i as f32 * lh;
                 let text = &shown[line.start..line.end];
@@ -512,10 +531,16 @@ impl<'t> TextEdit<'t> {
                 let mut x = origin.x;
                 let mut at = line.start;
                 while at < line.end {
-                    let idx = spans.partition_point(|(s, _)| *s <= at);
-                    let c = if idx == 0 { color } else { spans[idx - 1].1 };
+                    while span_idx < spans.len() && spans[span_idx].0 <= at {
+                        span_idx += 1;
+                    }
+                    let c = if span_idx == 0 {
+                        color
+                    } else {
+                        spans[span_idx - 1].1
+                    };
                     let next = spans
-                        .get(idx)
+                        .get(span_idx)
                         .map_or(line.end, |(s, _)| (*s).min(line.end))
                         .max(at + 1);
                     let next = clamp_boundary(&shown, next.min(line.end));
@@ -567,12 +592,14 @@ impl<'t> TextEdit<'t> {
         if response.lost_focus || (ui.ctx.lost_pending() == Some(id) && !focused) {
             response.lost_focus = true;
         }
-        let out_state = st.clone();
+        let selection = st.selection;
+        let scroll = st.scroll;
         ui.ctx.insert_data(id, st);
         TextEditOutput {
             response,
             text_origin: origin,
-            state: out_state,
+            selection,
+            scroll,
             submitted,
             escaped,
             line_height: lh,
@@ -741,28 +768,38 @@ impl<'t> TextEdit<'t> {
             }
             Key::Backspace if editable => {
                 let (a, b) = order(st.selection);
-                push_undo(st, text);
                 if a == b {
                     let from = if word {
                         prev_word(text, a)
                     } else {
                         prev_char(text, a)
                     };
+                    if from == a {
+                        return KeyResult::Handled(false);
+                    }
+                    push_undo(st, text);
                     st.selection = (from, a);
+                } else {
+                    push_undo(st, text);
                 }
                 replace_selection(text, st, "");
                 return KeyResult::Handled(true);
             }
             Key::Delete if editable => {
                 let (a, b) = order(st.selection);
-                push_undo(st, text);
                 if a == b {
                     let to = if word {
                         next_word(text, a)
                     } else {
                         next_char(text, a)
                     };
+                    if to == a {
+                        return KeyResult::Handled(false);
+                    }
+                    push_undo(st, text);
                     st.selection = (a, to);
+                } else {
+                    push_undo(st, text);
                 }
                 replace_selection(text, st, "");
                 return KeyResult::Handled(true);
@@ -840,9 +877,8 @@ pub fn locate(
     at: usize,
 ) -> (usize, f32) {
     let line = lines
-        .iter()
-        .position(|l| at <= l.end)
-        .unwrap_or(lines.len().saturating_sub(1));
+        .partition_point(|l| l.end < at)
+        .min(lines.len().saturating_sub(1));
     let l = lines[line];
     let at = at.clamp(l.start, l.end);
     (line, fonts.width(&shown[l.start..at], font))

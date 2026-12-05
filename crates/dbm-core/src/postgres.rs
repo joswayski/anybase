@@ -147,8 +147,20 @@ impl PgSession {
     }
 
     pub async fn table_metadata(&self, schema: &str, table: &str) -> AppResult<TableMetadata> {
-        // One round trip: the columns, plus the relation kind and primary key
-        // computed once as uncorrelated subqueries.
+        self.table_metadata_with_oids(schema, table)
+            .await
+            .map(|(metadata, _)| metadata)
+    }
+
+    async fn table_metadata_with_oids(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> AppResult<(TableMetadata, Vec<u32>)> {
+        // One round trip against pg_catalog (avoiding information_schema's
+        // per-row privilege checks). Returns primary-key columns in index key
+        // order and each column's type OID so table pages and exports know
+        // which columns need ::text casts without an extra prepare() RTT.
         let rows = self
             .client
             .query_typed(
@@ -159,19 +171,30 @@ impl PgSession {
                      WHERE n.nspname = $1 AND c.relname = $2
                  ),
                  pk AS (
-                     SELECT array_agg(a.attname::text ORDER BY a.attnum) AS columns
+                     SELECT array_agg(a.attname::text ORDER BY k.ord) AS columns
                      FROM rel
                      JOIN pg_index i ON i.indrelid = rel.oid AND i.indisprimary
-                     JOIN pg_attribute a ON a.attrelid = rel.oid AND a.attnum = ANY(i.indkey)
+                     CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                     JOIN pg_attribute a ON a.attrelid = rel.oid AND a.attnum = k.attnum
                  )
-                 -- Enums and domains report USER-DEFINED; show their own type name.
-                 SELECT ordinal_position, column_name,
-                        CASE WHEN data_type = 'USER-DEFINED' THEN udt_name::text ELSE data_type END,
-                        is_nullable, column_default,
-                        (SELECT relkind FROM rel), (SELECT columns FROM pk)
-                 FROM information_schema.columns
-                 WHERE table_schema = $1 AND table_name = $2
-                 ORDER BY ordinal_position",
+                 -- Enums and domains show their own type name without schema qualification.
+                 SELECT a.attnum::int4,
+                        a.attname::text,
+                        CASE
+                            WHEN t.typtype IN ('e', 'd') THEN t.typname::text
+                            ELSE pg_catalog.format_type(a.atttypid, -1)
+                        END,
+                        NOT a.attnotnull,
+                        pg_catalog.pg_get_expr(ad.adbin, ad.adrelid),
+                        rel.relkind,
+                        (SELECT columns FROM pk),
+                        a.atttypid
+                 FROM rel
+                 JOIN pg_attribute a ON a.attrelid = rel.oid
+                 JOIN pg_type t ON t.oid = a.atttypid
+                 LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+                 WHERE a.attnum > 0 AND NOT a.attisdropped
+                 ORDER BY a.attnum",
                 &[(&schema, Type::NAME), (&table, Type::NAME)],
             )
             .await?;
@@ -187,25 +210,28 @@ impl PgSession {
         let primary_key = first
             .try_get::<_, Option<Vec<String>>>(6)?
             .unwrap_or_default();
-        let columns = rows
-            .into_iter()
-            .map(|row| {
-                Ok(TableColumn {
-                    ordinal: row.try_get::<_, i32>(0)?,
-                    name: row.try_get(1)?,
-                    data_type: row.try_get(2)?,
-                    nullable: row.try_get::<_, String>(3)? == "YES",
-                    default_value: row.try_get(4)?,
-                })
-            })
-            .collect::<Result<Vec<_>, tokio_postgres::Error>>()?;
-        Ok(TableMetadata {
-            schema: schema.to_owned(),
-            table: table.to_owned(),
-            columns,
-            primary_key,
-            has_xmin,
-        })
+        let mut columns = Vec::with_capacity(rows.len());
+        let mut oids = Vec::with_capacity(rows.len());
+        for row in rows {
+            columns.push(TableColumn {
+                ordinal: row.try_get::<_, i32>(0)?,
+                name: row.try_get(1)?,
+                data_type: row.try_get(2)?,
+                nullable: row.try_get::<_, bool>(3)?,
+                default_value: row.try_get(4)?,
+            });
+            oids.push(row.try_get::<_, u32>(7)?);
+        }
+        Ok((
+            TableMetadata {
+                schema: schema.to_owned(),
+                table: table.to_owned(),
+                columns,
+                primary_key,
+                has_xmin,
+            },
+            oids,
+        ))
     }
 
     pub async fn table_page(&self, request: &TablePageRequest) -> AppResult<TablePage> {
@@ -218,48 +244,31 @@ impl PgSession {
         request: &TablePageRequest,
         counted_limit: u64,
     ) -> AppResult<TablePage> {
-        let metadata = self.table_metadata(&request.schema, &request.table).await?;
+        let (metadata, oids) = self
+            .table_metadata_with_oids(&request.schema, &request.table)
+            .await?;
         let limit = request.limit.clamp(1, MAX_PAGE_SIZE);
         let offset = request.offset;
         let table_name = qualified_name(&request.schema, &request.table)?;
         let predicate = build_predicate(&metadata, &request.filters)?;
         let order_by = build_order_by(&metadata, request.order_by.as_ref())?;
-        let page_sql = |columns: Vec<String>| {
-            let mut columns = columns;
-            if metadata.has_xmin {
-                columns.push("xmin::text AS \"__dbm_xmin\"".to_owned());
-            }
-            format!(
-                "SELECT {} FROM {table_name}{predicate}{order_by} LIMIT {} OFFSET {}",
-                columns.join(", "),
-                limit + 1,
-                offset
-            )
-        };
         let quoted_columns = metadata
             .columns
             .iter()
             .map(|column| quote_identifier(&column.name))
             .collect::<Vec<_>>();
-        // Preparing (without executing) reveals the result column types.
-        let statement = self
-            .client
-            .prepare(&page_sql(quoted_columns.clone()))
-            .await?;
-        let column_types = statement
-            .columns()
-            .iter()
-            .map(|column| column.type_().clone())
-            .collect::<Vec<_>>();
-        let page = async {
-            if column_types.iter().all(decodes_natively) {
-                self.client.query(&statement, &[]).await
-            } else {
-                let columns = text_cast_columns(quoted_columns, &column_types);
-                // Unprepared, in one round trip.
-                self.client.query_typed(&page_sql(columns), &[]).await
-            }
-        };
+        let mut selected = text_cast_columns_by_oid(quoted_columns, &oids);
+        if metadata.has_xmin {
+            selected.push("xmin::text AS \"__dbm_xmin\"".to_owned());
+        }
+        let page_sql = format!(
+            "SELECT {} FROM {table_name}{predicate}{order_by} LIMIT {} OFFSET {}",
+            selected.join(", "),
+            limit + 1,
+            offset
+        );
+        // Unprepared in a single round trip, pipelined with the count query.
+        let page = self.client.query_typed(&page_sql, &[]);
         let count = async {
             if !request.include_total.unwrap_or(true) {
                 return None;
@@ -337,30 +346,22 @@ impl PgSession {
         request: &TablePageRequest,
         sink: &mut RowSink<'_>,
     ) -> AppResult<u64> {
-        let metadata = self.table_metadata(&request.schema, &request.table).await?;
+        let (metadata, oids) = self
+            .table_metadata_with_oids(&request.schema, &request.table)
+            .await?;
         let table_name = qualified_name(&request.schema, &request.table)?;
         let predicate = build_predicate(&metadata, &request.filters)?;
         let order_by = build_order_by(&metadata, request.order_by.as_ref())?;
-        let select = |columns: Vec<String>| {
-            format!(
-                "SELECT {} FROM {table_name}{predicate}{order_by}",
-                columns.join(", ")
-            )
-        };
         let quoted_columns = metadata
             .columns
             .iter()
             .map(|column| quote_identifier(&column.name))
             .collect::<Vec<_>>();
-        let column_types = self
-            .client
-            .prepare(&select(quoted_columns.clone()))
-            .await?
-            .columns()
-            .iter()
-            .map(|column| column.type_().clone())
-            .collect::<Vec<_>>();
-        let sql = select(text_cast_columns(quoted_columns, &column_types));
+        let selected = text_cast_columns_by_oid(quoted_columns, &oids);
+        let sql = format!(
+            "SELECT {} FROM {table_name}{predicate}{order_by}",
+            selected.join(", ")
+        );
         let no_params = std::iter::empty::<(&(dyn tokio_postgres::types::ToSql + Sync), Type)>();
         let mut rows = pin!(self.client.query_typed_raw(&sql, no_params).await?);
         let mut written = 0;
@@ -391,17 +392,70 @@ impl PgSession {
         )
         .unwrap_or(usize::MAX);
         // Preparing a row-returning statement reveals its column types so text
-        // results can be typed. Scripts with several statements cannot be
-        // prepared; their results stay as text.
+        // results can be typed, and lets statements whose result types all
+        // decode natively execute directly in the binary protocol without a
+        // second parse via simple_query_raw. Scripts with several statements
+        // cannot be prepared; their results stay as text.
         let column_types = if returns_rows(sql) {
             match self.client.prepare(sql).await {
-                Ok(statement) => Some(
-                    statement
-                        .columns()
-                        .iter()
-                        .map(|column| column.type_().clone())
-                        .collect::<Vec<_>>(),
-                ),
+                Ok(statement) => {
+                    if !statement.columns().is_empty()
+                        && statement
+                            .columns()
+                            .iter()
+                            .all(|column| decodes_natively(column.type_()))
+                    {
+                        let columns = statement
+                            .columns()
+                            .iter()
+                            .map(|column| QueryColumn {
+                                name: column.name().to_owned(),
+                                data_type: column.type_().name().to_owned(),
+                            })
+                            .collect();
+                        let no_params =
+                            std::iter::empty::<&(dyn tokio_postgres::types::ToSql + Sync)>();
+                        let mut stream = pin!(
+                            self.client
+                                .query_raw(&statement, no_params)
+                                .await
+                                .map_err(|error| query_error(error, sql))?
+                        );
+                        let mut rows = Vec::new();
+                        let mut truncated = false;
+                        while let Some(row) = stream
+                            .try_next()
+                            .await
+                            .map_err(|error| query_error(error, sql))?
+                        {
+                            if rows.len() < max_rows {
+                                rows.push(
+                                    (0..row.len())
+                                        .map(|index| value_from_row(&row, index))
+                                        .collect(),
+                                );
+                            } else {
+                                truncated = true;
+                            }
+                        }
+                        return Ok(QueryResponse {
+                            columns,
+                            row_count: rows.len(),
+                            rows,
+                            affected_rows: None,
+                            duration_ms: started.elapsed().as_millis(),
+                            truncated,
+                            notices: Vec::new(),
+                        });
+                    }
+                    Some(
+                        statement
+                            .columns()
+                            .iter()
+                            .map(|column| column.type_().clone())
+                            .collect::<Vec<_>>(),
+                    )
+                }
                 Err(error) if is_multiple_commands_error(&error) => None,
                 Err(error) => return Err(query_error(error, sql)),
             }
@@ -515,9 +569,7 @@ impl PgSession {
             .iter()
             .map(|mutation| mutation_predicate(&metadata, mutation))
             .collect::<AppResult<Vec<_>>>()?;
-        let scope = self.begin_grid_write().await?;
-        let mut applied = 0;
-        let mut conflicts = Vec::new();
+        let mut statements = Vec::with_capacity(batch.mutations.len());
         for (mutation, predicate) in batch.mutations.iter().zip(predicates) {
             let statement = if mutation.deleted {
                 format!("DELETE FROM {table_name} WHERE {predicate}")
@@ -536,7 +588,7 @@ impl PgSession {
                                 format!(
                                     "{} = {}",
                                     quote_identifier(&column.name),
-                                    json_to_sql(value)
+                                    json_to_sql_for_type(value, &column.data_type)
                                 )
                             })
                         }
@@ -550,8 +602,28 @@ impl PgSession {
                     assignments.join(", ")
                 )
             };
-            // Unprepared, so each row costs one round trip instead of two.
-            let changed = match self.client.execute_typed(&statement, &[]).await {
+            statements.push((mutation, statement));
+        }
+        if statements.is_empty() {
+            return Ok(MutationResult {
+                applied: 0,
+                conflicts: Vec::new(),
+            });
+        }
+        let scope = self.begin_grid_write().await?;
+        // Pipeline all unprepared row mutations over the single connection so
+        // bulk edits pay one round trip instead of N. join_all drains every
+        // pipelined response before rolling back on any failure.
+        let results = futures_util::future::join_all(
+            statements
+                .iter()
+                .map(|(_, sql)| self.client.execute_typed(sql, &[])),
+        )
+        .await;
+        let mut applied = 0;
+        let mut conflicts = Vec::new();
+        for ((mutation, _), outcome) in statements.iter().zip(results) {
+            let changed = match outcome {
                 Ok(changed) => changed,
                 Err(error) => {
                     let _ = self.client.batch_execute(scope.rollback()).await;
@@ -637,17 +709,117 @@ struct SimpleResult {
 }
 
 fn returns_rows(sql: &str) -> bool {
-    // Read the keyword past leading comments and parentheses.
-    let statements = sql_statement_words(DatabaseEngine::Postgres, sql);
-    let keyword = statements
-        .first()
-        .and_then(|words| words.first())
-        .map(String::as_str)
-        .unwrap_or_default();
-    matches!(
-        keyword,
-        "select" | "with" | "show" | "values" | "explain" | "table"
-    ) || sql.to_ascii_lowercase().contains("returning")
+    let bytes = sql.as_bytes();
+    let mut index = 0usize;
+    let mut saw_first = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        // Line comment `-- ...`
+        if byte == b'-' && bytes.get(index + 1) == Some(&b'-') {
+            index += 2;
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        // Nested block comment `/* ... */`
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            index += 2;
+            while index < bytes.len() && depth > 0 {
+                if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+                    depth += 1;
+                    index += 2;
+                } else if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                    depth -= 1;
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        // Quoted string or identifier (`'...'`, `"..."`)
+        if byte == b'\'' || byte == b'"' {
+            let quote = byte;
+            let escape = quote == b'\''
+                && index > 0
+                && matches!(bytes[index - 1], b'e' | b'E')
+                && (index == 1
+                    || !(bytes[index - 2].is_ascii_alphanumeric() || bytes[index - 2] == b'_'));
+            index += 1;
+            while index < bytes.len() {
+                if escape && bytes[index] == b'\\' {
+                    index = (index + 2).min(bytes.len());
+                } else if bytes[index] == quote {
+                    if bytes.get(index + 1) == Some(&quote) {
+                        index += 2;
+                    } else {
+                        index += 1;
+                        break;
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        // Dollar-quoted string (`$$...$$` or `$tag$...$tag$`)
+        if byte == b'$' {
+            let mut end = index + 1;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if end < bytes.len() && bytes[end] == b'$' {
+                let tag = &bytes[index..=end];
+                index = end + 1;
+                while index + tag.len() <= bytes.len() {
+                    if &bytes[index..index + tag.len()] == tag {
+                        index += tag.len();
+                        break;
+                    }
+                    index += 1;
+                }
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        // Identifier / keyword token
+        if byte.is_ascii_alphabetic() || byte == b'_' {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric()
+                    || bytes[index] == b'_'
+                    || bytes[index] == b'$')
+            {
+                index += 1;
+            }
+            let word = &sql[start..index];
+            // Skip `E` prefix immediately before an escape string literal `E'...'`.
+            if word.eq_ignore_ascii_case("e") && bytes.get(index) == Some(&b'\'') {
+                continue;
+            }
+            if !saw_first {
+                saw_first = true;
+                if word.eq_ignore_ascii_case("select")
+                    || word.eq_ignore_ascii_case("with")
+                    || word.eq_ignore_ascii_case("show")
+                    || word.eq_ignore_ascii_case("values")
+                    || word.eq_ignore_ascii_case("explain")
+                    || word.eq_ignore_ascii_case("table")
+                {
+                    return true;
+                }
+            } else if word.eq_ignore_ascii_case("returning") {
+                return true;
+            }
+            continue;
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Scripts with several statements cannot be prepared; the server reports
@@ -1075,17 +1247,39 @@ fn json_to_sql(value: &Value) -> String {
     }
 }
 
+fn json_to_sql_for_type(value: &Value, data_type: &str) -> String {
+    if value.is_null() {
+        return "NULL".into();
+    }
+    if matches!(
+        data_type.trim().to_ascii_lowercase().as_str(),
+        "json" | "jsonb"
+    ) {
+        return match value {
+            Value::String(text) => {
+                if serde_json::from_str::<Value>(text).is_ok() {
+                    quote_literal(text)
+                } else {
+                    quote_literal(&serde_json::to_string(text).unwrap_or_else(|_| text.clone()))
+                }
+            }
+            other => quote_literal(&other.to_string()),
+        };
+    }
+    json_to_sql(value)
+}
+
 /// Selects types without a native decoder (numeric, uuid, enums, arrays, ...)
 /// in their text form rather than letting them show up as NULL. The alias must
 /// differ from the column name: ORDER BY resolves a bare name to an output
 /// column first and would otherwise sort the text.
-fn text_cast_columns(quoted_columns: Vec<String>, column_types: &[Type]) -> Vec<String> {
+fn text_cast_columns_by_oid(quoted_columns: Vec<String>, column_oids: &[u32]) -> Vec<String> {
     quoted_columns
         .into_iter()
-        .zip(column_types)
+        .zip(column_oids)
         .enumerate()
-        .map(|(index, (column, ty))| {
-            if decodes_natively(ty) {
+        .map(|(index, (column, &oid))| {
+            if Type::from_oid(oid).is_some_and(|ty| decodes_natively(&ty)) {
                 column
             } else {
                 format!("{column}::text AS \"__dbm_text_{index}\"")

@@ -22,10 +22,11 @@ const SYSTEM_SCHEMAS: &[&str] = &["information_schema", "mysql", "performance_sc
 
 pub struct MysqlSession {
     profile: ConnectionProfile,
+    opts: Opts,
     pool: Pool,
-    /// The SQL workbench keeps one connection so session state such as `USE`,
-    /// user variables, and explicit transactions carries across statements the
-    /// way it does in a SQL console. Pooled connections are reset between uses.
+    /// The SQL workbench keeps its own standalone connection (not returned to
+    /// `pool`) so session state such as `USE`, user variables, and explicit
+    /// transactions carries across statements without affecting pooled queries.
     workbench: Mutex<Option<Conn>>,
 }
 
@@ -36,9 +37,10 @@ impl MysqlSession {
                 "SSH tunneling is not supported for this connection".into(),
             ));
         }
-        let pool = connect_pool(&profile, password.as_deref()).await?;
+        let (opts, pool) = connect_pool(&profile, password.as_deref()).await?;
         Ok(Self {
             profile,
+            opts,
             pool,
             workbench: Mutex::new(None),
         })
@@ -51,20 +53,19 @@ impl MysqlSession {
     pub(crate) async fn check_connection(&self) -> AppResult<()> {
         // Probe the retained workbench connection, not a different pooled one.
         let mut workbench = self.workbench.lock().await;
-        if workbench.is_none() {
-            *workbench = Some(self.conn().await?);
+        if let Some(conn) = workbench.as_mut() {
+            conn.ping().await.map_err(AppError::from)
+        } else {
+            // Opening a fresh standalone connection already proves reachability.
+            *workbench = Some(Conn::new(self.opts.clone()).await.map_err(AppError::from)?);
+            Ok(())
         }
-        workbench
-            .as_mut()
-            .expect("workbench connection was just opened")
-            .ping()
-            .await
-            .map_err(AppError::from)
     }
 
     pub async fn close(&self) {
-        // The pool only finishes disconnecting once every connection is returned.
-        drop(self.workbench.lock().await.take());
+        if let Some(conn) = self.workbench.lock().await.take() {
+            let _ = conn.disconnect().await;
+        }
         let _ = self.pool.clone().disconnect().await;
     }
 
@@ -95,7 +96,11 @@ impl MysqlSession {
 
     pub async fn schema_tree(&self) -> AppResult<Vec<SchemaNode>> {
         let mut conn = self.conn().await?;
-        let database = current_database(&mut conn, &self.profile.default_database).await?;
+        let database = if self.profile.default_database.is_empty() {
+            current_database(&mut conn, &self.profile.default_database).await?
+        } else {
+            self.profile.default_database.clone()
+        };
         let rows: Vec<Row> = conn
             .exec(
                 "SELECT TABLE_NAME, TABLE_TYPE
@@ -279,7 +284,7 @@ impl MysqlSession {
         .unwrap_or(usize::MAX);
         let mut workbench = self.workbench.lock().await;
         if workbench.is_none() {
-            *workbench = Some(self.conn().await?);
+            *workbench = Some(Conn::new(self.opts.clone()).await.map_err(AppError::from)?);
         }
         let conn = workbench
             .as_mut()
@@ -342,11 +347,17 @@ impl MysqlSession {
             ));
         }
         let table_name = qualified_name(&batch.schema, &batch.table)?;
+        // Validate all predicates before opening a transaction so an invalid
+        // later key never executes earlier writes.
+        let predicates = batch
+            .mutations
+            .iter()
+            .map(|mutation| mutation_predicate(&metadata, mutation))
+            .collect::<AppResult<Vec<_>>>()?;
         let mut tx = conn.start_transaction(TxOpts::default()).await?;
         let mut applied = 0;
         let mut conflicts = Vec::new();
-        for mutation in &batch.mutations {
-            let (predicate, predicate_params) = mutation_predicate(&metadata, mutation)?;
+        for (mutation, (predicate, predicate_params)) in batch.mutations.iter().zip(predicates) {
             let (statement, params) = if mutation.deleted {
                 (
                     format!("DELETE FROM {table_name} WHERE {predicate}"),
@@ -434,24 +445,30 @@ async fn run_statements(
     }
 }
 
-async fn connect_pool(profile: &ConnectionProfile, password: Option<&str>) -> AppResult<Pool> {
+async fn connect_pool(
+    profile: &ConnectionProfile,
+    password: Option<&str>,
+) -> AppResult<(Opts, Pool)> {
     if matches!(profile.tls_mode, TlsMode::Disabled) {
-        let pool = Pool::new(base_opts(profile, password, None));
+        let opts = base_opts(profile, password, None);
+        let pool = Pool::new(opts.clone());
         probe_pool(&pool).await?;
-        return Ok(pool);
+        return Ok((opts, pool));
     }
     let ssl_opts = Some(ssl_opts(profile)?);
-    let pool = Pool::new(base_opts(profile, password, ssl_opts.clone()));
+    let opts = base_opts(profile, password, ssl_opts);
+    let pool = Pool::new(opts.clone());
     match probe_pool(&pool).await {
-        Ok(()) => Ok(pool),
+        Ok(()) => Ok((opts, pool)),
         Err(tls_error)
             if matches!(profile.tls_mode, TlsMode::Preferred)
                 && plaintext_fallback_may_help(&tls_error) =>
         {
             let _ = pool.disconnect().await;
-            let fallback = Pool::new(base_opts(profile, password, None));
+            let fallback_opts = base_opts(profile, password, None);
+            let fallback = Pool::new(fallback_opts.clone());
             match probe_pool(&fallback).await {
-                Ok(()) => Ok(fallback),
+                Ok(()) => Ok((fallback_opts, fallback)),
                 Err(plain_error) => {
                     let _ = fallback.disconnect().await;
                     // A server answer (bad password, unknown database)
@@ -516,8 +533,10 @@ fn base_opts(
     ssl_opts: Option<SslOpts>,
 ) -> Opts {
     let constraints = PoolConstraints::new(1, 4).unwrap_or_default();
-    // Setup commands also run after the pool resets a connection, so a
-    // read-only profile stays read-only on the server for every statement.
+    // Pooled connections only run stateless metadata, SELECT, and committed
+    // mutation transactions (workbench uses its own standalone Conn), so
+    // keeping reset_connection=false avoids COM_RESET_CONNECTION RTTs and
+    // preserves server-side prepared statements.
     let setup = if profile.read_only {
         vec!["SET SESSION TRANSACTION READ ONLY"]
     } else {
@@ -535,7 +554,11 @@ fn base_opts(
         .client_found_rows(true)
         .tcp_keepalive(Some(Duration::from_secs(60)))
         .setup(setup)
-        .pool_opts(PoolOpts::default().with_constraints(constraints))
+        .pool_opts(
+            PoolOpts::default()
+                .with_constraints(constraints)
+                .with_reset_connection(false),
+        )
         .ssl_opts(ssl_opts)
         .into()
 }
@@ -545,7 +568,9 @@ fn ssl_opts(profile: &ConnectionProfile) -> AppResult<SslOpts> {
     if let Some(path) = profile.ca_cert_path.as_deref() {
         opts = opts.with_root_certs(vec![std::path::PathBuf::from(path).into()]);
     } else if matches!(profile.tls_mode, TlsMode::Preferred) {
-        opts = opts.with_danger_accept_invalid_certs(true);
+        opts = opts
+            .with_danger_accept_invalid_certs(true)
+            .with_danger_skip_domain_validation(true);
     }
     Ok(opts)
 }
@@ -665,62 +690,61 @@ fn build_predicate(
     let mut clauses = Vec::with_capacity(filters.len());
     let mut params = Vec::new();
     for filter in filters {
-        if !metadata
+        let Some(column_meta) = metadata
             .columns
             .iter()
-            .any(|column| column.name == filter.column)
-        {
+            .find(|column| column.name == filter.column)
+        else {
             return Err(AppError::InvalidInput(format!(
                 "unknown filter column {}",
                 filter.column
             )));
-        }
-        let binary = metadata
-            .columns
-            .iter()
-            .any(|column| column.name == filter.column && is_binary_type(&column.data_type));
+        };
+        let data_type = column_meta.data_type.as_str();
         let column = quote_identifier(&filter.column);
         let text_column = format!("CAST({column} AS CHAR)");
         let value = filter.value.as_deref().unwrap_or_default();
-        let mut bind = |value: String| {
-            // Binary columns match the `\x` hex form they display. LIKE
-            // patterns never decode: `%` is not a hex digit.
-            params.push(match decode_hex_literal(&value).filter(|_| binary) {
-                Some(bytes) => Value::Bytes(bytes),
-                None => Value::from(value),
+        let mut bind = |value: String, typed: bool| {
+            // Integer and binary columns bind with their native types on
+            // non-LIKE filters so large 64-bit IDs avoid MySQL's
+            // string-to-double comparison and indexes work.
+            params.push(if typed {
+                mysql_param(&JsonValue::String(value), data_type)
+            } else {
+                Value::from(value)
             });
             "?"
         };
         let clause = match filter.operator {
-            FilterOperator::Equals => format!("{column} <=> {}", bind(value.to_owned())),
+            FilterOperator::Equals => format!("{column} <=> {}", bind(value.to_owned(), true)),
             FilterOperator::NotEquals => {
-                format!("NOT ({column} <=> {})", bind(value.to_owned()))
+                format!("NOT ({column} <=> {})", bind(value.to_owned(), true))
             }
             FilterOperator::Contains => format!(
                 "{text_column} LIKE {} ESCAPE '!'",
-                bind(format!("%{}%", escape_like(value)))
+                bind(format!("%{}%", escape_like(value)), false)
             ),
             FilterOperator::StartsWith => format!(
                 "{text_column} LIKE {} ESCAPE '!'",
-                bind(format!("{}%", escape_like(value)))
+                bind(format!("{}%", escape_like(value)), false)
             ),
             FilterOperator::EndsWith => format!(
                 "{text_column} LIKE {} ESCAPE '!'",
-                bind(format!("%{}", escape_like(value)))
+                bind(format!("%{}", escape_like(value)), false)
             ),
-            FilterOperator::GreaterThan => format!("{column} > {}", bind(value.to_owned())),
+            FilterOperator::GreaterThan => format!("{column} > {}", bind(value.to_owned(), true)),
             FilterOperator::GreaterThanOrEqual => {
-                format!("{column} >= {}", bind(value.to_owned()))
+                format!("{column} >= {}", bind(value.to_owned(), true))
             }
-            FilterOperator::LessThan => format!("{column} < {}", bind(value.to_owned())),
+            FilterOperator::LessThan => format!("{column} < {}", bind(value.to_owned(), true)),
             FilterOperator::LessThanOrEqual => {
-                format!("{column} <= {}", bind(value.to_owned()))
+                format!("{column} <= {}", bind(value.to_owned(), true))
             }
             FilterOperator::In | FilterOperator::NotIn => {
                 let values = filter_list(value)?;
                 let placeholders = values
                     .into_iter()
-                    .map(|value| bind(value.to_owned()))
+                    .map(|value| bind(value.to_owned(), true))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let negation = if matches!(filter.operator, FilterOperator::NotIn) {
@@ -795,6 +819,11 @@ fn mutation_predicate(
     if mutation.primary_key.len() != metadata.primary_key.len() {
         return Err(AppError::InvalidInput(
             "primary key values do not match table".into(),
+        ));
+    }
+    if mutation.primary_key.iter().any(JsonValue::is_null) {
+        return Err(AppError::InvalidInput(
+            "primary key values cannot be NULL".into(),
         ));
     }
     let mut clauses = Vec::new();
@@ -1161,7 +1190,7 @@ mod tests {
             predicate,
             (
                 " WHERE `id` <=> ? AND CAST(`email` AS CHAR) LIKE ? ESCAPE '!'".to_owned(),
-                vec![Value::from("10"), Value::from("%ex.com%")]
+                vec![Value::Int(10), Value::from("%ex.com%")]
             )
         );
     }

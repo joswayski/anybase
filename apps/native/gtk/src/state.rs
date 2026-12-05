@@ -471,6 +471,9 @@ pub struct TableState {
     /// Bumped whenever rows, staged edits, or the selection change, so the
     /// grid knows to redraw.
     pub version: u64,
+    /// Monotonic identifier bumped whenever `page` is replaced, avoiding
+    /// pointer-reuse ABA collisions.
+    pub page_id: u64,
 }
 
 impl Default for TableState {
@@ -496,6 +499,7 @@ impl Default for TableState {
             inspector_open: true,
             collapsed_columns: BTreeSet::new(),
             version: 0,
+            page_id: 0,
         }
     }
 }
@@ -542,6 +546,7 @@ impl TableState {
         self.selected.clear();
         self.editing = None;
         self.page = Some(Arc::new(page));
+        self.page_id += 1;
         self.version += 1;
     }
 
@@ -907,6 +912,7 @@ pub struct State {
     pub profiles: Vec<ConnectionProfile>,
     pub workspaces: HashMap<Uuid, WorkspaceInfo>,
     pub schemas: HashMap<Uuid, Vec<SchemaNode>>,
+    pub schema_revision: u64,
     pub schema_filters: HashMap<Uuid, String>,
     pub collapsed_profiles: HashSet<Uuid>,
     /// Schema tree folders the user closed (default open) or opened (default
@@ -970,6 +976,7 @@ impl State {
             profiles: vec![],
             workspaces: HashMap::new(),
             schemas: HashMap::new(),
+            schema_revision: 0,
             schema_filters: HashMap::new(),
             collapsed_profiles: HashSet::new(),
             toggled_nodes: HashSet::new(),
@@ -1304,6 +1311,7 @@ impl State {
             Payload::Schema(id, tree) => {
                 if self.workspaces.contains_key(&id) {
                     let previous = self.schemas.insert(id, tree).unwrap_or_default();
+                    self.schema_revision += 1;
                     if meta.label == "Refreshing schema" {
                         let kind = if self.engine(id) == DatabaseEngine::Redis {
                             "Keyspace"
@@ -1425,7 +1433,9 @@ impl State {
             self.close_table_tabs(id);
         }
         self.workspaces.remove(&id);
-        self.schemas.remove(&id);
+        if self.schemas.remove(&id).is_some() {
+            self.schema_revision += 1;
+        }
         self.mark_stale(id);
         if let Some(old) = self.profiles.iter_mut().find(|x| x.id == id) {
             *old = profile;
@@ -1875,7 +1885,9 @@ impl State {
             self.restoring_edits.remove(&tab);
         }
         self.workspaces.remove(&id);
-        self.schemas.remove(&id);
+        if self.schemas.remove(&id).is_some() {
+            self.schema_revision += 1;
+        }
         self.schema_filters.remove(&id);
         self.toggled_nodes.retain(|(profile, _)| *profile != id);
         self.histories.retain(|(profile, _), _| *profile != id);

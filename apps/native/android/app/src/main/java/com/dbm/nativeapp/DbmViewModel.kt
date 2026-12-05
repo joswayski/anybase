@@ -12,21 +12,34 @@ import kotlinx.serialization.json.*
 class DbmViewModel(application: Application, val demo: Boolean = false) : AndroidViewModel(application) {
     private val bridge = BridgeClient(application)
     var state by mutableStateOf(UiState()); private set
+    var sql by mutableStateOf("SELECT 1"); private set
+    var draft by mutableStateOf(ProfileDraft()); private set
     private var epoch = 0L
+    private var closeToken = 0L
     private var foreground = true
+    private var started = false
     private var closing = false
     private var formReturnScreen = Screen.Connections
 
     init { start() }
-    private fun start() = launch { expected -> bridge.open(demo); profiles(expected) }
-    private fun launch(block: suspend (Long) -> Unit) {
+    private fun start() {
+        if (started || !foreground || closing) return
+        started = true
+        launch(onError = { started = false }) { expected -> bridge.open(demo); profiles(expected) }
+    }
+    private fun launch(onError: (() -> Unit)? = null, block: suspend (Long) -> Unit) {
         if (state.busy || !foreground) return
         val expected = epoch
         state = state.copy(busy = true, error = null, message = null)
         viewModelScope.launch {
             try { block(expected) }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) { if (expected == epoch) state = state.copy(error = e.message ?: "Operation failed") }
+            catch (e: Exception) {
+                if (expected == epoch) {
+                    onError?.invoke()
+                    state = state.copy(error = e.message ?: "Operation failed")
+                }
+            }
             finally { if (expected == epoch) state = state.copy(busy = false) }
         }
     }
@@ -47,47 +60,52 @@ class DbmViewModel(application: Application, val demo: Boolean = false) : Androi
         val values: List<ProfileSummary> = decode(expected, command("listProfiles"))
         state = state.copy(profiles = values.map { it.profile })
     }
-    fun add(importing: Boolean = false) { formReturnScreen = state.screen; state = state.copy(screen = Screen.Form, draft = ProfileDraft(focusUrl = importing)) }
+    fun add(importing: Boolean = false) { formReturnScreen = state.screen; draft = ProfileDraft(focusUrl = importing); state = state.copy(screen = Screen.Form) }
     /** Fills the form from a connection URL with the desktop's Rust parser, as desktop does. */
     fun importUrl() {
-        val text = state.draft.url.trim()
+        val text = draft.url.trim()
         if (text.isEmpty()) return
         launch { expected ->
             val imported: ImportedConnection = try {
                 decode(expected, buildJsonObject { put("command", "parseConnectionUrl"); put("url", text) })
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
-                state = state.copy(draft = state.draft.copy(urlFeedback = e.message ?: "Enter a valid connection URL.", urlFailed = true)); return@launch
+                draft = draft.copy(urlFeedback = e.message ?: "Enter a valid connection URL.", urlFailed = true); return@launch
             }
-            val d = state.draft
+            val d = draft
             val tls = if (imported.tlsMode == "required") "" else " Mobile always requires verified TLS."
-            state = state.copy(draft = d.copy(name = if (d.id == null && d.name.isBlank()) imported.suggestedName else d.name,
+            draft = d.copy(name = if (d.id == null && d.name.isBlank()) imported.suggestedName else d.name,
                 engine = imported.engine, host = imported.host, port = imported.port.toString(), username = imported.username,
                 database = imported.defaultDatabase, password = imported.password ?: "", url = "",
-                urlFeedback = "Imported. Review the details, then save and connect.$tls", urlFailed = false))
+                urlFeedback = "Imported. Review the details, then save and connect.$tls", urlFailed = false)
         }
     }
     fun select(profile: Profile) {
         if (demo) connect(profile)
-        else { formReturnScreen = state.screen; state = state.copy(screen = Screen.Form, draft = ProfileDraft(id = profile.id, name = profile.name,
-            color = profile.color ?: "#4c9aff", engine = profile.engine, host = profile.host,
-            port = profile.port.toString(), username = profile.username, database = profile.defaultDatabase)) }
+        else {
+            formReturnScreen = state.screen
+            draft = ProfileDraft(id = profile.id, name = profile.name,
+                color = profile.color ?: "#4c9aff", engine = profile.engine, host = profile.host,
+                port = profile.port.toString(), username = profile.username, database = profile.defaultDatabase)
+            state = state.copy(screen = Screen.Form)
+        }
     }
-    fun cancelForm() { state = state.copy(screen = formReturnScreen, draft = ProfileDraft(), error = null, message = null) }
-    fun editDraft(transform: (ProfileDraft) -> ProfileDraft) { if (!state.busy) state = state.copy(draft = transform(state.draft)) }
+    fun cancelForm() { draft = ProfileDraft(); state = state.copy(screen = formReturnScreen, error = null, message = null) }
+    fun editDraft(transform: (ProfileDraft) -> ProfileDraft) { if (!state.busy) draft = transform(draft) }
     private suspend fun input(): JsonObject {
-        val draft = state.draft
+        val current = draft
         val roots = withContext(Dispatchers.IO) { bridge.writePlatformCaBundle() }
         return buildJsonObject {
-            draft.id?.let { put("id", it) }; put("name", draft.name); put("color", draft.color)
-            put("engine", draft.engine); put("host", draft.host); put("port", draft.port.toIntOrNull() ?: 0)
-            put("username", draft.username); put("defaultDatabase", draft.database); put("password", draft.password)
+            current.id?.let { put("id", it) }; put("name", current.name); put("color", current.color)
+            put("engine", current.engine); put("host", current.host); put("port", current.port.toIntOrNull() ?: 0)
+            put("username", current.username); put("defaultDatabase", current.database); put("password", current.password)
             put("tlsMode", "required"); put("caCertPath", roots); put("readOnly", true)
         }
     }
     fun test() = launch { expected -> call(expected, buildJsonObject { put("command", "testProfile"); put("input", input()) }); state = state.copy(message = "Connection succeeded") }
     fun save(connectAfter: Boolean = false) = launch { expected ->
         val profile: Profile = decode(expected, buildJsonObject { put("command", "saveProfile"); put("input", input()) })
-        state = state.copy(screen = formReturnScreen, draft = ProfileDraft())
+        draft = ProfileDraft()
+        state = state.copy(screen = formReturnScreen)
         profiles(expected)
         if (connectAfter) connect(expected, profile)
     }
@@ -95,8 +113,9 @@ class DbmViewModel(application: Application, val demo: Boolean = false) : Androi
     fun connect(profile: Profile) = launch { expected -> connect(expected, profile) }
     private suspend fun connect(expected: Long, profile: Profile) {
         val workspace: Workspace = decode(expected, command("connect", profile.id))
+        sql = if (profile.engine == "redis") "PING" else "SELECT 1"
         state = state.copy(screen = Screen.Query, active = workspace.profile, databases = workspace.databases,
-            database = workspace.profile.defaultDatabase, sql = if (profile.engine == "redis") "PING" else "SELECT 1",
+            database = workspace.profile.defaultDatabase,
             lastExecuted = null, queryColumns = emptyList(), queryRows = emptyList(), columns = emptyList(), rows = emptyList(), table = null)
         loadSchema(expected, profile.id)
     }
@@ -113,8 +132,8 @@ class DbmViewModel(application: Application, val demo: Boolean = false) : Androi
             columns = emptyList(), rows = emptyList(), table = null)
         loadSchema(expected, p.id)
     }
-    fun setSql(sql: String) { if (!state.busy) state = state.copy(sql = sql) }
-    fun query() = query(state.sql)
+    fun updateSql(value: String) { if (!state.busy) sql = value }
+    fun query() = query(sql)
     fun refreshQuery() { state.lastExecuted?.let { query(it) } }
     private fun query(sql: String) = launch { expected ->
         val p = state.active ?: return@launch
@@ -133,11 +152,17 @@ class DbmViewModel(application: Application, val demo: Boolean = false) : Androi
     fun disconnect() { background(); foreground() }
     fun background() {
         foreground = false
-        epoch++; state = UiState(busy = true)
+        started = false
+        epoch++
+        val token = ++closeToken
+        sql = ""
+        draft = ProfileDraft()
+        state = UiState(busy = true)
         formReturnScreen = Screen.Connections
         closing = true
         viewModelScope.launch {
             bridge.close()
+            if (token != closeToken) return@launch
             closing = false; state = UiState()
             if (foreground) start()
         }

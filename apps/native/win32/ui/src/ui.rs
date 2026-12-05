@@ -599,6 +599,14 @@ impl<'a> Ui<'a> {
         self.ctx.painter(layer, clip, opacity)
     }
 
+    /// Registers an accessibility node only when a UIA client is listening,
+    /// avoiding per-frame `String` allocations otherwise.
+    pub fn a11y_with(&mut self, build: impl FnOnce() -> Node) {
+        if self.ctx.a11y_enabled() {
+            self.a11y(build());
+        }
+    }
+
     // ---- basic widgets ------------------------------------------------------
 
     /// One line of text, its own width.
@@ -606,12 +614,8 @@ impl<'a> Ui<'a> {
         let w = self.ctx.fonts.width(text, font);
         let rect = self.allocate(vec2(w, font.line_height()));
         self.painter().text(rect.min, text, font, color);
-        self.a11y(Node::new(
-            self.id.with(("label", text)).0,
-            Role::Text,
-            text,
-            rect,
-        ));
+        let id = self.id;
+        self.a11y_with(|| Node::new(id.with(("label", text)).0, Role::Text, text, rect));
         rect
     }
 
@@ -619,16 +623,11 @@ impl<'a> Ui<'a> {
     /// rect and whether it was cut.
     pub fn label_truncated(&mut self, text: &str, font: Font, color: Color32) -> (Rect, bool) {
         let max = self.available_width();
-        let (shown, elided) = self.ctx.fonts.truncate(text, font, max);
-        let w = self.ctx.fonts.width(&shown, font);
+        let (shown, w, elided) = self.ctx.fonts.truncate_with_width(text, font, max);
         let rect = self.allocate(vec2(w, font.line_height()));
         self.painter().text(rect.min, shown, font, color);
-        self.a11y(Node::new(
-            self.id.with(("label", text)).0,
-            Role::Text,
-            text,
-            rect,
-        ));
+        let id = self.id;
+        self.a11y_with(|| Node::new(id.with(("label", text)).0, Role::Text, text, rect));
         (rect, elided)
     }
 
@@ -661,12 +660,8 @@ impl<'a> Ui<'a> {
                 color,
             );
         }
-        self.a11y(Node::new(
-            self.id.with(("label", text)).0,
-            Role::Text,
-            text,
-            rect,
-        ));
+        let id = self.id;
+        self.a11y_with(|| Node::new(id.with(("label", text)).0, Role::Text, text, rect));
         rect
     }
 

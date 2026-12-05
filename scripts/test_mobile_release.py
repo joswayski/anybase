@@ -183,6 +183,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             SIGNING_SECRET=secret,
             RUNNER_TEMP=str(self.directory),
             DBM_BUILD_NUMBER="902",
+            DBM_VERSION="2026.12.02.1",
             ANDROID_NOTES="* Swipe to refresh",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -199,10 +200,19 @@ class ReleaseWorkflowTests(unittest.TestCase):
             SIGNING_SECRET=json.dumps({"google_play": caper}),
             RUNNER_TEMP=str(self.directory),
             DBM_BUILD_NUMBER="902",
+            DBM_VERSION="2026.12.02.1",
             ANDROID_NOTES="* Swipe to refresh",
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.directory / "calls").exists())
+
+    def test_android_release_checks_bundled_font_license(self):
+        steps = workflow("mobile-release.yml")["jobs"]["android"]["steps"]
+        verify = next(step["run"] for step in steps if step.get("name") == "Build and verify the signed packages")
+        licenses = sorted(p.name for p in (ROOT / "apps/native/android/app/src/main/assets").glob("*-LICENSE.txt"))
+        self.assertTrue(licenses, "Expected a bundled font license in Android assets")
+        for license_name in licenses:
+            self.assertIn(f"assets/{license_name}", verify)
 
     def test_ready_release_dispatches_only_the_tested_main_commit(self):
         ready = workflow("mobile-ready.yml")

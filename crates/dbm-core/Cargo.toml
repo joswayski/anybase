@@ -40,8 +40,8 @@ redis_rs = { package = "redis", version = "0.32", default-features = false, feat
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 [dev-dependencies]
-# Paused time, for tests of timeouts.
-tokio = { workspace = true, features = ["test-util"] }
+# Paused time and #[tokio::test] macro for async tests.
+tokio = { workspace = true, features = ["macros", "test-util"] }
 
 [lints]
 workspace = true

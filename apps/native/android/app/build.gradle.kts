@@ -48,6 +48,7 @@ android {
         release {
             buildConfigField("boolean", "ALLOW_DEMO", "false")
             isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = if (releaseSigningAvailable) signingConfigs.getByName("release") else null
         }

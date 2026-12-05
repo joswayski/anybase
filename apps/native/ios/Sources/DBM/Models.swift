@@ -101,8 +101,15 @@ func display(_ value: Any) -> String {
     if let string = value as? String { return string }
     if let number = value as? NSNumber {
         if CFGetTypeID(number) == CFBooleanGetTypeID() { return number.boolValue ? "true" : "false" }
+        let code = UInt8(bitPattern: number.objCType.pointee)
+        if code == UInt8(ascii: "d") || code == UInt8(ascii: "f") {
+            let double = number.doubleValue
+            if double.isFinite, double == double.rounded(), abs(double) < 1e15 { return String(Int64(double)) }
+            return "\(double)"
+        }
         return number.stringValue
     }
-    if let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys]), let text = String(data: data, encoding: .utf8) { return text }
+    if let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys, .withoutEscapingSlashes]),
+       let text = String(data: data, encoding: .utf8) { return text }
     return String(describing: value)
 }

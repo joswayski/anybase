@@ -104,6 +104,7 @@ final class Updater {
         timer = Timer.scheduledTimer(withTimeInterval: 30 * 60, repeats: true) { [weak self] _ in
             self?.check(quiet: true)
         }
+        timer?.tolerance = 60
     }
 
     /// A quiet check only surfaces a found update; a manual one also reports

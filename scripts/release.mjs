@@ -138,13 +138,14 @@ function releaseEntry(value) {
  * can show every release they skipped and What's new can group them by day.
  */
 export function releaseHistory(previous, release) {
+  const current = release ? releaseEntry(release) : null;
   const entries = (Array.isArray(previous) ? previous : [])
     .map(releaseEntry)
-    .filter((entry) => entry && (!release || entry.build < release.build));
-  if (release) entries.push(releaseEntry(release));
+    .filter((entry) => entry && (!current || entry.build < current.build));
+  if (current) entries.push(current);
   entries.sort((a, b) => b.build - a.build);
   const kept = entries.slice(0, MAX_HISTORY);
-  while (kept.length > 1 && JSON.stringify(kept).length > MAX_HISTORY_BYTES) kept.pop();
+  while (kept.length > 1 && Buffer.byteLength(JSON.stringify(kept), "utf8") > MAX_HISTORY_BYTES) kept.pop();
   return kept;
 }
 

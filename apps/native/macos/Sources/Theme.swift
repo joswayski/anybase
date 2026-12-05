@@ -56,12 +56,17 @@ enum Graphite {
         }
     }
 
-    private static var fontCache: [String: NSFont] = [:]
+    private static var fontCache: [Int: NSFont] = [:]
+
+    private static func fontKey(style: Int, size: CGFloat) -> Int {
+        (style << 16) | Int((size * 4).rounded())
+    }
 
     static func ui(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
-        let name = weight.rawValue >= NSFont.Weight.semibold.rawValue ? "RedHatMono-Bold" : "RedHatMono-Regular"
-        let key = "\(name):\(size)"
+        let bold = weight.rawValue >= NSFont.Weight.semibold.rawValue
+        let key = fontKey(style: bold ? 1 : 0, size: size)
         if let cached = fontCache[key] { return cached }
+        let name = bold ? "RedHatMono-Bold" : "RedHatMono-Regular"
         let font = NSFont(name: name, size: size) ?? .monospacedSystemFont(ofSize: size, weight: weight)
         fontCache[key] = font
         return font
@@ -72,13 +77,15 @@ enum Graphite {
     }
 
     static func italicMono(_ size: CGFloat) -> NSFont {
-        let key = "RedHatMono-Italic:\(size)"
+        let key = fontKey(style: 2, size: size)
         if let cached = fontCache[key] { return cached }
         let font = NSFont(name: "RedHatMono-Italic", size: size)
             ?? NSFontManager.shared.convert(ui(size), toHaveTrait: .italicFontMask)
         fontCache[key] = font
         return font
     }
+
+    static let mono12LineHeight: CGFloat = ceil(("Ag" as NSString).size(withAttributes: [.font: mono(12)]).height)
 
     static let truncateLeft: NSParagraphStyle = {
         let p = NSMutableParagraphStyle()
@@ -134,11 +141,11 @@ class FlippedView: NSView {
 /// that its few fills never needed. `draw(_:)` still paints the same thing
 /// for snapshots (`cacheDisplay`), which do not render layers.
 class PanelView: NSView {
-    var fill: NSColor? { didSet { needsDisplay = true } }
-    var edges: Edges = [] { didSet { needsDisplay = true } }
-    var edgeColor = Graphite.border { didSet { needsDisplay = true } }
-    var radius: CGFloat = 0 { didSet { needsDisplay = true } }
-    var outline: NSColor? { didSet { needsDisplay = true } }
+    var fill: NSColor? { didSet { if fill != oldValue { needsDisplay = true } } }
+    var edges: Edges = [] { didSet { if edges != oldValue { needsDisplay = true } } }
+    var edgeColor = Graphite.border { didSet { if edgeColor != oldValue { needsDisplay = true } } }
+    var radius: CGFloat = 0 { didSet { if radius != oldValue { needsDisplay = true } } }
+    var outline: NSColor? { didSet { if outline != oldValue { needsDisplay = true } } }
     /// Hairline edges or an inset rounded fill, below every subview's layer.
     private let backgroundLayer = CAShapeLayer()
     private var lastLaidOutSize: CGSize = .zero

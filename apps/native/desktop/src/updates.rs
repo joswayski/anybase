@@ -61,6 +61,7 @@ pub struct Updates {
     /// A verified download waiting for the app to save its tabs and call
     /// [`Updates::restart`].
     downloaded: Option<PathBuf>,
+    checking: bool,
     next_check: f64,
     sender: Sender<Event>,
     receiver: Receiver<Event>,
@@ -70,6 +71,7 @@ pub struct Updates {
 impl Updates {
     pub fn new(wake: crate::Wake) -> Self {
         remove_previous_executable();
+        remove_stale_update_dirs();
         let (sender, receiver) = mpsc::channel();
         Self {
             state: State::Idle,
@@ -79,6 +81,7 @@ impl Updates {
             acknowledged: None,
             acknowledged_changed: false,
             downloaded: None,
+            checking: false,
             next_check: FIRST_CHECK_AFTER,
             sender,
             receiver,
@@ -97,6 +100,11 @@ impl Updates {
         while let Ok(event) = self.receiver.try_recv() {
             match event {
                 Event::Checked { result, quiet } => {
+                    self.checking = false;
+                    // Never clobber an active install with a late check result.
+                    if matches!(self.state, State::Installing) {
+                        continue;
+                    }
                     self.state = match (result, quiet) {
                         (Ok(Some(update)), _) => State::Available(update),
                         (Ok(None), false) => State::UpToDate,
@@ -136,9 +144,10 @@ impl Updates {
 
     pub fn check(&mut self, quiet: bool) {
         let Some(current) = self.current else { return };
-        if matches!(self.state, State::Checking | State::Installing) {
+        if self.checking || matches!(self.state, State::Checking | State::Installing) {
             return;
         }
+        self.checking = true;
         if !quiet {
             self.state = State::Checking;
             self.failure_open = false;
@@ -156,6 +165,9 @@ impl Updates {
     }
 
     pub fn install(&mut self, update: Available) {
+        if matches!(self.state, State::Installing) {
+            return;
+        }
         self.mark_reviewed(&update);
         self.state = State::Installing;
         let sender = self.sender.clone();
@@ -315,6 +327,21 @@ fn appimage() -> Option<PathBuf> {
         .filter(|path| path.is_file())
 }
 
+fn remove_stale_update_dirs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| name.starts_with("dbm-update-"))
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Puts the verified download in place of this executable (or AppImage),
 /// starts it with the same arguments, and exits. The app saved its open tabs
 /// first.
@@ -336,14 +363,22 @@ fn replace_and_restart(download: &Path) -> Result<(), String> {
         // Copy beside the executable first so the final rename is atomic on
         // one filesystem; the running process keeps its open inode.
         let staged = current.with_extension("new");
-        std::fs::copy(download, &staged).map_err(failed)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
-                .map_err(failed)?;
+        let stage_result = (|| -> std::io::Result<()> {
+            std::fs::copy(download, &staged)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+            }
+            if let Ok(file) = std::fs::File::open(&staged) {
+                let _ = file.sync_all();
+            }
+            std::fs::rename(&staged, &current)
+        })();
+        if let Err(error) = stage_result {
+            let _ = std::fs::remove_file(&staged);
+            return Err(failed(error));
         }
-        std::fs::rename(&staged, &current).map_err(failed)?;
     }
     std::process::Command::new(&current)
         .args(

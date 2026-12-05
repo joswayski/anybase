@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -29,6 +30,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.activity.compose.LocalActivity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -79,6 +81,15 @@ private val Secondary = Color(0xffc7c7cc); private val Muted = Color(0xffa0a0a6)
 private val Accent = Color(0xff4c9aff); private val AccentStrong = Color(0xff3b78c7)
 private val Success = Color(0xff5ad394); private val Danger = Color(0xffff8a80)
 private val Palette = listOf("#4c9aff", "#ff9f43", "#3dd6c6", "#b48cff", "#ff6b8a", "#7ed957", "#f0b14c", "#8e8e93")
+private val Shape0 = RoundedCornerShape(0.dp)
+private val Shape5 = RoundedCornerShape(5.dp)
+private val Shape6 = RoundedCornerShape(6.dp)
+private val Shape7 = RoundedCornerShape(7.dp)
+private val Shape15 = RoundedCornerShape(15.dp)
+private val SecondaryBorder = BorderStroke(1.dp, BorderStrong)
+private val PrimaryButtonPadding = PaddingValues(horizontal = 13.dp, vertical = 7.dp)
+private val SecondaryButtonPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp)
+private val SmallButtonPadding = PaddingValues(horizontal = 9.dp, vertical = 5.dp)
 private val UiFont = FontFamily(
     Font(R.font.red_hat_mono_regular, FontWeight.Normal),
     Font(R.font.red_hat_mono_bold, FontWeight.Bold),
@@ -86,6 +97,11 @@ private val UiFont = FontFamily(
     Font(R.font.red_hat_mono_bold_italic, FontWeight.Bold, FontStyle.Italic),
 )
 private val MonoFont = UiFont
+private val FieldUiStyle = TextStyle(Text, 13.sp, fontFamily = UiFont)
+private val FieldMonoStyle = TextStyle(Text, 13.sp, fontFamily = MonoFont)
+private val EditorStyle = TextStyle(Text, 12.sp, fontFamily = MonoFont)
+private val HeaderCellModifier = Modifier.width(160.dp).height(34.dp).padding(horizontal = 8.dp, vertical = 7.dp)
+private val BodyCellModifier = Modifier.width(160.dp).height(32.dp).padding(horizontal = 8.dp, vertical = 7.dp)
 private val AppColorScheme = darkColorScheme(background = Bg, surface = Chrome, primary = Accent, onPrimary = Color.White, onSurface = Text, error = Danger)
 private val AppTypography = Typography().let { defaults ->
     defaults.copy(
@@ -115,9 +131,10 @@ private fun engineTitle(value: String) = when(value) { "postgres" -> "PostgreSQL
 
 @Composable fun DbmApp(vm: DbmViewModel = viewModel()) {
     val owner = LocalLifecycleOwner.current
-    DisposableEffect(owner) {
+    val activity = LocalActivity.current
+    DisposableEffect(owner, activity) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) vm.background()
+            if (event == Lifecycle.Event.ON_STOP && activity?.isChangingConfigurations != true) vm.background()
             if (event == Lifecycle.Event.ON_START) vm.foreground()
         }
         owner.lifecycle.addObserver(observer); onDispose { owner.lifecycle.removeObserver(observer) }
@@ -146,7 +163,7 @@ private fun engineTitle(value: String) = when(value) { "postgres" -> "PostgreSQL
         LazyColumn(Modifier.weight(1f).padding(horizontal = 8.dp)) {
             if (!vm.state.busy && vm.state.profiles.isEmpty()) item { Text("No saved connections.", color = Muted, modifier = Modifier.padding(10.dp).testTag("empty")) }
             items(vm.state.profiles, key = { it.id }) { p ->
-                Row(Modifier.fillMaxWidth().heightIn(min = 54.dp).clip(RoundedCornerShape(6.dp)).clickable(enabled = !vm.state.busy) { vm.select(p) }.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 54.dp).clip(Shape6).clickable(enabled = !vm.state.busy) { vm.select(p) }.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Dot(profileColor(p.color), false); Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) { Text(p.name, color = Text, fontWeight = FontWeight.Medium); Text("${engineTitle(p.engine)}  ${p.host}:${p.port}", color = Faint, fontSize = 11.sp, maxLines = 1) }
                     SmallButton("Delete", danger = true, enabled = !vm.state.busy) { deleting = p }
@@ -163,7 +180,7 @@ private fun engineTitle(value: String) = when(value) { "postgres" -> "PostgreSQL
 }
 
 @Composable private fun Form(vm: DbmViewModel) {
-    val d = vm.state.draft
+    val d = vm.draft
     val urlFocus = remember { FocusRequester() }
     // The lazy item attaches during the first layout, so wait a frame before focusing it.
     LaunchedEffect(d.focusUrl) { if (d.focusUrl) { withFrameNanos {}; runCatching { urlFocus.requestFocus() }; vm.editDraft { it.copy(focusUrl = false) } } }
@@ -180,9 +197,9 @@ private fun engineTitle(value: String) = when(value) { "postgres" -> "PostgreSQL
             }
             d.urlFeedback?.let { Text(it, color = if (d.urlFailed) Danger else Success, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp).testTag("url-feedback")) }
         }
-        item { Label("Database engine"); Row(Modifier.fillMaxWidth().background(Control, RoundedCornerShape(7.dp)).padding(2.dp)) { listOf("postgres", "mysql", "redis").forEach { e -> Segment(engineTitle(e), d.engine == e, Modifier.weight(1f)) { vm.editDraft { it.copy(engine = e, port = when(e) { "postgres" -> "5432"; "mysql" -> "3306"; else -> "6379" }, database = if (e == "redis") "0" else "") } } } } }
+        item { Label("Database engine"); Row(Modifier.fillMaxWidth().background(Control, Shape7).padding(2.dp)) { listOf("postgres", "mysql", "redis").forEach { e -> Segment(engineTitle(e), d.engine == e, Modifier.weight(1f)) { vm.editDraft { it.copy(engine = e, port = when(e) { "postgres" -> "5432"; "mysql" -> "3306"; else -> "6379" }, database = if (e == "redis") "0" else "") } } } } }
         item { GField("Name", d.name) { vm.editDraft { x -> x.copy(name = it) } } }
-        item { Label("Connection color"); Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) { Palette.forEach { hex -> val selected = d.color.equals(hex, true); Box(Modifier.size(30.dp).clip(RoundedCornerShape(15.dp)).then(if(selected) Modifier.border(2.dp, Text, RoundedCornerShape(15.dp)) else Modifier).clickable { vm.editDraft { it.copy(color = hex) } }.testTag("color-$hex"), contentAlignment = Alignment.Center) { Dot(profileColor(hex), true) } }; GField("Custom", d.color, Modifier.width(112.dp)) { vm.editDraft { x -> x.copy(color = it) } } } }
+        item { Label("Connection color"); Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) { Palette.forEach { hex -> val selected = d.color.equals(hex, true); Box(Modifier.size(30.dp).clip(Shape15).then(if(selected) Modifier.border(2.dp, Text, Shape15) else Modifier).clickable { vm.editDraft { it.copy(color = hex) } }.testTag("color-$hex"), contentAlignment = Alignment.Center) { Dot(profileColor(hex), true) } }; GField("Custom", d.color, Modifier.width(112.dp)) { vm.editDraft { x -> x.copy(color = it) } } } }
         item { Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) { GField("Host", d.host, Modifier.weight(2f)) { vm.editDraft { x -> x.copy(host = it) } }; GField("Port", d.port, Modifier.weight(1f)) { vm.editDraft { x -> x.copy(port = it) } } } }
         item { Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) { GField(if(d.engine == "redis") "Username (optional)" else "User", d.username, Modifier.weight(1f)) { vm.editDraft { x -> x.copy(username = it) } }; GField(if(d.engine == "redis") "Database index" else "Database", d.database, Modifier.weight(1f)) { vm.editDraft { x -> x.copy(database = it) } } } }
         item { GField("Password", d.password, password = true, tag = "password") { vm.editDraft { x -> x.copy(password = it) } }; Text("Session only — cleared when Anybase leaves the foreground.", color = Faint, fontSize = 11.sp, modifier = Modifier.padding(top = 5.dp)) }
@@ -198,48 +215,77 @@ private fun engineTitle(value: String) = when(value) { "postgres" -> "PostgreSQL
     val drawer = rememberDrawerState(DrawerValue.Closed); val scope = rememberCoroutineScope()
     val content: @Composable () -> Unit = { WorkbenchMain(vm, if (wide) null else {{ scope.launch { drawer.open() }; Unit }}) }
     if (wide) Row { SourceList(vm, Modifier.width(250.dp)); Box(Modifier.weight(1f)) { content() } }
-    else ModalNavigationDrawer(drawerState = drawer, drawerContent = { ModalDrawerSheet(drawerContainerColor = Sidebar, modifier = Modifier.width(286.dp)) { SourceList(vm, onNavigate = { scope.launch { drawer.close() } }) } }, content = content)
+    else ModalNavigationDrawer(drawerState = drawer, drawerContent = {
+        ModalDrawerSheet(drawerContainerColor = Sidebar, modifier = Modifier.width(286.dp)) {
+            if (drawer.isOpen || drawer.isAnimationRunning) {
+                SourceList(vm, onNavigate = { scope.launch { drawer.close() } })
+            }
+        }
+    }, content = content)
+}
+
+private data class VisibleSchemaRow(val key: String, val node: SchemaNode, val depth: Int, val expanded: Boolean)
+
+private fun matches(node: SchemaNode, filter: String): Boolean = node.name.contains(filter, true) || node.children.any { matches(it, filter) }
+
+private fun flattenSchema(nodes: List<SchemaNode>, filter: String, collapsed: Set<String>, depth: Int, parentPath: String, out: MutableList<VisibleSchemaRow>) {
+    val filtering = filter.isNotBlank()
+    for (node in nodes) {
+        if (filtering && !matches(node, filter)) continue
+        val path = "$parentPath/${node.kind}:${node.schema ?: ""}:${node.table ?: ""}:${node.name}"
+        val isExpanded = node.table == null && (filtering || path !in collapsed)
+        out.add(VisibleSchemaRow(path, node, depth, isExpanded))
+        if (isExpanded) {
+            val childFilter = if (filtering && node.name.contains(filter, true)) "" else filter
+            flattenSchema(node.children, childFilter, collapsed, depth + 1, path, out)
+        }
+    }
 }
 
 @Composable private fun SourceList(vm: DbmViewModel, modifier: Modifier = Modifier, onNavigate: () -> Unit = {}) {
     var filter by remember { mutableStateOf("") }; var databaseMenu by remember { mutableStateOf(false) }; val s = vm.state
+    var collapsed by remember(s.active?.id, s.database) { mutableStateOf(emptySet<String>()) }
     val activeId = s.active?.id
     val orderedProfiles = remember(s.profiles, activeId) { s.profiles.sortedBy { it.id != activeId } }
+    val visibleSchema = remember(s.tree, filter, collapsed) {
+        ArrayList<VisibleSchemaRow>().also { flattenSchema(s.tree, filter, collapsed, 0, "", it) }
+    }
     Column(modifier.fillMaxHeight().background(Sidebar).border(0.5.dp, Border)) {
         Row(Modifier.height(48.dp).fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) { DbIcon(Icon.Database, Accent); Spacer(Modifier.width(8.dp)); Text("Anybase", color = TextStrong, fontWeight = FontWeight.SemiBold) }
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).testTag("schema")) {
-        Text("Connections", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
-        orderedProfiles.forEach { p ->
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp).clip(RoundedCornerShape(6.dp)).background(if(activeId == p.id) Color.White.copy(alpha = .06f) else Color.Transparent).clickable(enabled = !s.busy) { if(activeId != p.id) vm.select(p); onNavigate() }.padding(10.dp).testTag("source-profile-${p.id}"), verticalAlignment = Alignment.CenterVertically) { Dot(profileColor(p.color), false); Spacer(Modifier.width(9.dp)); Column(Modifier.weight(1f)) { Text(p.name, color = Text, fontWeight = FontWeight.Medium, maxLines = 1); Text("${engineTitle(p.engine)}  ${p.host}:${p.port}", color = Faint, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) } }
-            if(activeId == p.id) {
-                Text("Database", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
-                Box(Modifier.padding(horizontal = 10.dp)) {
-                    SecondaryButton(s.database, modifier = Modifier.fillMaxWidth().testTag("database-picker"), enabled = !s.busy, trailingIcon = Icon.ChevronDown) { databaseMenu = true }
-                    DropdownMenu(databaseMenu, { databaseMenu = false }) { s.databases.filter { it.isConnectable }.forEach { db -> DropdownMenuItem(text = { Text(db.name) }, onClick = { databaseMenu = false; vm.selectDatabase(db.name) }) } }
-                }
-                GField("Filter schema", filter, Modifier.padding(8.dp), tag = "tree-filter") { filter = it }
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) { Text("Schema", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f)); SmallButton("Refresh", icon = Icon.Refresh, enabled = !s.busy, action = vm::refreshSchema) }
-                SchemaTree(vm, s.tree, filter, onNavigate)
+        LazyColumn(Modifier.weight(1f).testTag("schema")) {
+            item(key = "header-connections") {
+                Text("Connections", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
             }
-        }
+            orderedProfiles.forEach { p ->
+                item(key = "profile-${p.id}") {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp).clip(Shape6).background(if(activeId == p.id) Color.White.copy(alpha = .06f) else Color.Transparent).clickable(enabled = !s.busy) { if(activeId != p.id) vm.select(p); onNavigate() }.padding(10.dp).testTag("source-profile-${p.id}"), verticalAlignment = Alignment.CenterVertically) { Dot(profileColor(p.color), false); Spacer(Modifier.width(9.dp)); Column(Modifier.weight(1f)) { Text(p.name, color = Text, fontWeight = FontWeight.Medium, maxLines = 1); Text("${engineTitle(p.engine)}  ${p.host}:${p.port}", color = Faint, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) } }
+                }
+                if (activeId == p.id) {
+                    item(key = "active-controls") {
+                        Column {
+                            Text("Database", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                            Box(Modifier.padding(horizontal = 10.dp)) {
+                                SecondaryButton(s.database, modifier = Modifier.fillMaxWidth().testTag("database-picker"), enabled = !s.busy, trailingIcon = Icon.ChevronDown) { databaseMenu = true }
+                                DropdownMenu(databaseMenu, { databaseMenu = false }) { s.databases.filter { it.isConnectable }.forEach { db -> DropdownMenuItem(text = { Text(db.name) }, onClick = { databaseMenu = false; vm.selectDatabase(db.name) }) } }
+                            }
+                            GField("Filter schema", filter, Modifier.padding(8.dp), tag = "tree-filter") { filter = it }
+                            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) { Text("Schema", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f)); SmallButton("Refresh", icon = Icon.Refresh, enabled = !s.busy, action = vm::refreshSchema) }
+                        }
+                    }
+                    items(visibleSchema, key = { "schema-${it.key}" }) { entry ->
+                        val node = entry.node
+                        Row(Modifier.padding(start = (entry.depth * 14).dp)) {
+                            SourceRow(node.name, if(node.table != null) Icon.Table else if(entry.expanded) Icon.ChevronDown else Icon.ChevronRight, s.table == (node.schema to node.table) && s.screen == Screen.Browse, profileColor(s.active?.color), enabled = !s.busy) {
+                                if(node.table != null) { vm.browse(node.schema ?: "", node.table); onNavigate() }
+                                else { collapsed = if (entry.key in collapsed) collapsed - entry.key else collapsed + entry.key }
+                            }
+                        }
+                    }
+                }
+            }
         }
         SecondaryButton("New connection", Icon.Plus, Modifier.fillMaxWidth().padding(10.dp), !s.busy, action = vm::add)
     }
-}
-
-private fun matches(node: SchemaNode, filter: String): Boolean = node.name.contains(filter, true) || node.children.any { matches(it, filter) }
-@Composable private fun SchemaTree(vm: DbmViewModel, nodes: List<SchemaNode>, filter: String, onNavigate: () -> Unit, depth: Int = 0) {
-    val s = vm.state
-    val visible = remember(nodes, filter) { if (filter.isBlank()) nodes else nodes.filter { matches(it, filter) } }
-    visible.forEach { node -> key(node.name, node.schema, node.table) {
-        var expanded by remember { mutableStateOf(true) }
-        Row(Modifier.padding(start = (depth * 14).dp)) {
-            SourceRow(node.name, if(node.table != null) Icon.Table else if(expanded) Icon.ChevronDown else Icon.ChevronRight, s.table == (node.schema to node.table) && s.screen == Screen.Browse, profileColor(s.active?.color), enabled = !s.busy) {
-                if(node.table != null) { vm.browse(node.schema ?: "", node.table); onNavigate() } else { expanded = !expanded }
-            }
-        }
-        if(node.table == null && (expanded || filter.isNotBlank())) SchemaTree(vm, node.children, filter, onNavigate, depth + 1)
-    } }
 }
 
 @Composable private fun WorkbenchMain(vm: DbmViewModel, openDrawer: (() -> Unit)?) {
@@ -256,9 +302,9 @@ private fun matches(node: SchemaNode, filter: String): Boolean = node.name.conta
 
 @Composable private fun QueryPane(vm: DbmViewModel) { val s = vm.state
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().height(42.dp).background(Chrome).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) { Text(if(s.active?.engine == "redis") "Command" else "SQL editor", color = Secondary, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis); SecondaryButton("Refresh", Icon.Refresh, Modifier.testTag("refresh-query"), !s.busy && s.lastExecuted != null, action = vm::refreshQuery); Spacer(Modifier.width(6.dp)); PrimaryButton("Run", Icon.Play, Modifier.testTag("run"), !s.busy && s.sql.isNotBlank(), vm::query) }
-        GEditor(s.sql, vm::setSql, Modifier.fillMaxWidth().height(150.dp).testTag("editor"))
-        Divider(); DataGrid(s.queryColumns, s.queryRows, Modifier.weight(1f))
+        Row(Modifier.fillMaxWidth().height(42.dp).background(Chrome).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) { Text(if(s.active?.engine == "redis") "Command" else "SQL editor", color = Secondary, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis); SecondaryButton("Refresh", Icon.Refresh, Modifier.testTag("refresh-query"), !s.busy && s.lastExecuted != null, action = vm::refreshQuery); Spacer(Modifier.width(6.dp)); PrimaryButton("Run", Icon.Play, Modifier.testTag("run"), !s.busy && vm.sql.isNotBlank(), vm::query) }
+        GEditor(vm.sql, vm::updateSql, Modifier.fillMaxWidth().height(150.dp).testTag("editor"))
+        Divider(); DataGrid(s.queryColumns, s.queryRows, resetKey = s.lastExecuted, modifier = Modifier.weight(1f))
         StatusFooter(if(s.queryColumns.isEmpty()) "Ready" else "${s.queryRows.size} rows", s.message)
     }
 }
@@ -266,48 +312,53 @@ private fun matches(node: SchemaNode, filter: String): Boolean = node.name.conta
 @Composable private fun TablePane(vm: DbmViewModel) { val s = vm.state
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().height(44.dp).background(Chrome).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) { DbIcon(Icon.Table, profileColor(s.active?.color)); Spacer(Modifier.width(7.dp)); Text(s.table?.let { "${it.first}.${it.second}" } ?: "Table", color = TextStrong, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f)); SecondaryButton("Refresh", Icon.Refresh, modifier = Modifier.testTag("refresh-table"), enabled = !s.busy) { s.table?.let { vm.browse(it.first, it.second, s.offset) } } }
-        DataGrid(s.columns, s.rows, Modifier.weight(1f))
+        DataGrid(s.columns, s.rows, resetKey = Triple(s.table, s.offset, s.columns), modifier = Modifier.weight(1f))
         Row(Modifier.fillMaxWidth().heightIn(min = 36.dp).background(Chrome).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) { Text(if(s.rows.isEmpty()) "0 rows" else "Rows ${s.offset + 1}–${s.offset + s.rows.size}", color = Muted, fontSize = 11.sp, modifier = Modifier.weight(1f)); SmallButton("Previous", enabled = s.offset > 0 && !s.busy) { s.table?.let { vm.browse(it.first, it.second, (s.offset - TABLE_PAGE_SIZE).coerceAtLeast(0)) } }; Spacer(Modifier.width(5.dp)); SmallButton("Next", enabled = s.hasMore && !s.busy, modifier = Modifier.testTag("next")) { s.table?.let { vm.browse(it.first, it.second, s.offset + TABLE_PAGE_SIZE) } } }
     }
 }
 
-private fun cellText(value: JsonElement?): String = if (value == null || value is JsonNull) "NULL" else (value as? JsonPrimitive)?.contentOrNull ?: value.toString()
+private fun cellText(value: JsonElement?): String {
+    val raw = if (value == null || value is JsonNull) "NULL" else (value as? JsonPrimitive)?.contentOrNull ?: value.toString()
+    val preview = if (raw.length > 200) raw.take(200) else raw
+    return if ('\n' in preview) preview.replace('\n', ' ') else preview
+}
 
-@Composable private fun DataGrid(columns: List<String>, rows: List<List<JsonElement>>, modifier: Modifier = Modifier) {
+@Composable private fun DataGrid(columns: List<String>, rows: List<List<JsonElement>>, resetKey: Any?, modifier: Modifier = Modifier) {
     if(columns.isEmpty()) { Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Text("No results", color = Faint, fontSize = 12.sp) }; return }
+    val listState = rememberLazyListState()
+    LaunchedEffect(resetKey, rows) { listState.scrollToItem(0) }
+    val rowWidth = 160.dp * columns.size
     Column(modifier.horizontalScroll(rememberScrollState()).testTag("results")) {
-        Row(Modifier.background(GridHeader).testTag("results-header")) { columns.forEach { Cell(it, true) } }
-        if (rows.size > TABLE_PAGE_SIZE) {
-            LazyColumn(Modifier.width(160.dp * columns.size).weight(1f).testTag("results-rows")) {
-                itemsIndexed(rows, key = { index, _ -> index }) { _, row ->
-                    Row { columns.indices.forEach { index -> Cell(cellText(row.getOrNull(index)), false) } }
+        Row(Modifier.width(rowWidth).background(GridHeader).drawBehind { drawLine(Border, Offset(0f, size.height), Offset(size.width, size.height), .5.dp.toPx()) }.testTag("results-header")) {
+            columns.forEach { Cell(it, true) }
+        }
+        LazyColumn(Modifier.width(rowWidth).weight(1f).testTag("results-rows"), state = listState) {
+            itemsIndexed(rows, key = { index, _ -> index }) { _, row ->
+                Row(Modifier.width(rowWidth).drawBehind { drawLine(GridRowBorder, Offset(0f, size.height), Offset(size.width, size.height), .5.dp.toPx()) }) {
+                    columns.indices.forEach { index -> Cell(cellText(row.getOrNull(index)), false) }
                 }
-            }
-        } else {
-            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).testTag("results-rows")) {
-                rows.forEach { row -> Row { columns.indices.forEach { index -> Cell(cellText(row.getOrNull(index)), false) } } }
             }
         }
     }
 }
-@Composable private fun Cell(value: String, header: Boolean) { Text(value, color = Text, fontFamily = MonoFont, fontSize = if(header) 11.sp else 12.sp, modifier = Modifier.width(160.dp).height(if(header) 34.dp else 32.dp).drawBehind { drawLine(if(header) Border else GridRowBorder, Offset(0f, size.height), Offset(size.width, size.height), .5.dp.toPx()) }.padding(horizontal = 8.dp, vertical = 7.dp), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+@Composable private fun Cell(value: String, header: Boolean) { Text(value, color = Text, fontFamily = MonoFont, fontSize = if(header) 11.sp else 12.sp, modifier = if(header) HeaderCellModifier else BodyCellModifier, maxLines = 1, overflow = TextOverflow.Ellipsis) }
 
-@Composable private fun GField(label: String, value: String, modifier: Modifier = Modifier, password: Boolean = false, tag: String? = null, keyboardType: KeyboardType = KeyboardType.Text, fieldModifier: Modifier = Modifier, onGo: (() -> Unit)? = null, changed: (String) -> Unit) { Column(modifier) { Label(label); TextField(value, changed, singleLine = true, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = if(password) KeyboardType.Password else keyboardType, imeAction = if(onGo != null) ImeAction.Go else ImeAction.Default), keyboardActions = KeyboardActions(onGo = { onGo?.invoke() }), visualTransformation = if(password) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None, textStyle = TextStyle(Text, 13.sp, fontFamily = if(label == "Port" || label == "Custom") MonoFont else UiFont), colors = TextFieldDefaults.colors(focusedContainerColor = Control, unfocusedContainerColor = Control, focusedIndicatorColor = Accent, unfocusedIndicatorColor = BorderStrong, cursorColor = Accent), shape = RoundedCornerShape(6.dp), modifier = fieldModifier.fillMaxWidth().height(48.dp).then(if(tag != null) Modifier.testTag(tag) else Modifier)) } }
-@Composable private fun GEditor(value: String, changed: (String) -> Unit, modifier: Modifier) { TextField(value, changed, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false), textStyle = TextStyle(Text, 12.sp, fontFamily = MonoFont), colors = TextFieldDefaults.colors(focusedContainerColor = Bg, unfocusedContainerColor = Bg, focusedIndicatorColor = Accent, unfocusedIndicatorColor = Border, cursorColor = Accent), shape = RoundedCornerShape(0.dp), modifier = modifier) }
+@Composable private fun GField(label: String, value: String, modifier: Modifier = Modifier, password: Boolean = false, tag: String? = null, keyboardType: KeyboardType = KeyboardType.Text, fieldModifier: Modifier = Modifier, onGo: (() -> Unit)? = null, changed: (String) -> Unit) { Column(modifier) { Label(label); TextField(value, changed, singleLine = true, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = if(password) KeyboardType.Password else keyboardType, imeAction = if(onGo != null) ImeAction.Go else ImeAction.Default), keyboardActions = KeyboardActions(onGo = { onGo?.invoke() }), visualTransformation = if(password) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None, textStyle = if(label == "Port" || label == "Custom") FieldMonoStyle else FieldUiStyle, colors = TextFieldDefaults.colors(focusedContainerColor = Control, unfocusedContainerColor = Control, focusedIndicatorColor = Accent, unfocusedIndicatorColor = BorderStrong, cursorColor = Accent), shape = Shape6, modifier = fieldModifier.fillMaxWidth().height(48.dp).then(if(tag != null) Modifier.testTag(tag) else Modifier)) } }
+@Composable private fun GEditor(value: String, changed: (String) -> Unit, modifier: Modifier) { TextField(value, changed, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false), textStyle = EditorStyle, colors = TextFieldDefaults.colors(focusedContainerColor = Bg, unfocusedContainerColor = Bg, focusedIndicatorColor = Accent, unfocusedIndicatorColor = Border, cursorColor = Accent), shape = Shape0, modifier = modifier) }
 @Composable private fun Label(value: String) { Text(value, color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 5.dp)) }
-@Composable private fun ReadOnlyValue(value: String) { Text(value, Modifier.fillMaxWidth().background(Control, RoundedCornerShape(6.dp)).border(1.dp, BorderStrong, RoundedCornerShape(6.dp)).padding(11.dp), color = Text) }
-@Composable private fun Feedback(value: String, color: Color) { Text(value, Modifier.fillMaxWidth().background(color.copy(alpha = .1f), RoundedCornerShape(7.dp)).border(1.dp, color.copy(alpha = .45f), RoundedCornerShape(7.dp)).padding(10.dp), color = color, fontSize = 12.sp) }
+@Composable private fun ReadOnlyValue(value: String) { Text(value, Modifier.fillMaxWidth().background(Control, Shape6).border(1.dp, BorderStrong, Shape6).padding(11.dp), color = Text) }
+@Composable private fun Feedback(value: String, color: Color) { Text(value, Modifier.fillMaxWidth().background(color.copy(alpha = .1f), Shape7).border(1.dp, color.copy(alpha = .45f), Shape7).padding(10.dp), color = color, fontSize = 12.sp) }
 @Composable private fun Dot(color: Color, large: Boolean) { Canvas(Modifier.size(if(large) 20.dp else 9.dp)) { drawCircle(color) } }
 @Composable private fun Divider() { HorizontalDivider(thickness = .5.dp, color = Border) }
 
-@Composable private fun Segment(text: String, selected: Boolean, modifier: Modifier, action: () -> Unit) { Box(modifier.height(34.dp).clip(RoundedCornerShape(5.dp)).background(if(selected) ControlActive else Color.Transparent).clickable(onClick = action), contentAlignment = Alignment.Center) { Text(text, color = if(selected) TextStrong else Muted, fontSize = 12.sp, fontWeight = if(selected) FontWeight.Medium else FontWeight.Normal) } }
+@Composable private fun Segment(text: String, selected: Boolean, modifier: Modifier, action: () -> Unit) { Box(modifier.height(34.dp).clip(Shape5).background(if(selected) ControlActive else Color.Transparent).clickable(onClick = action), contentAlignment = Alignment.Center) { Text(text, color = if(selected) TextStrong else Muted, fontSize = 12.sp, fontWeight = if(selected) FontWeight.Medium else FontWeight.Normal) } }
 @Composable private fun Tab(text: String, icon: Icon, selected: Boolean, color: Color, action: () -> Unit) { Box(Modifier.widthIn(min = 132.dp).fillMaxHeight().testTag("tab-$text").clickable(onClick = action).background(if(selected) Bg else Chrome)) { Row(Modifier.fillMaxHeight().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) { DbIcon(icon, if(selected) color else Faint); Spacer(Modifier.width(7.dp)); Text(text, color = if(selected) TextStrong else Muted, fontSize = 12.sp, maxLines = 1) }; if(selected) Box(Modifier.matchParentSize().padding(bottom = 36.dp).background(color)) } }
-@Composable private fun SourceRow(text: String, icon: Icon, selected: Boolean, color: Color, enabled: Boolean = true, action: () -> Unit) { Row(Modifier.fillMaxWidth().heightIn(min = 38.dp).padding(horizontal = 7.dp).clip(RoundedCornerShape(6.dp)).background(if(selected) color.copy(alpha = .18f) else Color.Transparent).clickable(enabled, onClick = action).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) { DbIcon(icon, if(selected) color else Faint); Spacer(Modifier.width(8.dp)); Text(text, color = if(selected) TextStrong else Secondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) } }
+@Composable private fun SourceRow(text: String, icon: Icon, selected: Boolean, color: Color, enabled: Boolean = true, action: () -> Unit) { Row(Modifier.fillMaxWidth().heightIn(min = 38.dp).padding(horizontal = 7.dp).clip(Shape6).background(if(selected) color.copy(alpha = .18f) else Color.Transparent).clickable(enabled, onClick = action).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) { DbIcon(icon, if(selected) color else Faint); Spacer(Modifier.width(8.dp)); Text(text, color = if(selected) TextStrong else Secondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) } }
 @Composable private fun StatusFooter(left: String, right: String?) { Row(Modifier.fillMaxWidth().height(28.dp).background(Chrome).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) { Text(left, color = Faint, fontSize = 11.sp); Spacer(Modifier.weight(1f)); right?.let { Text(it, color = Muted, fontSize = 11.sp) } } }
 
-@Composable private fun PrimaryButton(text: String, icon: Icon? = null, modifier: Modifier = Modifier, enabled: Boolean = true, action: () -> Unit) { Button(action, modifier.heightIn(min = 40.dp), enabled, shape = RoundedCornerShape(6.dp), colors = ButtonDefaults.buttonColors(AccentStrong, Color.White, Control, Faint), contentPadding = PaddingValues(horizontal = 13.dp, vertical = 7.dp)) { if(icon != null) { DbIcon(icon, Color.White); Spacer(Modifier.width(6.dp)) }; Text(text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) } }
-@Composable private fun SecondaryButton(text: String, icon: Icon? = null, modifier: Modifier = Modifier, enabled: Boolean = true, trailingIcon: Icon? = null, action: () -> Unit) { Button(action, modifier.heightIn(min = 40.dp), enabled, shape = RoundedCornerShape(6.dp), colors = ButtonDefaults.buttonColors(Control, Text, Control, Faint), border = BorderStroke(1.dp, BorderStrong), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp)) { if(icon != null) { DbIcon(icon, if(enabled) Secondary else Faint); Spacer(Modifier.width(6.dp)) }; Text(text, fontSize = 12.sp); if(trailingIcon != null) { Spacer(Modifier.width(6.dp)); DbIcon(trailingIcon, if(enabled) Secondary else Faint) } } }
-@Composable private fun SmallButton(text: String, danger: Boolean = false, enabled: Boolean = true, modifier: Modifier = Modifier, icon: Icon? = null, action: () -> Unit) { TextButton(action, modifier.heightIn(min = 40.dp), enabled, shape = RoundedCornerShape(5.dp), contentPadding = PaddingValues(horizontal = 9.dp, vertical = 5.dp), colors = ButtonDefaults.textButtonColors(contentColor = if(danger) Danger else Secondary, disabledContentColor = Faint)) { if(icon != null) { DbIcon(icon, if(enabled) Secondary else Faint); Spacer(Modifier.width(6.dp)) }; Text(text, fontSize = 12.sp) } }
+@Composable private fun PrimaryButton(text: String, icon: Icon? = null, modifier: Modifier = Modifier, enabled: Boolean = true, action: () -> Unit) { Button(action, modifier.heightIn(min = 40.dp), enabled, shape = Shape6, colors = ButtonDefaults.buttonColors(AccentStrong, Color.White, Control, Faint), contentPadding = PrimaryButtonPadding) { if(icon != null) { DbIcon(icon, Color.White); Spacer(Modifier.width(6.dp)) }; Text(text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) } }
+@Composable private fun SecondaryButton(text: String, icon: Icon? = null, modifier: Modifier = Modifier, enabled: Boolean = true, trailingIcon: Icon? = null, action: () -> Unit) { Button(action, modifier.heightIn(min = 40.dp), enabled, shape = Shape6, colors = ButtonDefaults.buttonColors(Control, Text, Control, Faint), border = SecondaryBorder, contentPadding = SecondaryButtonPadding) { if(icon != null) { DbIcon(icon, if(enabled) Secondary else Faint); Spacer(Modifier.width(6.dp)) }; Text(text, fontSize = 12.sp); if(trailingIcon != null) { Spacer(Modifier.width(6.dp)); DbIcon(trailingIcon, if(enabled) Secondary else Faint) } } }
+@Composable private fun SmallButton(text: String, danger: Boolean = false, enabled: Boolean = true, modifier: Modifier = Modifier, icon: Icon? = null, action: () -> Unit) { TextButton(action, modifier.heightIn(min = 40.dp), enabled, shape = Shape5, contentPadding = SmallButtonPadding, colors = ButtonDefaults.textButtonColors(contentColor = if(danger) Danger else Secondary, disabledContentColor = Faint)) { if(icon != null) { DbIcon(icon, if(enabled) Secondary else Faint); Spacer(Modifier.width(6.dp)) }; Text(text, fontSize = 12.sp) } }
 
 private enum class Icon { Database, Table, Folder, Query, Refresh, Play, Plus, Link, Close, Sidebar, ChevronDown, ChevronRight }
 private val IconStroke = Stroke(1.5f, cap = StrokeCap.Round)

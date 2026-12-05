@@ -7,24 +7,29 @@ rust-version.workspace = true
 publish = false
 description = "Signed self-updates for the native DBM preview apps."
 
+[features]
+# Release-only patch generation (used by tools/dbm-delta and tests).
+generate = ["dep:bzip2", "dep:qbsdiff", "lzma-rust2/encoder"]
+
 [dependencies]
 base64 = "0.22"
 minisign-verify = "0.2"
 # Patch updates (src/patch.rs): bsdiff, whose bzip2 streams are recompressed
 # with xz, and SHA-256 hashes of every file.
-bzip2 = "0.6"
-lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "encoder", "optimization", "xz"] }
-qbsdiff = "1.4"
+bzip2 = { version = "0.6", optional = true }
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "optimization", "xz"] }
+qbsdiff = { version = "1.4", optional = true }
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = "2"
+ureq = { version = "2", default-features = false, features = ["native-tls", "gzip"] }
 
 # Rebuilt AppImages: reading the installed image's squashfs and writing a new one.
 [target.'cfg(target_os = "linux")'.dependencies]
 backhand = { version = "0.25", default-features = false, features = ["zstd"] }
 
 [dev-dependencies]
+dbm-update = { path = ".", features = ["generate"] }
 minisign = "0.7"
 
 [lints.rust]

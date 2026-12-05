@@ -40,12 +40,13 @@ for arch in "${arches[@]}"; do
     echo "$dylib: LINKEDIT string pool offset '${stroff}' is not 8-byte aligned." >&2
     exit 1
   fi
-  xcrun swiftc -swift-version 5 -O -framework AppKit -target "$arch-apple-macosx13.0" \
+  xcrun swiftc -swift-version 5 -O -whole-module-optimization -framework AppKit -target "$arch-apple-macosx13.0" \
     -import-objc-header "$root/apps/native/bridge/include/dbm_bridge.h" \
     -L "$dylib_dir" -ldbm_native_bridge \
     -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
     "$root"/apps/native/macos/Sources/*.swift \
     -o "$dylib_dir/dbm"
+  xcrun strip -x "$dylib_dir/dbm"
   dylibs+=("$dylib")
   executables+=("$dylib_dir/dbm")
 done

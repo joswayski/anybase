@@ -515,25 +515,36 @@ fn schema_branch(
     // column, a 15 px icon, then 12.5 px text.
     let x0 = 8.0 + depth as f32 * 14.0;
     let rect = ui.allocate_row(26.0);
-    let key = format!(
-        "{depth}/{}/{}/{}",
-        node.kind,
-        node.schema.as_deref().unwrap_or(""),
-        node.name
-    );
-    let is_open = leaf.is_none()
-        && (force_open || ((depth < 1) != toggled.contains(&(profile, key.clone()))));
+    let key = leaf.is_none().then(|| {
+        format!(
+            "{depth}/{}/{}/{}",
+            node.kind,
+            node.schema.as_deref().unwrap_or(""),
+            node.name
+        )
+    });
+    let is_open = key.as_ref().is_some_and(|key| {
+        force_open || ((depth < 1) != toggled.contains(&(profile, key.clone())))
+    });
     // Large schemas have thousands of rows; only draw the visible ones.
     if rect.intersects(ui.clip_rect()) {
-        let id = ui.make_id(("schema-node", &key));
+        let id = ui.make_id((
+            "schema-node",
+            depth,
+            &node.kind,
+            node.schema.as_deref().unwrap_or(""),
+            &node.name,
+        ));
         let response = ui.interact(rect, id, Sense::CLICK);
         let is_selected =
             leaf.is_some_and(|(s, t)| selected.is_some_and(|(ss, tt)| ss == s && tt == t));
-        let mut a = Node::new(id.0, Role::TreeItem, &node.name, rect);
-        a.focusable = true;
-        a.selected = leaf.map(|_| is_selected);
-        a.expanded = leaf.is_none().then_some(is_open);
-        ui.a11y(a);
+        ui.a11y_with(|| {
+            let mut a = Node::new(id.0, Role::TreeItem, &node.name, rect);
+            a.focusable = true;
+            a.selected = leaf.map(|_| is_selected);
+            a.expanded = leaf.is_none().then_some(is_open);
+            a
+        });
         let glyph = match (leaf.is_some(), node.kind.as_str()) {
             (false, _) => Icon::Folder,
             (true, "key") => Icon::Key,
@@ -597,13 +608,15 @@ fn schema_branch(
             )
             .1
         };
-        if elided {
+        if elided && response.hovered {
             let _ = response.clone().on_hover_text(node.name.clone());
         }
         if response.clicked {
             if let Some((schema, table)) = leaf {
                 *open = Some((schema.clone(), table.clone()));
-            } else if !toggled.remove(&(profile, key.clone())) {
+            } else if let Some(key) = key
+                && !toggled.remove(&(profile, key.clone()))
+            {
                 toggled.insert((profile, key));
             }
         }

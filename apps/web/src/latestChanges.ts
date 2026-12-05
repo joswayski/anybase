@@ -33,8 +33,14 @@ const XML_ENTITIES: Record<string, string> = {
 
 function decodeXml(text: string): string {
   return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/giu, (entity, name: string) => {
-    if (name.startsWith("#x") || name.startsWith("#X")) return String.fromCodePoint(Number.parseInt(name.slice(2), 16));
-    if (name.startsWith("#")) return String.fromCodePoint(Number.parseInt(name.slice(1), 10));
+    if (name.startsWith("#x") || name.startsWith("#X")) {
+      const cp = Number.parseInt(name.slice(2), 16);
+      return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : entity;
+    }
+    if (name.startsWith("#")) {
+      const cp = Number.parseInt(name.slice(1), 10);
+      return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : entity;
+    }
     return XML_ENTITIES[name.toLowerCase()] ?? entity;
   });
 }
@@ -117,7 +123,7 @@ const DIVISIONS = [
 export function formatRelativeTime(date: string, now: number): string {
   let duration = (new Date(date).getTime() - now) / 1_000;
   for (const division of DIVISIONS) {
-    if (Math.abs(duration) < division.amount) {
+    if (Math.round(Math.abs(duration)) < division.amount) {
       return relativeTimeFormatter.format(Math.round(duration), division.unit);
     }
     duration /= division.amount;

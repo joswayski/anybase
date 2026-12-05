@@ -86,7 +86,7 @@ pub struct TableView {
     column_numeric: RefCell<Vec<bool>>,
     column_key: RefCell<String>,
     headers_key: RefCell<String>,
-    page_key: Cell<usize>,
+    page_key: Cell<u64>,
     /// The table's `scroll_top` count this grid last scrolled up for.
     scroll_top: Cell<u64>,
     parked: Parked,
@@ -1226,7 +1226,7 @@ impl TableView {
             *self.column_key.borrow_mut() = column_key;
             self.build_columns(app, page);
         }
-        let page_key = std::sync::Arc::as_ptr(page) as usize;
+        let page_key = table.page_id;
         if self.page_key.get() != page_key {
             self.page_key.set(page_key);
             fill(&self.store, page.rows.len());
@@ -1243,7 +1243,7 @@ impl TableView {
             return;
         }
         self.show("grid");
-        // Headers: sort indicator, key glyph, collapsed columns.
+        // Headers: key glyph, collapsed columns.
         let order = table.effective_order();
         let headers_key = format!(
             "{}|{}|{:?}",
@@ -1281,27 +1281,43 @@ impl TableView {
                     column.set_fixed_width(default_column_width(&meta.data_type));
                 }
                 column.set_resizable(!collapsed);
-                if order.as_ref().is_some_and(|o| o.column == meta.name) {
-                    let sort = if order.as_ref().is_some_and(|o| o.descending) {
-                        gtk::SortType::Descending
-                    } else {
-                        gtk::SortType::Ascending
-                    };
-                    let sorter = self.view.sorter().and_downcast::<gtk::ColumnViewSorter>();
-                    let current = sorter
-                        .as_ref()
-                        .and_then(|s| s.primary_sort_column())
-                        .is_some_and(|c| c == *column)
-                        && sorter.as_ref().map(|s| s.primary_sort_order()) == Some(sort);
-                    if !current {
-                        // Clearing first hides the arrow on a header whose click
-                        // was refused; setting a column only updates that column.
-                        self.view.sort_by_column(None, gtk::SortType::Ascending);
-                        self.view.sort_by_column(Some(column), sort);
-                    }
-                }
             }
             decorate_headers(&self.view, &headers);
+        }
+        // Sort indicator: keep ColumnViewSorter in sync even when headers_key
+        // did not change (e.g. a header click refused due to pending edits).
+        let sorter = self.view.sorter().and_downcast::<gtk::ColumnViewSorter>();
+        if let Some(order) = &order {
+            if let Some((column, _)) = self
+                .columns
+                .borrow()
+                .iter()
+                .zip(&page.metadata.columns)
+                .find(|(_, meta)| meta.name == order.column)
+            {
+                let sort = if order.descending {
+                    gtk::SortType::Descending
+                } else {
+                    gtk::SortType::Ascending
+                };
+                let current = sorter
+                    .as_ref()
+                    .and_then(|s| s.primary_sort_column())
+                    .is_some_and(|c| c == *column)
+                    && sorter.as_ref().map(|s| s.primary_sort_order()) == Some(sort);
+                if !current {
+                    // Clearing first hides the arrow on a header whose click
+                    // was refused; setting a column only updates that column.
+                    self.view.sort_by_column(None, gtk::SortType::Ascending);
+                    self.view.sort_by_column(Some(column), sort);
+                }
+            }
+        } else if sorter
+            .as_ref()
+            .and_then(|s| s.primary_sort_column())
+            .is_some()
+        {
+            self.view.sort_by_column(None, gtk::SortType::Ascending);
         }
         // Selection.
         if selected_rows(&self.selection) != table.selected {
@@ -1412,13 +1428,34 @@ impl TableView {
                 }
             });
             let cells = self.cells.clone();
+            let handle = app.clone();
+            let tab = self.tab_id;
             factory.connect_unbind(move |_, item| {
                 let item = item.downcast_ref::<gtk::ListItem>().expect("list item");
                 if let Some(cell) = item
                     .child()
                     .and_then(|root| cells.borrow().get(&root).cloned())
                 {
-                    cell.pos.set(None);
+                    let prev_pos = cell.pos.replace(None);
+                    if cell.editing.replace(false)
+                        && let Some(entry) = cell.entry.borrow_mut().take()
+                    {
+                        let text = entry.text().to_string();
+                        cell.root.remove(&entry);
+                        cell.label.set_visible(true);
+                        if let Some((row, column)) = prev_pos {
+                            let handle = handle.clone();
+                            glib::idle_add_local_once(move || {
+                                handle.update(|state| {
+                                    if state.tables.get(&tab).and_then(|t| t.editing)
+                                        == Some((row, column))
+                                    {
+                                        commit_edit(state, tab, row, column, &text);
+                                    }
+                                });
+                            });
+                        }
+                    }
                 }
             });
             let column = gtk::ColumnViewColumn::new(Some(&meta.name), Some(factory));
@@ -1621,7 +1658,7 @@ impl TableView {
         let edited = single.is_some_and(|i| table.pending.contains_key(&i));
         let key = format!(
             "{}|{single:?}|{deleted}|{edited}|{read_only}|{}|{interactive}",
-            std::sync::Arc::as_ptr(page) as usize,
+            table.page_id,
             table.selected.len()
         );
         if *self.inspector_key.borrow() == key {
@@ -2389,12 +2426,11 @@ fn begin_edit(state: &mut State, tab: u64, row: usize, column: usize) {
         return;
     }
     table.selected = BTreeSet::from([row]);
-    let value = table
+    let too_large = table
         .values(row)
         .and_then(|v| v.get(column))
-        .cloned()
-        .unwrap_or(Value::Null);
-    if let Some(size) = large_value_size(&value) {
+        .and_then(large_value_size);
+    if let Some(size) = too_large {
         table.message = Some(crate::state::Message::error(
             format!("This {size} value is too large to edit in the grid; update it with a query."),
             now,

@@ -16,7 +16,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     var profiles: [Profile] = []
     var workspaces: [String: Workspace] = [:]
-    var schemas: [String: [SchemaNode]] = [:]
+    var schemas: [String: [SchemaNode]] = [:] { didSet { schemaRevision &+= 1 } }
+    private(set) var schemaRevision: UInt64 = 0
     var schemaFilters: [String: String] = [:]
     var collapsedProfiles = Set<String>()
     var connecting = Set<String>()
@@ -751,7 +752,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             switch result {
             case .success(let value):
                 tab.lastExecuted = sql
-                tab.embedded = Helpers.resolveFullTableSelect(sql, tree: self.schemas[tab.profileID] ?? [])
+                if self.engine(of: tab) != .redis, sql.localizedCaseInsensitiveContains("select") {
+                    tab.embedded = Helpers.resolveFullTableSelect(sql, tree: self.schemas[tab.profileID] ?? [])
+                } else {
+                    tab.embedded = nil
+                }
                 let page = self.restoringPages.removeValue(forKey: tab.id)
                 tab.tableState = tab.embedded == nil ? nil : self.restoredTable(tab, page)
                 tab.result = dictionary(value)

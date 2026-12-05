@@ -38,6 +38,16 @@ struct Workspace {
     filter_timer: RefCell<Option<gtk::glib::SourceId>>,
     tree: gtk::Box,
     tree_signature: RefCell<String>,
+    leaf_rows: RefCell<HashMap<String, gtk::Button>>,
+    selected_row: RefCell<Option<(String, String)>>,
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        if let Some(timer) = self.filter_timer.borrow_mut().take() {
+            timer.remove();
+        }
+    }
 }
 
 impl Sidebar {
@@ -299,6 +309,8 @@ impl Workspace {
             filter_timer: RefCell::new(None),
             tree,
             tree_signature: RefCell::new("unset".into()),
+            leaf_rows: RefCell::new(HashMap::new()),
+            selected_row: RefCell::new(None),
         });
         let handle = app.clone();
         let weak = Rc::downgrade(&workspace);
@@ -443,50 +455,69 @@ fn refresh_workspace(app: &App, state: &State, id: Uuid, workspace: &Workspace) 
         .map(|(_, path)| path)
         .collect();
     let signature = format!(
-        "{:p}|{query}|{selected:?}|{toggled:?}|{}",
-        tree.map_or(std::ptr::null(), |t| t.as_ptr()),
-        state.profile_color(id),
+        "{}|{}|{query}|{toggled:?}",
+        state.schema_revision,
+        tree.is_some(),
     );
-    if *workspace.tree_signature.borrow() == signature {
-        return;
+    if *workspace.tree_signature.borrow() != signature {
+        *workspace.tree_signature.borrow_mut() = signature;
+        workspace.selected_row.borrow_mut().take();
+        let mut leaf_rows = workspace.leaf_rows.borrow_mut();
+        leaf_rows.clear();
+        ui::clear(&workspace.tree);
+        if let Some(all) = tree {
+            let filtering = !query.trim().is_empty();
+            let filtered;
+            let nodes = if filtering {
+                filtered = filter_schema_nodes(all, &query);
+                filtered.as_slice()
+            } else {
+                all.as_slice()
+            };
+            for node in nodes {
+                branch(
+                    app,
+                    state,
+                    &workspace.tree,
+                    &mut leaf_rows,
+                    id,
+                    node,
+                    0,
+                    "",
+                    filtering,
+                );
+            }
+            if filtering && nodes.is_empty() {
+                let empty = ui::label(&format!("No matches for “{}”.", query.trim()), &["muted"]);
+                empty.set_wrap(true);
+                workspace.tree.append(&empty);
+            }
+        } else {
+            let loading = ui::hbox(6);
+            let spinner = gtk::Spinner::new();
+            spinner.set_spinning(true);
+            loading.append(&spinner);
+            loading.append(&ui::label("Loading…", &["muted"]));
+            workspace.tree.append(&loading);
+        }
     }
-    *workspace.tree_signature.borrow_mut() = signature;
-    ui::clear(&workspace.tree);
-    let Some(all) = tree else {
-        let loading = ui::hbox(6);
-        let spinner = gtk::Spinner::new();
-        spinner.set_spinning(true);
-        loading.append(&spinner);
-        loading.append(&ui::label("Loading…", &["muted"]));
-        workspace.tree.append(&loading);
-        return;
-    };
-    let filtering = !query.trim().is_empty();
-    let filtered;
-    let nodes = if filtering {
-        filtered = filter_schema_nodes(all, &query);
-        filtered.as_slice()
-    } else {
-        all.as_slice()
-    };
     let color = state.profile_color(id);
-    for node in nodes {
-        branch(
-            app,
-            state,
-            &workspace.tree,
-            id,
-            node,
-            0,
-            "",
-            filtering,
-            (&selected, color),
-        );
-    }
-    if filtering && nodes.is_empty() {
-        let empty = ui::label(&format!("No matches for “{}”.", query.trim()), &["muted"]);
-        empty.set_wrap(true);
-        workspace.tree.append(&empty);
+    let next_selected = selected.map(|key| (key, color.to_owned()));
+    if *workspace.selected_row.borrow() != next_selected {
+        let rows = workspace.leaf_rows.borrow();
+        if let Some((prev_key, prev_color)) = workspace.selected_row.borrow().as_ref()
+            && let Some(btn) = rows.get(prev_key)
+        {
+            btn.remove_css_class("selected");
+            btn.remove_css_class(&ui::color_class(prev_color));
+        }
+        if let Some((next_key, next_color)) = next_selected.as_ref()
+            && let Some(btn) = rows.get(next_key)
+        {
+            btn.add_css_class("selected");
+            btn.add_css_class(&ui::color_class(next_color));
+        }
+        *workspace.selected_row.borrow_mut() = next_selected;
     }
 }
 
@@ -495,26 +526,19 @@ fn branch(
     app: &App,
     state: &State,
     tree: &gtk::Box,
+    leaf_rows: &mut HashMap<String, gtk::Button>,
     profile: Uuid,
     node: &SchemaNode,
     depth: i32,
     parent_path: &str,
     force_open: bool,
-    (selected, color): (&Option<String>, &str),
 ) {
     let leaf = node.schema.as_ref().zip(node.table.as_ref());
     let path = format!("{parent_path}/{}:{}", node.kind, node.name);
     let open = leaf.is_none()
         && (force_open || (depth < 1) != state.toggled_nodes.contains(&(profile, path.clone())));
-    let is_selected = leaf.is_some_and(|(schema, table)| {
-        selected.as_deref() == Some(format!("{schema}.{table}").as_str())
-    });
     let row = gtk::Button::new();
     row.add_css_class("schema-row");
-    if is_selected {
-        row.add_css_class("selected");
-        row.add_css_class(&ui::color_class(color));
-    }
     let content = ui::hbox(0);
     let glyph = match (leaf.is_some(), node.kind.as_str()) {
         (false, _) => Icon::Folder,
@@ -557,6 +581,7 @@ fn branch(
     let handle = app.clone();
     match leaf {
         Some((schema, table)) => {
+            leaf_rows.insert(format!("{schema}.{table}"), row.clone());
             let (schema, table) = (schema.clone(), table.clone());
             row.connect_clicked(move |_| {
                 let (schema, table) = (schema.clone(), table.clone());
@@ -582,12 +607,12 @@ fn branch(
                 app,
                 state,
                 tree,
+                leaf_rows,
                 profile,
                 child,
                 depth + 1,
                 &path,
                 force_open,
-                (selected, color),
             );
         }
     }

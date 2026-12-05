@@ -6,7 +6,7 @@ class RowControl: NSView {
     var onDoubleClick: (() -> Void)?
     var onMiddleClick: (() -> Void)?
     var hovering = false { didSet { if hovering != oldValue { hoverChanged() } } }
-    var selected = false { didSet { needsDisplay = true } }
+    var selected = false { didSet { if selected != oldValue { needsDisplay = true } } }
 
     /// Subclasses show or hide hover-only controls here.
     func hoverChanged() {}
@@ -83,7 +83,7 @@ final class ConnectionRow: RowControl {
 final class TreeRow: RowControl {
     let node: SchemaNode
     let depth: Int
-    var open = false { didSet { needsDisplay = true } }
+    var open = false { didSet { if open != oldValue { needsDisplay = true } } }
     var color = Graphite.accent
 
     init(node: SchemaNode, depth: Int) {
@@ -226,10 +226,57 @@ final class SidebarView: PanelView {
         UserDefaults.standard.set(Double(widthConstraint.constant), forKey: "dbm.sidebarWidth")
     }
 
+    private var sidebarSignature = ""
+    private var leafRows: [String: TreeRow] = [:]
+    private var selectedLeafKey: String?
+    private var treeProfileID: String?
+
+    private func computeSidebarSignature() -> String {
+        var parts: [String] = ["rev:\(app.schemaRevision)"]
+        for profile in app.profiles {
+            let id = profile.id
+            let ws = app.workspaces[id]
+            let active = app.activeProfileID == id
+            let expanded = active && ws != nil && !app.collapsedProfiles.contains(id)
+            let connecting = app.connecting.contains(id)
+            let refreshing = app.refreshingSchema.contains(id)
+            let db = ws?.profile.database ?? ""
+            let dbs = ws?.databases.joined(separator: ",") ?? ""
+            let filter = expanded ? (app.schemaFilters[id] ?? "") : ""
+            parts.append("\(id)|\(profile.name)|\(profile.subtitle)|\(profile.colorHex)|\(profile.readOnly)|\(ws != nil)|\(active)|\(expanded)|\(connecting)|\(refreshing)|\(db)|\(dbs)|\(filter)")
+        }
+        return parts.joined(separator: ";")
+    }
+
+    private func updateTreeSelection() {
+        let nextKey: String?
+        if let profileID = treeProfileID,
+           let tab = app.activeTab,
+           tab.profileID == profileID,
+           let target = tab.target {
+            nextKey = "\(target.schema).\(target.table)"
+        } else {
+            nextKey = nil
+        }
+        guard nextKey != selectedLeafKey else { return }
+        if let prev = selectedLeafKey { leafRows[prev]?.selected = false }
+        if let next = nextKey { leafRows[next]?.selected = true }
+        selectedLeafKey = nextKey
+    }
+
     func reload() {
+        let signature = computeSidebarSignature()
+        if signature == sidebarSignature {
+            updateTreeSelection()
+            return
+        }
+        sidebarSignature = signature
         let focusedFilter = filterField?.currentEditor() != nil ? filterProfile : nil
         list.arrangedSubviews.forEach { $0.removeFromSuperview() }
         filterField = nil
+        leafRows.removeAll(keepingCapacity: true)
+        selectedLeafKey = nil
+        treeProfileID = nil
         if app.profiles.isEmpty {
             list.addArrangedSubview(label("No saved connections.", font: Graphite.ui(13), color: Graphite.muted))
         }
@@ -309,12 +356,14 @@ final class SidebarView: PanelView {
         filter.onChange = { [weak self, weak app] text in
             app?.schemaFilters[id] = text
             self?.reloadTree(profile: profile)
+            if let self { self.sidebarSignature = self.computeSidebarSignature() }
         }
         filter.behavior.keepsFocusOnCancel = true
         filter.onCancel = { [weak self, weak app, weak filter] in
             app?.schemaFilters[id] = ""
             filter?.stringValue = ""
             self?.reloadTree(profile: profile)
+            if let self { self.sidebarSignature = self.computeSidebarSignature() }
         }
         filterField = filter
         filterProfile = id
@@ -356,6 +405,9 @@ final class SidebarView: PanelView {
 
     private func reloadTree(profile: Profile) {
         tree.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        leafRows.removeAll(keepingCapacity: true)
+        selectedLeafKey = nil
+        treeProfileID = profile.id
         guard let nodes = app.schemas[profile.id] else {
             let spinner = NSProgressIndicator()
             spinner.style = .spinning
@@ -372,7 +424,11 @@ final class SidebarView: PanelView {
             let row = TreeRow(node: node, depth: depth)
             row.color = profile.color
             if node.isLeaf {
-                row.selected = selected?.schema == node.schema && selected?.table == node.table
+                let leafKey = "\(node.schema ?? "").\(node.table ?? "")"
+                leafRows[leafKey] = row
+                let isSelected = selected?.schema == node.schema && selected?.table == node.table
+                row.selected = isSelected
+                if isSelected { selectedLeafKey = leafKey }
                 row.onClick = { [weak app] in app?.openTable(profile.id, schema: node.schema ?? "", table: node.table ?? "") }
             } else {
                 let open = !query.trimmingCharacters(in: .whitespaces).isEmpty || openNodes.contains(key) || (depth == 0 && !closedNodes.contains(key))
@@ -618,13 +674,10 @@ final class TabButton: RowControl {
             NSColor(white: 1, alpha: 0.04).setFill()
             shape.fill()
         }
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byTruncatingTail
         if tab.collapsed {
             Icon.expand.draw(in: NSRect(x: 18, y: 5, width: 12, height: 12), color: hovering ? Graphite.text : Graphite.faint)
-            paragraph.alignment = .center
             NSAttributedString(string: tab.title, attributes: [
-                .font: Graphite.ui(9.5, .medium), .foregroundColor: Graphite.faint, .paragraphStyle: paragraph,
+                .font: Graphite.ui(9.5, .medium), .foregroundColor: Graphite.faint, .paragraphStyle: Graphite.truncateCenter,
             ]).draw(with: NSRect(x: 4, y: 18, width: bounds.width - 24, height: 12), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
             return
         }
@@ -633,7 +686,7 @@ final class TabButton: RowControl {
         guard renameField == nil else { return }
         NSAttributedString(string: tab.title, attributes: [
             .font: Graphite.ui(12.5, selected ? .medium : .regular),
-            .foregroundColor: selected ? Graphite.textStrong : Graphite.muted, .paragraphStyle: paragraph,
+            .foregroundColor: selected ? Graphite.textStrong : Graphite.muted, .paragraphStyle: Graphite.truncateLeft,
         ]).draw(with: NSRect(x: 32, y: 8.5, width: bounds.width - 38 - actionsWidth, height: 17), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
     }
 }
