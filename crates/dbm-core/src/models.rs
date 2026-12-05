@@ -116,28 +116,35 @@ pub fn escape_like(value: &str) -> String {
     escaped
 }
 
-/// The lowercased words of each statement in a PostgreSQL or MySQL script,
-/// for the read-only profile guard. Comments are dropped (MySQL `/*! ... */`
-/// executable comments are kept), quoted strings and identifiers become a
-/// placeholder, and `;` separates statements. A string literal that names a
-/// `*read_only` setting keeps its text so `set_config('...read_only', ...)` is
-/// still recognized. This is a guard rail, not a parser: where dialects are
-/// ambiguous, such as PostgreSQL dollar quotes, text stays visible, which can
-/// only make the guard stricter.
-pub(crate) fn sql_statement_words(engine: DatabaseEngine, sql: &str) -> Vec<Vec<String>> {
+/// Streams the lowercased words of each statement in a PostgreSQL or MySQL
+/// script without allocating `Vec<char>` or materializing every token.
+/// `on_word(word, starts_statement)` is called for each token and may return
+/// `true` to stop scanning early.
+fn scan_sql_words(engine: DatabaseEngine, sql: &str, mut on_word: impl FnMut(&str, bool) -> bool) {
     let mysql = engine == DatabaseEngine::Mysql;
-    let chars = sql.chars().collect::<Vec<_>>();
-    let mut statements = Vec::new();
-    let mut words = Vec::new();
+    let bytes = sql.as_bytes();
+    let mut index = 0usize;
+    let mut starts_statement = true;
     let mut word = String::new();
-    let mut index = 0;
-    while index < chars.len() {
-        let character = chars[index];
-        let next = chars.get(index + 1).copied();
+    let mut string_buf = String::new();
+
+    let next_char = |at: usize| -> Option<(char, usize)> {
+        sql.get(at..)?.chars().next().map(|ch| (ch, ch.len_utf8()))
+    };
+
+    while index < bytes.len() {
+        let Some((character, char_len)) = next_char(index) else {
+            break;
+        };
+        let next = next_char(index + char_len).map(|(c, _)| c);
         if character.is_alphanumeric() || character == '_' || (character == '$' && !word.is_empty())
         {
-            word.extend(character.to_lowercase());
-            index += 1;
+            if character.is_ascii() {
+                word.push(character.to_ascii_lowercase());
+            } else {
+                word.extend(character.to_lowercase());
+            }
+            index += char_len;
             continue;
         }
         let escape_string = !mysql && character == '\'' && word == "e";
@@ -145,54 +152,58 @@ pub(crate) fn sql_statement_words(engine: DatabaseEngine, sql: &str) -> Vec<Vec<
             word.clear();
         }
         if !word.is_empty() {
-            words.push(std::mem::take(&mut word));
+            let stop = on_word(&word, starts_statement);
+            word.clear();
+            starts_statement = false;
+            if stop {
+                return;
+            }
         }
         match character {
             ';' => {
-                if !words.is_empty() {
-                    statements.push(std::mem::take(&mut words));
-                }
+                starts_statement = true;
                 index += 1;
             }
             '-' if next == Some('-')
                 && (!mysql
-                    || chars
-                        .get(index + 2)
-                        .is_none_or(|after| after.is_whitespace() || after.is_control())) =>
+                    || next_char(index + 2)
+                        .is_none_or(|(after, _)| after.is_whitespace() || after.is_control())) =>
             {
-                while index < chars.len() && chars[index] != '\n' {
+                index += 2;
+                while index < bytes.len() && bytes[index] != b'\n' {
                     index += 1;
                 }
             }
             '#' if mysql => {
-                while index < chars.len() && chars[index] != '\n' {
+                index += 1;
+                while index < bytes.len() && bytes[index] != b'\n' {
                     index += 1;
                 }
             }
             '/' if next == Some('*') => {
-                let executable = mysql
-                    && (chars.get(index + 2) == Some(&'!')
-                        || (chars.get(index + 2) == Some(&'M')
-                            && chars.get(index + 3) == Some(&'!')));
+                let b2 = bytes.get(index + 2).copied();
+                let b3 = bytes.get(index + 3).copied();
+                let executable =
+                    mysql && (b2 == Some(b'!') || (b2 == Some(b'M') && b3 == Some(b'!')));
                 if executable {
                     // MySQL and MariaDB run the text of `/*!50000 ... */`. Skip
                     // the marker and version; `*/` is then plain punctuation.
-                    index += if chars[index + 2] == 'M' { 4 } else { 3 };
-                    while chars.get(index).is_some_and(char::is_ascii_digit) {
+                    index += if b2 == Some(b'M') { 4 } else { 3 };
+                    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
                         index += 1;
                     }
                     continue;
                 }
                 // PostgreSQL block comments nest; MySQL's do not.
                 let mut depth = 0usize;
-                while index < chars.len() {
-                    if chars[index] == '/' && chars.get(index + 1) == Some(&'*') {
+                while index < bytes.len() {
+                    if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
                         depth += 1;
                         index += 2;
                         if mysql {
                             depth = 1;
                         }
-                    } else if chars[index] == '*' && chars.get(index + 1) == Some(&'/') {
+                    } else if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
                         depth -= 1;
                         index += 2;
                         if depth == 0 {
@@ -206,59 +217,149 @@ pub(crate) fn sql_statement_words(engine: DatabaseEngine, sql: &str) -> Vec<Vec<
             '\'' | '"' | '`' => {
                 let quote = character;
                 let backslash_escapes = escape_string || (mysql && quote != '`');
-                let mut text = String::new();
+                let is_string = quote == '\'' || (mysql && quote == '"');
+                string_buf.clear();
                 index += 1;
-                while index < chars.len() {
-                    let current = chars[index];
+                while index < bytes.len() {
+                    let Some((current, len)) = next_char(index) else {
+                        break;
+                    };
                     if backslash_escapes && current == '\\' {
-                        text.extend(chars.get(index + 1));
-                        index += 2;
+                        index += 1;
+                        if let Some((escaped, elen)) = next_char(index) {
+                            if is_string {
+                                string_buf.push(escaped);
+                            }
+                            index += elen;
+                        }
                     } else if current == quote {
-                        if chars.get(index + 1) == Some(&quote) {
-                            text.push(quote);
+                        if bytes.get(index + 1) == Some(&(quote as u8)) {
+                            if is_string {
+                                string_buf.push(quote);
+                            }
                             index += 2;
                         } else {
                             index += 1;
                             break;
                         }
                     } else {
-                        text.push(current);
-                        index += 1;
+                        if is_string {
+                            string_buf.push(current);
+                        }
+                        index += len;
                     }
                 }
-                let text = text.trim().to_lowercase();
-                let is_string = quote == '\'' || (mysql && quote == '"');
-                words.push(if is_string && text.ends_with("read_only") {
-                    text
+                let emitted_read_only = is_string && {
+                    let trimmed = string_buf.trim().as_bytes();
+                    trimmed.len() >= b"read_only".len()
+                        && trimmed[trimmed.len() - b"read_only".len()..]
+                            .eq_ignore_ascii_case(b"read_only")
+                };
+                let stop = if emitted_read_only {
+                    let lowered = string_buf.trim().to_lowercase();
+                    on_word(&lowered, starts_statement)
                 } else {
-                    quote.to_string()
-                });
+                    let mut q = [0u8; 4];
+                    on_word(quote.encode_utf8(&mut q), starts_statement)
+                };
+                starts_statement = false;
+                if stop {
+                    return;
+                }
             }
             '$' if !mysql && next.is_none_or(|next| !next.is_ascii_digit()) => {
                 // A PostgreSQL dollar-quote delimiter such as `$$` or `$body$`.
                 // Its body stays visible so `DO` blocks are checked too.
                 let mut end = index + 1;
-                while chars
-                    .get(end)
-                    .is_some_and(|tag| tag.is_alphanumeric() || *tag == '_')
-                {
-                    end += 1;
+                while let Some((tag, tlen)) = next_char(end) {
+                    if tag.is_alphanumeric() || tag == '_' {
+                        end += tlen;
+                    } else {
+                        break;
+                    }
                 }
-                index = if chars.get(end) == Some(&'$') {
+                index = if bytes.get(end) == Some(&b'$') {
                     end + 1
                 } else {
                     index + 1
                 };
             }
-            _ => index += 1,
+            _ => index += char_len,
         }
     }
     if !word.is_empty() {
-        words.push(word);
+        let _ = on_word(&word, starts_statement);
     }
-    if !words.is_empty() {
-        statements.push(words);
-    }
+}
+
+/// Whether a read-only profile must refuse `sql`: any statement starts with a
+/// writing keyword or would switch the session back to read-write.
+pub(crate) fn is_mutating_sql(engine: DatabaseEngine, sql: &str) -> bool {
+    let mysql = engine == DatabaseEngine::Mysql;
+    let mut mutating = false;
+    let mut prev_read = false;
+    let mut prev_reset_or_discard = false;
+    let mut changes_setting = false;
+    let mut saw_read_only = false;
+
+    scan_sql_words(engine, sql, |word, starts_statement| {
+        if starts_statement {
+            prev_read = false;
+            prev_reset_or_discard = false;
+            changes_setting = false;
+            saw_read_only = false;
+            if matches!(
+                word,
+                "insert"
+                    | "update"
+                    | "delete"
+                    | "alter"
+                    | "drop"
+                    | "truncate"
+                    | "create"
+                    | "grant"
+                    | "revoke"
+            ) || (mysql && word == "replace")
+            {
+                mutating = true;
+                return true;
+            }
+        }
+        if (prev_read && word == "write") || (prev_reset_or_discard && word == "all") {
+            mutating = true;
+            return true;
+        }
+        if matches!(word, "set" | "reset" | "set_config") {
+            changes_setting = true;
+        }
+        if word.ends_with("read_only") {
+            saw_read_only = true;
+        }
+        if changes_setting && saw_read_only {
+            mutating = true;
+            return true;
+        }
+        prev_read = word == "read";
+        prev_reset_or_discard = matches!(word, "reset" | "discard");
+        false
+    });
+    mutating
+}
+
+/// The lowercased words of each statement in a PostgreSQL or MySQL script,
+/// for the read-only profile guard tests.
+#[cfg(test)]
+pub(crate) fn sql_statement_words(engine: DatabaseEngine, sql: &str) -> Vec<Vec<String>> {
+    let mut statements: Vec<Vec<String>> = Vec::new();
+    scan_sql_words(engine, sql, |word, starts_statement| {
+        if starts_statement || statements.is_empty() {
+            statements.push(Vec::new());
+        }
+        if let Some(current) = statements.last_mut() {
+            current.push(word.to_owned());
+        }
+        false
+    });
     statements
 }
 
@@ -267,6 +368,7 @@ pub(crate) fn sql_statement_words(engine: DatabaseEngine, sql: &str) -> Vec<Vec<
 /// `BEGIN READ WRITE`, `SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE`,
 /// `SET transaction_read_only = 0`, `RESET ALL`, `DISCARD ALL`, or
 /// `set_config('default_transaction_read_only', ...)`.
+#[cfg(test)]
 pub(crate) fn reenables_writes(words: &[String]) -> bool {
     let pair = |first: &str, second: &str| {
         words
@@ -396,7 +498,7 @@ pub enum FilterOperator {
     IsNotNull,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FilterCondition {
     pub column: String,
@@ -404,7 +506,7 @@ pub struct FilterCondition {
     pub value: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderSpec {
     pub column: String,

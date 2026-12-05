@@ -106,7 +106,13 @@ pub async fn export_table(
 ) -> Result<u64, String> {
     let export = |session: std::sync::Arc<crate::session::DbSession>| async move {
         progress(0);
-        let mut file = CsvExport::create(path, columns).map_err(AppError::Storage)?;
+        let create_path = path.to_path_buf();
+        let create_columns = columns.to_vec();
+        let mut file =
+            tokio::task::spawn_blocking(move || CsvExport::create(&create_path, &create_columns))
+                .await
+                .map_err(|e| AppError::Storage(e.to_string()))?
+                .map_err(AppError::Storage)?;
         let mut sink = |row: &[Value]| {
             file.write_row(row).map_err(AppError::Storage)?;
             // Report every 100 rows rather than on each one.
@@ -116,7 +122,11 @@ pub async fn export_table(
             Ok(())
         };
         session.export_rows(request, &mut sink).await?;
-        file.finish(path).map_err(AppError::Storage)
+        let finish_path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || file.finish(&finish_path))
+            .await
+            .map_err(|e| AppError::Storage(e.to_string()))?
+            .map_err(AppError::Storage)
     };
     state
         .with_session_retry(request.profile_id, export)
@@ -142,7 +152,12 @@ where
     Fut: Future<Output = Result<TablePage, E>>,
     E: std::fmt::Display,
 {
-    let mut file = CsvExport::create(path, columns)?;
+    let create_path = path.to_path_buf();
+    let create_columns = columns.to_vec();
+    let mut file =
+        tokio::task::spawn_blocking(move || CsvExport::create(&create_path, &create_columns))
+            .await
+            .map_err(|e| e.to_string())??;
     let mut offset = 0u32;
     loop {
         let page = load(TablePageRequest {
@@ -161,7 +176,10 @@ where
             break;
         }
     }
-    file.finish(path)
+    let finish_path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || file.finish(&finish_path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]

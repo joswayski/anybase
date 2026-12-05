@@ -230,6 +230,7 @@ final class SidebarView: PanelView {
     private var leafRows: [String: TreeRow] = [:]
     private var selectedLeafKey: String?
     private var treeProfileID: String?
+    private var filterDebounce: DispatchWorkItem?
 
     private func computeSidebarSignature() -> String {
         var parts: [String] = ["rev:\(app.schemaRevision)"]
@@ -272,6 +273,9 @@ final class SidebarView: PanelView {
         }
         sidebarSignature = signature
         let focusedFilter = filterField?.currentEditor() != nil ? filterProfile : nil
+        filterDebounce?.cancel()
+        filterDebounce = nil
+        tree.arrangedSubviews.forEach { $0.removeFromSuperview() }
         list.arrangedSubviews.forEach { $0.removeFromSuperview() }
         filterField = nil
         leafRows.removeAll(keepingCapacity: true)
@@ -345,7 +349,10 @@ final class SidebarView: PanelView {
         let redis = profile.engine == .redis
         let databasePopup = GPopUp(items: databases)
         databasePopup.selectItem(withTitle: database)
-        databasePopup.onSelect = { [weak app] index in app?.switchDatabase(id, databases[index]) }
+        databasePopup.onSelect = { [weak app] index in
+            guard databases.indices.contains(index) else { return }
+            app?.switchDatabase(id, databases[index])
+        }
         let refreshing = app.refreshingSchema.contains(id)
         let refresh = GButton(refreshing ? "Refreshing…" : "Refresh", icon: .refresh, style: .link) { [weak app] in app?.refreshSchema(id) }
         refresh.labelFont = Graphite.ui(12, .medium)
@@ -355,15 +362,26 @@ final class SidebarView: PanelView {
         filter.setAccessibilityLabel(redis ? "Filter keys" : "Filter tables")
         filter.onChange = { [weak self, weak app] text in
             app?.schemaFilters[id] = text
-            self?.reloadTree(profile: profile)
-            if let self { self.sidebarSignature = self.computeSidebarSignature() }
+            guard let self else { return }
+            self.sidebarSignature = self.computeSidebarSignature()
+            self.filterDebounce?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, self.treeProfileID == id else { return }
+                self.filterDebounce = nil
+                self.reloadTree(profile: profile)
+            }
+            self.filterDebounce = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: item)
         }
         filter.behavior.keepsFocusOnCancel = true
         filter.onCancel = { [weak self, weak app, weak filter] in
             app?.schemaFilters[id] = ""
             filter?.stringValue = ""
-            self?.reloadTree(profile: profile)
-            if let self { self.sidebarSignature = self.computeSidebarSignature() }
+            guard let self else { return }
+            self.filterDebounce?.cancel()
+            self.filterDebounce = nil
+            self.reloadTree(profile: profile)
+            self.sidebarSignature = self.computeSidebarSignature()
         }
         filterField = filter
         filterProfile = id
@@ -419,8 +437,10 @@ final class SidebarView: PanelView {
         let query = app.schemaFilters[profile.id] ?? ""
         let visible = SchemaNode.filter(nodes, query)
         let selected = app.activeTab.flatMap { tab in tab.profileID == profile.id ? tab.target : nil }
-        func add(_ node: SchemaNode, depth: Int) {
-            let key = "\(profile.id)|\(depth)|\(node.kind)|\(node.name)"
+        func add(_ node: SchemaNode, depth: Int, parentPath: String) {
+            let segment = "\(node.kind):\(node.name)"
+            let path = parentPath.isEmpty ? segment : "\(parentPath)/\(segment)"
+            let key = "\(profile.id)|\(path)"
             let row = TreeRow(node: node, depth: depth)
             row.color = profile.color
             if node.isLeaf {
@@ -442,9 +462,9 @@ final class SidebarView: PanelView {
             }
             tree.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: tree.widthAnchor).isActive = true
-            if row.open { node.children.forEach { add($0, depth: depth + 1) } }
+            if row.open { node.children.forEach { add($0, depth: depth + 1, parentPath: path) } }
         }
-        visible.forEach { add($0, depth: 0) }
+        visible.forEach { add($0, depth: 0, parentPath: "") }
         if !query.trimmingCharacters(in: .whitespaces).isEmpty, visible.isEmpty {
             tree.addArrangedSubview(label("No matches for “\(query.trimmingCharacters(in: .whitespaces))”.", font: Graphite.ui(12.5), color: Graphite.muted))
         }
@@ -743,10 +763,49 @@ final class TabStrip: PanelView {
     /// app, which would reload the strip again mid-rebuild.
     private var reloading = false
 
+    private struct StripSignature: Equatable {
+        struct Entry: Equatable {
+            let id: UUID
+            let title: String
+            let kind: TabKind
+            let collapsed: Bool
+            let colorHex: String
+        }
+        let entries: [Entry]
+        let activeID: UUID?
+        let addProfileID: String?
+    }
+
+    private var lastSignature: StripSignature?
+    private weak var activeRenameField: GTextField?
+
+    private func computeSignature() -> StripSignature {
+        let entries = app.tabs.map { tab in
+            StripSignature.Entry(
+                id: tab.id,
+                title: tab.title,
+                kind: tab.kind,
+                collapsed: tab.collapsed,
+                colorHex: app.profile(tab.profileID)?.colorHex ?? Graphite.defaultConnectionColor
+            )
+        }
+        let addProfile = app.activeProfileID.flatMap { app.workspaces[$0] != nil ? $0 : nil }
+        return StripSignature(entries: entries, activeID: app.activeTab?.id, addProfileID: addProfile)
+    }
+
     func reload() {
         guard !reloading else { return }
+        if let field = activeRenameField, field.currentEditor() != nil,
+           let owner = field.superview as? TabButton,
+           app.tabs.contains(where: { $0 === owner.tab }) {
+            return
+        }
+        let signature = computeSignature()
+        guard signature != lastSignature else { return }
         reloading = true
         defer { reloading = false }
+        lastSignature = signature
+        activeRenameField = nil
         row.arrangedSubviews.forEach { $0.removeFromSuperview() }
         for tab in app.tabs {
             // Weak: the rename button is a subview of the tab button.
@@ -780,6 +839,7 @@ final class TabStrip: PanelView {
         let field = GTextField(button.tab.title, height: 24)
         field.translatesAutoresizingMaskIntoConstraints = false
         button.renameField = field
+        activeRenameField = field
         button.addSubview(field)
         NSLayoutConstraint.activate([
             field.leadingAnchor.constraint(equalTo: button.leadingAnchor, constant: 30),
@@ -789,8 +849,16 @@ final class TabStrip: PanelView {
         field.setAccessibilityLabel("Rename \(button.tab.title)")
         // Capture the tab, not the button that holds this field.
         let tab = button.tab
-        field.onCommit = { [weak app] text in app?.renameTab(tab, text) }
-        field.onCancel = { [weak self] in self?.reload() }
+        field.onCommit = { [weak self, weak app] text in
+            self?.activeRenameField = nil
+            self?.lastSignature = nil
+            app?.renameTab(tab, text)
+        }
+        field.onCancel = { [weak self] in
+            self?.activeRenameField = nil
+            self?.lastSignature = nil
+            self?.reload()
+        }
         window?.makeFirstResponder(field)
         field.currentEditor()?.selectAll(nil)
         button.needsDisplay = true

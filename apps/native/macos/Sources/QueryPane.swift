@@ -14,6 +14,7 @@ final class SQLTextView: NSTextView {
     var engine = Engine.postgres
     var onRun: (() -> Void)?
     var onChange: (() -> Void)?
+    var onActiveStatementUpdated: (() -> Void)?
     private(set) var activeRange: NSRange?
     private var completing = false
     private var cachedCompletion: (range: NSRange, items: [String])?
@@ -21,6 +22,14 @@ final class SQLTextView: NSTextView {
     private var cachedTargetKey: (engine: Engine, text: String, selection: NSRange)?
     private var cachedTarget: Helpers.Target?
     private var highlightWorkItem: DispatchWorkItem?
+    private var highlightGeneration: UInt64 = 0
+    private var targetGeneration: UInt64 = 0
+    private static let analysisQueue = DispatchQueue(label: "dbm.native.sql.analysis", qos: .userInitiated)
+    private static let asyncThreshold = 4096
+    private static let currentLineFill = NSColor(white: 1, alpha: 0.025)
+    private static let activeBandFill = Graphite.accent.withAlphaComponent(0.05)
+    private static let activeBandRule = Graphite.accent.withAlphaComponent(0.2)
+    private static let activeBandEdge = Graphite.accent.withAlphaComponent(0.5)
 
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -181,7 +190,7 @@ final class SQLTextView: NSTextView {
     func scheduleRehighlight() {
         highlightWorkItem?.cancel()
         highlightWorkItem = nil
-        if (textStorage?.length ?? 0) <= 4096 {
+        if (textStorage?.length ?? 0) <= Self.asyncThreshold {
             rehighlight()
             return
         }
@@ -197,9 +206,29 @@ final class SQLTextView: NSTextView {
         highlightWorkItem?.cancel()
         highlightWorkItem = nil
         guard let storage = textStorage, let layoutManager else { return }
-        let full = NSRange(location: 0, length: storage.length)
+        highlightGeneration &+= 1
+        let generation = highlightGeneration
+        let currentEngine = engine
+        let text = string
+        let length = storage.length
+        if length <= Self.asyncThreshold {
+            applyHighlight(Helpers.highlight(engine: currentEngine, text: text), to: layoutManager, length: length)
+            return
+        }
+        Self.analysisQueue.async { [weak self] in
+            let tokens = Helpers.highlight(engine: currentEngine, text: text)
+            DispatchQueue.main.async {
+                guard let self, self.highlightGeneration == generation,
+                      let storage = self.textStorage, let layoutManager = self.layoutManager else { return }
+                self.applyHighlight(tokens, to: layoutManager, length: storage.length)
+            }
+        }
+    }
+
+    private func applyHighlight(_ tokens: [(NSRange, String)], to layoutManager: NSLayoutManager, length: Int) {
+        let full = NSRange(location: 0, length: length)
         layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: full)
-        for (range, kind) in Helpers.highlight(engine: engine, text: string) where NSMaxRange(range) <= storage.length {
+        for (range, kind) in tokens where range.location >= 0 && NSMaxRange(range) <= length {
             let color: NSColor
             switch kind {
             case "keyword": color = Graphite.keyword
@@ -214,31 +243,51 @@ final class SQLTextView: NSTextView {
     }
 
     /// Recomputes the outlined statement; returns the current run target.
+    /// Large documents analyze asynchronously unless `synchronous` is true.
     @discardableResult
-    func updateActiveStatement() -> Helpers.Target? {
+    func updateActiveStatement(synchronous: Bool = false) -> Helpers.Target? {
         let currentText = string
         let currentSelection = selectedRange()
-        let target: Helpers.Target?
         if let key = cachedTargetKey, key.engine == engine, key.selection == currentSelection, key.text == currentText {
-            target = cachedTarget
-        } else {
-            target = Helpers.executionTarget(engine: engine, text: currentText, selection: currentSelection)
-            cachedTargetKey = (engine, currentText, currentSelection)
-            cachedTarget = target
+            applyActiveRange(from: cachedTarget)
+            return cachedTarget
         }
+        targetGeneration &+= 1
+        let generation = targetGeneration
+        let currentEngine = engine
+        if synchronous || (currentText as NSString).length <= Self.asyncThreshold {
+            let target = Helpers.executionTarget(engine: currentEngine, text: currentText, selection: currentSelection)
+            cachedTargetKey = (currentEngine, currentText, currentSelection)
+            cachedTarget = target
+            applyActiveRange(from: target)
+            return target
+        }
+        Self.analysisQueue.async { [weak self] in
+            let target = Helpers.executionTarget(engine: currentEngine, text: currentText, selection: currentSelection)
+            DispatchQueue.main.async {
+                guard let self, self.targetGeneration == generation else { return }
+                self.cachedTargetKey = (currentEngine, currentText, currentSelection)
+                self.cachedTarget = target
+                self.applyActiveRange(from: target)
+                self.onActiveStatementUpdated?()
+            }
+        }
+        return cachedTarget
+    }
+
+    private func applyActiveRange(from target: Helpers.Target?) {
         let active = target.flatMap { $0.selection ? nil : $0.range }
         if active != activeRange {
             activeRange = active
             needsDisplay = true
         }
-        return target
     }
 
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
         // `.cm-activeLine`.
         if let line = currentLineRect {
-            NSColor(white: 1, alpha: 0.025).setFill()
+            Self.currentLineFill.setFill()
             line.fill()
         }
         guard let activeRange, let layoutManager, let storage = textStorage,
@@ -252,18 +301,25 @@ final class SQLTextView: NSTextView {
         let band = NSRect(x: 0, y: union.minY + origin.y, width: bounds.width, height: union.height)
         // `.cm-active-sql-line`: a faint band, a left bar, and hairlines above
         // and below the statement.
-        Graphite.accent.withAlphaComponent(0.05).setFill()
+        Self.activeBandFill.setFill()
         band.fill()
-        Graphite.accent.withAlphaComponent(0.2).setFill()
+        Self.activeBandRule.setFill()
         NSRect(x: 0, y: band.minY, width: band.width, height: 1).fill()
         NSRect(x: 0, y: band.maxY - 1, width: band.width, height: 1).fill()
-        Graphite.accent.withAlphaComponent(0.5).setFill()
+        Self.activeBandEdge.setFill()
         NSRect(x: 0, y: band.minY, width: 2, height: band.height).fill()
     }
 }
 
 /// Line numbers beside the editor.
 final class LineNumberRuler: NSRulerView {
+    private static let activeLineFill = NSColor(white: 1, alpha: 0.025)
+    private static let lineNumberColor = NSColor(hex: 0x5c5c62)
+    private static let lineNumberAttributes: [NSAttributedString.Key: Any] = [
+        .font: Graphite.mono(11.5), .foregroundColor: lineNumberColor,
+    ]
+    private static let digitSize: NSSize = ("0" as NSString).size(withAttributes: lineNumberAttributes)
+
     private weak var editor: NSTextView?
     private var newlineOffsets: [Int] = []
     private var linesValid = false
@@ -280,6 +336,15 @@ final class LineNumberRuler: NSRulerView {
     func invalidateLineCache() {
         linesValid = false
         needsDisplay = true
+    }
+
+    private static func digitCount(_ number: Int) -> Int {
+        if number < 10 { return 1 }
+        if number < 100 { return 2 }
+        if number < 1_000 { return 3 }
+        if number < 10_000 { return 4 }
+        if number < 100_000 { return 5 }
+        return String(number).count
     }
 
     private func lineNumber(at utf16Location: Int, in text: NSString) -> Int {
@@ -312,7 +377,7 @@ final class LineNumberRuler: NSRulerView {
         // `.cm-activeLineGutter`.
         if let line = (editor as? SQLTextView)?.currentLineRect {
             let top = convert(NSPoint(x: 0, y: line.minY), from: editor).y
-            NSColor(white: 1, alpha: 0.025).setFill()
+            Self.activeLineFill.setFill()
             NSRect(x: 0, y: top, width: bounds.width - 1, height: line.height).fill()
         }
         let text = editor.string as NSString
@@ -320,14 +385,13 @@ final class LineNumberRuler: NSRulerView {
         let glyphs = layoutManager.glyphRange(forBoundingRect: visible, in: container)
         let characters = layoutManager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
         var line = lineNumber(at: characters.location, in: text)
-        let attributes: [NSAttributedString.Key: Any] = [.font: Graphite.mono(11.5), .foregroundColor: NSColor(hex: 0x5c5c62)]
         let yOffset = convert(NSPoint.zero, from: editor).y
         var index = characters.location
         func draw(_ number: Int, _ lineRect: NSRect) {
             let label = String(number) as NSString
-            let size = label.size(withAttributes: attributes)
-            let y = yOffset + lineRect.minY + editor.textContainerOrigin.y + (lineRect.height - size.height) / 2
-            label.draw(at: NSPoint(x: ruleThickness - size.width - 8, y: y), withAttributes: attributes)
+            let width = CGFloat(Self.digitCount(number)) * Self.digitSize.width
+            let y = yOffset + lineRect.minY + editor.textContainerOrigin.y + (lineRect.height - Self.digitSize.height) / 2
+            label.draw(at: NSPoint(x: ruleThickness - width - 8, y: y), withAttributes: Self.lineNumberAttributes)
         }
         while index < NSMaxRange(characters) {
             let lineRange = text.lineRange(for: NSRange(location: index, length: 0))
@@ -336,7 +400,7 @@ final class LineNumberRuler: NSRulerView {
             line += 1
             index = NSMaxRange(lineRange)
         }
-        if text.length == 0 || text.hasSuffix("\n") {
+        if text.length == 0 || (text.hasSuffix("\n") && NSMaxRange(characters) >= text.length) {
             draw(line, layoutManager.extraLineFragmentRect.isEmpty
                  ? NSRect(x: 0, y: 0, width: 0, height: 17) : layoutManager.extraLineFragmentRect)
         }
@@ -515,6 +579,7 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
         editor.string = tab.sql
         editor.setAccessibilityLabel(engine == .redis ? "Redis command editor" : "SQL editor")
         editor.onRun = { [weak self] in self?.runFromEditor() }
+        editor.onActiveStatementUpdated = { [weak self] in self?.updateEditorActions() }
         editorScroll.translatesAutoresizingMaskIntoConstraints = false
         editorScroll.documentView = editor
         editorScroll.hasVerticalScroller = true
@@ -816,7 +881,7 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
     }
 
     private func runFromEditor() {
-        guard let target = editor.updateActiveStatement() else { return }
+        guard let target = editor.updateActiveStatement(synchronous: true) else { return }
         host?.runQuery(tab, sql: target.sql, refresh: false)
     }
 
@@ -830,8 +895,21 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
         let columns = array(result["columns"]).map { string($0["name"]) }
         guard !columns.isEmpty else { return }
         let rows = result["rows"] as? [[Any]] ?? []
-        host?.copyText(Helpers.csv(columns: columns, rows: rows))
-        tab.queryError = .notice("Copied \(rows.count) result \(rows.count == 1 ? "row" : "rows") as CSV.")
-        reload()
+        let rowCount = rows.count
+        if rowCount > 200 {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let csv = Helpers.csv(columns: columns, rows: rows)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.host?.copyText(csv)
+                    self.tab.queryError = .notice("Copied \(rowCount) result \(rowCount == 1 ? "row" : "rows") as CSV.")
+                    self.reload()
+                }
+            }
+        } else {
+            host?.copyText(Helpers.csv(columns: columns, rows: rows))
+            tab.queryError = .notice("Copied \(rowCount) result \(rowCount == 1 ? "row" : "rows") as CSV.")
+            reload()
+        }
     }
 }

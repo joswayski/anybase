@@ -46,7 +46,7 @@ pub fn paint(painter: &mut Painter, rect: Rect, icon: Icon, color: Color32) {
     let origin = rect.center() - Vec2::splat(8.0 * scale);
     let p = |x: f32, y: f32| pos2(origin.x + x * scale, origin.y + y * scale);
     let stroke = Stroke::new(1.5 * scale.max(0.75), color);
-    let line = |painter: &mut Painter, a: Pos2, b: Pos2| painter.line(vec![a, b], stroke);
+    let line = |painter: &mut Painter, a: Pos2, b: Pos2| painter.line_segment([a, b], stroke);
     let path = |painter: &mut Painter, points: Vec<Pos2>| painter.line(points, stroke);
     let closed = |painter: &mut Painter, points: Vec<Pos2>| {
         painter.add(Shape::Path {
@@ -225,12 +225,12 @@ pub fn paint(painter: &mut Painter, rect: Rect, icon: Icon, color: Color32) {
             path(painter, vec![p(10.0, 4.5), p(13.5, 8.0), p(10.0, 11.5)]);
         }
         Icon::Sort => {
-            path(painter, vec![p(4.67, 2.67), p(4.67, 13.33)]);
+            line(painter, p(4.67, 2.67), p(4.67, 13.33));
             path(
                 painter,
                 vec![p(2.67, 11.33), p(4.67, 13.33), p(6.67, 11.33)],
             );
-            path(painter, vec![p(11.33, 13.33), p(11.33, 2.67)]);
+            line(painter, p(11.33, 13.33), p(11.33, 2.67));
             path(painter, vec![p(9.33, 4.67), p(11.33, 2.67), p(13.33, 4.67)]);
         }
         Icon::ArrowUp => {

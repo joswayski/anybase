@@ -151,7 +151,7 @@ class DemoNavigationTest {
         awaitConnections()
         compose.onNodeWithTag("add").performClick()
         compose.onNodeWithTag("password").performScrollTo().performClick().performTextInput("memory-only")
-        activity.scenario.onActivity { assertEquals("memory-only", ViewModelProvider(it)[DbmViewModel::class.java].state.draft.password) }
+        activity.scenario.onActivity { assertEquals("memory-only", ViewModelProvider(it)[DbmViewModel::class.java].draft.password) }
         compose.waitUntil(10_000) {
             currentInputType()?.let { it and InputType.TYPE_MASK_VARIATION == InputType.TYPE_TEXT_VARIATION_PASSWORD } == true
         }

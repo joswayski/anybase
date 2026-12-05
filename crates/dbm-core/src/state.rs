@@ -258,6 +258,15 @@ impl AppState {
         }
     }
 
+    /// Removes lifecycle tracking for a profile after it has been disconnected
+    /// and deleted from storage so the map does not grow unboundedly.
+    pub fn prune_lifecycle(&self, profile_id: Uuid) {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&profile_id);
+    }
+
     pub async fn close_all(&self) {
         let sessions: Vec<Arc<DbSession>> = {
             let mut map = self.sessions.lock().await;
@@ -299,7 +308,7 @@ impl AppState {
         let session = self.session(request.profile_id).await?;
         let database = session.profile().default_database.clone();
         let response = self
-            .run_once(request.profile_id, |session| {
+            .run_once(request.profile_id, false, |session| {
                 let (sql, max_rows) = (&request.sql, request.max_rows);
                 async move { session.run_query(sql, max_rows).await }
             })
@@ -333,7 +342,7 @@ impl AppState {
     /// connection that dropped while the table sat open, such as during a
     /// server restart or failover, is reopened before the edits are sent.
     pub async fn apply_mutations(&self, batch: &MutationBatch) -> AppResult<MutationResult> {
-        self.run_once(batch.profile_id, |session| async move {
+        self.run_once(batch.profile_id, true, |session| async move {
             session.apply_mutations(batch).await
         })
         .await
@@ -342,14 +351,26 @@ impl AppState {
     /// Runs a user command that may write. Only the harmless preflight is
     /// retried: once SQL or a Redis command is submitted, a lost response
     /// cannot prove it did not execute, so the command never runs twice.
-    async fn run_once<T, F, Fut>(&self, profile_id: Uuid, operation: F) -> AppResult<T>
+    async fn run_once<T, F, Fut>(
+        &self,
+        profile_id: Uuid,
+        for_mutations: bool,
+        operation: F,
+    ) -> AppResult<T>
     where
         F: FnOnce(Arc<DbSession>) -> Fut,
         Fut: Future<Output = AppResult<T>>,
     {
         let session = self
             .with_session_retry(profile_id, |session| async move {
-                tokio::time::timeout(PREFLIGHT_TIMEOUT, session.check_connection())
+                let check = async {
+                    if for_mutations {
+                        session.check_mutation_connection().await
+                    } else {
+                        session.check_connection().await
+                    }
+                };
+                tokio::time::timeout(PREFLIGHT_TIMEOUT, check)
                     .await
                     .map_err(|_| {
                         AppError::connection_lost(

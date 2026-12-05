@@ -34,7 +34,16 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func sceneDidBecomeActive(_ scene: UIScene) { cover?.isHidden = true; model.start() }
     func sceneWillResignActive(_ scene: UIScene) { cover?.isHidden = false }
-    func sceneDidEnterBackground(_ scene: UIScene) { cover?.isHidden = false; model.background() }
+    func sceneDidEnterBackground(_ scene: UIScene) {
+        cover?.isHidden = false
+        model.background()
+        (window?.rootViewController as? RootViewController)?.scrubAndDismissForBackground()
+    }
+    func sceneDidDisconnect(_ scene: UIScene) {
+        cover?.isHidden = false
+        model.background()
+        (window?.rootViewController as? RootViewController)?.scrubAndDismissForBackground()
+    }
 }
 
 final class PrivacyCoverController: UIViewController {
@@ -76,9 +85,28 @@ final class RootViewController: UIViewController {
         render()
     }
 
+    func scrubAndDismissForBackground() {
+        scrubPresentedForms()
+        if presentedViewController != nil { dismiss(animated: false) }
+        render()
+    }
+
+    private func scrubPresentedForms() {
+        var current = presentedViewController
+        while let vc = current {
+            if let form = vc as? ProfileFormViewController {
+                form.scrubCredentials()
+            }
+            current = vc.presentedViewController
+        }
+    }
+
     private func render() {
         if shown?.route != model.route || shown?.epoch != model.privacyEpoch {
-            if shown?.epoch != model.privacyEpoch, presentedViewController != nil { dismiss(animated: false) }
+            if shown?.epoch != model.privacyEpoch {
+                scrubPresentedForms()
+                if presentedViewController != nil { dismiss(animated: false) }
+            }
             shown = (model.route, model.privacyEpoch)
             content?.willMove(toParent: nil); content?.view.removeFromSuperview(); content?.removeFromParent()
             let next: UIViewController = model.route == .connections ? ConnectionsViewController(model: model) : WorkspaceViewController(model: model)
@@ -93,12 +121,30 @@ final class RootViewController: UIViewController {
             spinner.stopAnimating()
         }
         if let message = model.error, alert == nil {
-            let alert = UIAlertController(title: "Anybase", message: message, preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in self?.model.error = nil })
-            topPresenter.present(alert, animated: true)
-            self.alert = alert
+            let presenter = topPresenter
+            if let coordinator = presenter.transitionCoordinator
+                ?? presenter.presentedViewController?.transitionCoordinator
+                ?? transitionCoordinator {
+                coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+                    self?.render()
+                }
+            } else if presenter.presentedViewController?.isBeingDismissed == true
+                || presenter.isBeingDismissed || presenter.isBeingPresented {
+                DispatchQueue.main.async { [weak self] in self?.render() }
+            } else {
+                let alert = UIAlertController(title: "Anybase", message: message, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in self?.model.error = nil })
+                presenter.present(alert, animated: true)
+                self.alert = alert
+            }
         } else if model.error == nil, let alert, alert.presentingViewController != nil {
-            alert.dismiss(animated: true)
+            if let coordinator = alert.transitionCoordinator ?? alert.presentingViewController?.transitionCoordinator {
+                coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+                    self?.render()
+                }
+            } else {
+                alert.dismiss(animated: true)
+            }
         }
     }
 }

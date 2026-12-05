@@ -26,6 +26,15 @@ describe("detectMobile", () => {
       "ios",
     );
   });
+
+  it("classifies Android devices with touch points even when hints mention Mac", () => {
+    expect(
+      detectMobile({
+        userAgent: "Mozilla/5.0 (Linux; Android 15; MacBook-Test) Mobile Safari/537.36",
+        maxTouchPoints: 5,
+      }),
+    ).toBe("android");
+  });
 });
 
 describe("mobile betas", () => {

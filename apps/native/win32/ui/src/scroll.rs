@@ -96,7 +96,10 @@ impl ScrollArea {
     }
 
     pub fn state(ui: &Ui, id: Id) -> ScrollState {
-        ui.ctx.data::<ScrollState>(id).unwrap_or_default()
+        ui.ctx
+            .data_ref::<ScrollState>(id)
+            .copied()
+            .unwrap_or_default()
     }
 
     pub fn set_offset(ui: &mut Ui, id: Id, offset: Vec2) {
@@ -140,7 +143,11 @@ impl ScrollArea {
         ui: &mut Ui,
         f: impl FnOnce(&mut Ui, ScrollState) -> R,
     ) -> ScrollOutput<R> {
-        let mut state = ui.ctx.data::<ScrollState>(self.id).unwrap_or_default();
+        let mut state = ui
+            .ctx
+            .data_ref::<ScrollState>(self.id)
+            .copied()
+            .unwrap_or_default();
         let avail = ui.available_rect();
         let mut height = avail.height();
         if let Some(max) = self.max_height {
@@ -227,7 +234,9 @@ impl ScrollArea {
         } else {
             self.scrollbars(ui, viewport, state)
         };
-        ui.ctx.insert_data(self.id, state);
+        if ui.ctx.data_ref::<ScrollState>(self.id) != Some(&state) {
+            *ui.ctx.data_mut(self.id, ScrollState::default) = state;
+        }
         ui.advance_past(outer);
         ScrollOutput {
             inner,

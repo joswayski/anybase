@@ -98,6 +98,10 @@ fn range_at_cursor(text: &str, cursor: usize, ranges: &[Range], lines: bool) -> 
         })
 }
 
+pub(crate) fn is_single_statement(engine: DatabaseEngine, text: &str) -> bool {
+    statement_ranges(engine, text).len() <= 1
+}
+
 fn statement_ranges(engine: DatabaseEngine, text: &str) -> Vec<Range> {
     let bytes = text.as_bytes();
     let mut ranges = Vec::new();

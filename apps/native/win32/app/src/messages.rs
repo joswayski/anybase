@@ -165,12 +165,8 @@ fn text_row(
         }
     }
     let rect = Rect::from_ltrb(left, top, right, top + height);
-    ui.a11y(Node::new(
-        ui.make_id(("message", text)).0,
-        Role::Text,
-        text,
-        rect,
-    ));
+    let mid = ui.make_id(("message", text));
+    ui.a11y_with(|| Node::new(mid.0, Role::Text, text, rect));
     let button = Rect::from_min_size(
         pos2(right - 24.0, top + height / 2.0 - 12.0),
         vec2(24.0, 24.0),
@@ -262,9 +258,11 @@ fn export_body(
         y + 8.0,
         Stroke::new(1.0, EXPORT_LINK),
     );
-    let mut node = Node::new(id.0, Role::Link, &name, link_rect);
-    node.focusable = true;
-    ui.a11y(node);
+    ui.a11y_with(|| {
+        let mut node = Node::new(id.0, Role::Link, &name, link_rect);
+        node.focusable = true;
+        node
+    });
     if link.clicked {
         response = Response::Open;
     }

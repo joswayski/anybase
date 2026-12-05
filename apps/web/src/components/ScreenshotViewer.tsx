@@ -19,7 +19,7 @@ export function stepIndex(index: number, step: number, count: number): number {
 
 export function ScreenshotViewer({ shots, index, onIndexChange, onClose }: ScreenshotViewerProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const swipeStartRef = useRef<number | null>(null);
+  const swipeStartRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
   const [zoomed, setZoomed] = useState(false);
   const open = index !== null;
   const position = index ?? 0;
@@ -51,6 +51,7 @@ export function ScreenshotViewer({ shots, index, onIndexChange, onClose }: Scree
 
   useEffect(() => {
     if (!open) {
+      swipeStartRef.current = null;
       setZoomed(false);
       return;
     }
@@ -84,23 +85,56 @@ export function ScreenshotViewer({ shots, index, onIndexChange, onClose }: Scree
     }
   }
 
+  function releaseCapture(target: HTMLDivElement, pointerId: number) {
+    try {
+      if (target.hasPointerCapture(pointerId)) {
+        target.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Ignore synthetic or already-released pointers.
+    }
+  }
+
   function handlePointerDown(event: PointerEvent<HTMLDivElement>) {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
     // A second finger starts a pinch; zoomed drags pan the viewport, not the gallery.
     if (!event.isPrimary || (window.visualViewport?.scale ?? 1) > 1) {
+      const active = swipeStartRef.current;
       swipeStartRef.current = null;
+      if (active !== null) releaseCapture(event.currentTarget, active.pointerId);
+      releaseCapture(event.currentTarget, event.pointerId);
       return;
     }
     // Keep receiving the pointer when a swipe ends outside the image.
-    event.currentTarget.setPointerCapture(event.pointerId);
-    swipeStartRef.current = event.clientX;
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic or already-released pointers.
+    }
+    swipeStartRef.current = { x: event.clientX, y: event.clientY, pointerId: event.pointerId };
   }
 
   function handlePointerUp(event: PointerEvent<HTMLDivElement>) {
+    releaseCapture(event.currentTarget, event.pointerId);
+    if (!event.isPrimary) return;
     const start = swipeStartRef.current;
+    if (start === null || start.pointerId !== event.pointerId) return;
     swipeStartRef.current = null;
-    if (start === null || (window.visualViewport?.scale ?? 1) > 1) return;
-    const distance = event.clientX - start;
-    if (Math.abs(distance) >= SWIPE_DISTANCE) step(distance < 0 ? 1 : -1);
+    if ((window.visualViewport?.scale ?? 1) > 1) return;
+    const dx = event.clientX - start.x;
+    const dy = event.clientY - start.y;
+    if (Math.abs(dx) >= SWIPE_DISTANCE && Math.abs(dx) > Math.abs(dy)) {
+      step(dx < 0 ? 1 : -1);
+    }
+  }
+
+  function handlePointerCancel(event: PointerEvent<HTMLDivElement>) {
+    releaseCapture(event.currentTarget, event.pointerId);
+    const active = swipeStartRef.current;
+    if (active !== null && active.pointerId !== event.pointerId) {
+      releaseCapture(event.currentTarget, active.pointerId);
+    }
+    swipeStartRef.current = null;
   }
 
   return (
@@ -133,9 +167,7 @@ export function ScreenshotViewer({ shots, index, onIndexChange, onClose }: Scree
               className={`select-none ${zoomed ? "touch-auto" : "touch-pan-y touch-pinch-zoom"}`}
               onPointerDown={handlePointerDown}
               onPointerUp={handlePointerUp}
-              onPointerCancel={() => {
-                swipeStartRef.current = null;
-              }}
+              onPointerCancel={handlePointerCancel}
             >
               <img
                 key={shot.src}

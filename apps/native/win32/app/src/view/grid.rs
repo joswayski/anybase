@@ -51,6 +51,12 @@ pub fn grid(
     let out =
         ScrollArea::both(scroll_id).show_rows(&mut c, theme::ROW_HEIGHT, rows, |ui, range| {
             let left = ui.max_rect().left();
+            if range.is_empty() && total > 0.0 {
+                ui.advance_past(Rect::from_min_size(
+                    pos2(left, ui.cursor().y),
+                    vec2(total, 0.0),
+                ));
+            }
             for index in range {
                 let top = ui.cursor().y;
                 let row_rect = Rect::from_min_size(
@@ -86,9 +92,8 @@ pub fn grid(
                     let cell_rect = Rect::from_min_size(pos2(x, top), vec2(*w, theme::ROW_HEIGHT));
                     x += w;
                     if cell_rect.intersects(ui.clip_rect()) {
-                        let clip = cell_rect.intersect(ui.clip_rect());
                         let mut cu = ui.child(cell_rect, Dir::Right);
-                        cu.set_clip(clip);
+                        cu.push_id((index, column));
                         cell(&mut cu, index, column, cell_rect);
                     }
                 }
@@ -148,7 +153,11 @@ pub fn grid(
             );
         }
         if r.dragged {
-            widths[column] = (w + r.drag_delta.x).clamp(MIN_WIDTH, MAX_WIDTH);
+            let next = (w + r.drag_delta.x).clamp(MIN_WIDTH, MAX_WIDTH);
+            if (next - w).abs() > f32::EPSILON {
+                widths[column] = next;
+                ui.ctx.request_rerun();
+            }
         }
     }
     out.state
@@ -192,7 +201,7 @@ pub fn value_cell(
     let y = rect.center().y - font.line_height() / 2.0;
     ui.painter()
         .text_styled(pos2(x, y), shown, font, color, false, strike);
-    let cid = ui.make_id(("cell", rect.left() as i32, rect.top() as i32));
+    let cid = ui.make_id("cell");
     if ui.ctx.a11y_enabled() {
         let mut node = Node::new(cid.0, Role::Cell, &text, rect);
         node.value = Some(text.clone());

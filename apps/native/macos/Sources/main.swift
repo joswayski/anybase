@@ -26,6 +26,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     var tabs: [WorkTab] = []
     var activeTab: WorkTab?
     private var histories: [String: [[String: Any]]] = [:]
+    private var loadingHistory: Set<String> = []
     private var running: [UUID: String] = [:]
     private var saving = Set<UUID>()
     private var exporting = Set<UUID>()
@@ -152,7 +153,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         window.backgroundColor = Graphite.bg
         window.colorSpace = .sRGB
         window.delegate = self
-        window.setFrameAutosaveName(demo ? "" : "DBMNativeMain")
 
         sidebar = SidebarView(app: self)
         topBar = TopBar(demo: demo)
@@ -199,7 +199,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             toast.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
         ])
         window.contentView = root
-        window.center()
+        if demo || !window.setFrameUsingName("DBMNativeMain") {
+            window.center()
+        }
+        if !demo {
+            window.setFrameAutosaveName("DBMNativeMain")
+        }
         showMainWindow()
         refresh()
     }
@@ -368,7 +373,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                     // Table tabs belong to the server and database they were opened on.
                     self.closeTableTabs(saved.id)
                 }
-                self.generations[saved.id, default: 0] += 1
+                self.resetInFlight(for: saved.id)
                 self.workspaces[saved.id] = nil
                 self.schemas[saved.id] = nil
                 self.profiles.removeAll { $0.id == saved.id }
@@ -409,6 +414,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let dirty = tabs.contains { $0.profileID == id && $0.dirty }
         if dirty { showError("Save or discard this connection's staged edits first.") }
         return !dirty
+    }
+
+    private func resetInFlight(for profileID: String) {
+        generations[profileID, default: 0] += 1
+        connecting.remove(profileID)
+        refreshingSchema.remove(profileID)
+        loadingHistory = loadingHistory.filter { !$0.hasPrefix("\(profileID)|") }
+        for tab in tabs where tab.profileID == profileID {
+            running[tab.id] = nil
+            tableTokens[tab.id] = nil
+            tab.tableState?.restoreLoaded()
+        }
     }
 
     // MARK: Connections
@@ -540,6 +557,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func switchDatabase(_ id: String, _ database: String) {
         guard workspaces[id]?.profile.database != database else { return }
         guard profileIsClean(id) else { refresh(); return }
+        resetInFlight(for: id)
         connecting.insert(id)
         refresh()
         send(["command": "connectDatabase", "profile_id": id, "database": database], profile: id) { [weak self] result in
@@ -581,22 +599,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
     }
 
+    private func clearTabState(_ tab: WorkTab) {
+        panes[tab.id] = nil
+        running[tab.id] = nil
+        tableTokens[tab.id] = nil
+        exportRows[tab.id] = nil
+        saving.remove(tab.id)
+        exporting.remove(tab.id)
+        restoringPages[tab.id] = nil
+        restoringEdits[tab.id] = nil
+    }
+
     private func closeProfile(_ id: String) {
         generations[id, default: 0] += 1
         let removed = tabs.filter { $0.profileID == id }
-        removed.forEach {
-            panes[$0.id] = nil
-            running[$0.id] = nil
-            tableTokens[$0.id] = nil
-            exportRows[$0.id] = nil
-            saving.remove($0.id)
-            exporting.remove($0.id)
-        }
+        removed.forEach(clearTabState)
         tabs.removeAll { $0.profileID == id }
         workspaces[id] = nil
         schemas[id] = nil
         schemaFilters[id] = nil
         histories = histories.filter { !$0.key.hasPrefix("\(id)|") }
+        loadingHistory = loadingHistory.filter { !$0.hasPrefix("\(id)|") }
         connecting.remove(id)
         refreshingSchema.remove(id)
         if activeProfileID == id { activeProfileID = nil }
@@ -606,12 +629,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     private func closeTableTabs(_ id: String) {
         let removed = tabs.filter { $0.profileID == id && $0.kind == .table }
-        removed.forEach { panes[$0.id] = nil }
+        removed.forEach(clearTabState)
         tabs.removeAll { tab in removed.contains { $0 === tab } }
         for tab in tabs where tab.profileID == id && tab.embedded != nil {
             tab.embedded = nil
             tab.tableState = nil
             tab.result = nil
+            tableTokens[tab.id] = nil
+            restoringPages[tab.id] = nil
+            restoringEdits[tab.id] = nil
         }
         if let activeTab, removed.contains(where: { $0 === activeTab }) { self.activeTab = nil }
     }
@@ -660,11 +686,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             showError("Save or discard staged changes before closing this tab.")
             return
         }
+        if exporting.contains(tab.id) {
+            showError("Wait for the export to finish before closing this tab.")
+            return
+        }
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
         tabs.remove(at: index)
-        panes[tab.id] = nil
-        running[tab.id] = nil
-        tableTokens[tab.id] = nil
+        clearTabState(tab)
         if activeTab === tab {
             // The tab to the right, else the one to the left.
             activeTab = index < tabs.count ? tabs[index] : tabs.last
@@ -699,8 +727,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func history(for tab: WorkTab) -> [[String: Any]] {
         let database = workspaces[tab.profileID]?.profile.database ?? ""
         let key = "\(tab.profileID)|\(database)"
-        if histories[key] == nil, workspaces[tab.profileID] != nil {
-            histories[key] = []
+        if histories[key] == nil, !loadingHistory.contains(key), workspaces[tab.profileID] != nil {
             loadHistory(tab.profileID)
         }
         return histories[key] ?? []
@@ -708,9 +735,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     private func loadHistory(_ id: String) {
         guard let database = workspaces[id]?.profile.database else { return }
+        let key = "\(id)|\(database)"
+        loadingHistory.insert(key)
         send(["command": "listQueryHistory", "profile_id": id, "database": database, "limit": 100], profile: id) { [weak self] result in
-            guard let self, case .success(let value) = result else { return }
-            self.histories["\(id)|\(database)"] = array(value)
+            guard let self else { return }
+            self.loadingHistory.remove(key)
+            guard case .success(let value) = result else { return }
+            self.histories[key] = array(value)
             self.reloadPane(self.activeTab)
         }
     }

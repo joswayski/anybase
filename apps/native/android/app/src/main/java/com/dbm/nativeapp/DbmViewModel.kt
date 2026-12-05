@@ -91,34 +91,94 @@ class DbmViewModel(application: Application, val demo: Boolean = false) : Androi
     }
     fun cancelForm() { draft = ProfileDraft(); state = state.copy(screen = formReturnScreen, error = null, message = null) }
     fun editDraft(transform: (ProfileDraft) -> ProfileDraft) { if (!state.busy) draft = transform(draft) }
-    private suspend fun input(): JsonObject {
+    private suspend fun input(includePassword: Boolean = true): JsonObject {
         val current = draft
+        val port = validatePort(current.port)
         val roots = withContext(Dispatchers.IO) { bridge.writePlatformCaBundle() }
         return buildJsonObject {
             current.id?.let { put("id", it) }; put("name", current.name); put("color", current.color)
-            put("engine", current.engine); put("host", current.host); put("port", current.port.toIntOrNull() ?: 0)
-            put("username", current.username); put("defaultDatabase", current.database); put("password", current.password)
+            put("engine", current.engine); put("host", current.host); put("port", port)
+            put("username", current.username); put("defaultDatabase", current.database)
+            put("password", if (includePassword) current.password else "")
             put("tlsMode", "required"); put("caCertPath", roots); put("readOnly", true)
         }
     }
     fun test() = launch { expected -> call(expected, buildJsonObject { put("command", "testProfile"); put("input", input()) }); state = state.copy(message = "Connection succeeded") }
     fun save(connectAfter: Boolean = false) = launch { expected ->
-        val profile: Profile = decode(expected, buildJsonObject { put("command", "saveProfile"); put("input", input()) })
-        draft = ProfileDraft()
-        state = state.copy(screen = formReturnScreen)
+        val payload = input(includePassword = connectAfter)
+        val profile: Profile = decode(expected, buildJsonObject { put("command", "saveProfile"); put("input", payload) })
+        if (!connectAfter) {
+            runCatching { call(expected, command("disconnect", profile.id)) }
+                .onFailure { if (it is CancellationException) throw it }
+            draft = ProfileDraft()
+            if (state.active?.id == profile.id) {
+                formReturnScreen = Screen.Connections
+                state = clearWorkspaceState(state).copy(screen = Screen.Connections)
+            } else {
+                state = state.copy(screen = formReturnScreen)
+            }
+            profiles(expected)
+            return@launch
+        }
+        draft = draft.copy(id = profile.id)
         profiles(expected)
-        if (connectAfter) connect(expected, profile)
+        connect(
+            expected = expected,
+            profile = profile,
+            onConnectSuccess = { draft = ProfileDraft() },
+            onConnectFailure = {
+                runCatching { call(expected, command("disconnect", profile.id)) }
+                    .onFailure { if (it is CancellationException) throw it }
+            },
+        )
     }
     fun delete(id: String) = launch { expected -> call(expected, command("deleteProfile", id)); profiles(expected) }
     fun connect(profile: Profile) = launch { expected -> connect(expected, profile) }
-    private suspend fun connect(expected: Long, profile: Profile) {
-        val workspace: Workspace = decode(expected, command("connect", profile.id))
+    private suspend fun connect(
+        expected: Long,
+        profile: Profile,
+        onConnectSuccess: (() -> Unit)? = null,
+        onConnectFailure: (suspend () -> Unit)? = null,
+    ) {
+        val previousId = state.active?.id
+        if (previousId != null && previousId != profile.id) {
+            runCatching { call(expected, command("disconnect", previousId)) }
+                .onFailure { if (it is CancellationException) throw it }
+            formReturnScreen = Screen.Connections
+            state = clearWorkspaceState(state)
+        }
+        val workspace: Workspace = try {
+            decode(expected, command("connect", profile.id))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            onConnectFailure?.invoke()
+            throw e
+        }
+        onConnectSuccess?.invoke()
         sql = if (profile.engine == "redis") "PING" else "SELECT 1"
-        state = state.copy(screen = Screen.Query, active = workspace.profile, databases = workspace.databases,
+        state = clearWorkspaceState(state).copy(
+            screen = Screen.Query,
+            active = workspace.profile,
+            databases = workspace.databases,
             database = workspace.profile.defaultDatabase,
-            lastExecuted = null, queryColumns = emptyList(), queryRows = emptyList(), columns = emptyList(), rows = emptyList(), table = null)
+        )
         loadSchema(expected, profile.id)
     }
+    private fun clearWorkspaceState(current: UiState): UiState = current.copy(
+        active = null,
+        databases = emptyList(),
+        database = "",
+        tree = emptyList(),
+        lastExecuted = null,
+        queryGrid = GridData.Empty,
+        queryTruncated = false,
+        queryStatus = null,
+        tableGrid = GridData.Empty,
+        table = null,
+        offset = 0,
+        hasMore = false,
+    )
     private suspend fun loadSchema(expected: Long, id: String) {
         val tree: List<SchemaNode> = decode(expected, command("loadSchemaTree", id))
         state = state.copy(tree = tree)
@@ -128,8 +188,19 @@ class DbmViewModel(application: Application, val demo: Boolean = false) : Androi
     fun selectDatabase(database: String) = launch { expected ->
         val p = state.active ?: return@launch
         call(expected, buildJsonObject { put("command", "connectDatabase"); put("profile_id", p.id); put("database", database) })
-        state = state.copy(screen = Screen.Query, database = database, lastExecuted = null, queryColumns = emptyList(), queryRows = emptyList(),
-            columns = emptyList(), rows = emptyList(), table = null)
+        state = state.copy(
+            screen = Screen.Query,
+            database = database,
+            tree = emptyList(),
+            lastExecuted = null,
+            queryGrid = GridData.Empty,
+            queryTruncated = false,
+            queryStatus = null,
+            tableGrid = GridData.Empty,
+            table = null,
+            offset = 0,
+            hasMore = false,
+        )
         loadSchema(expected, p.id)
     }
     fun updateSql(value: String) { if (!state.busy) sql = value }
@@ -139,13 +210,21 @@ class DbmViewModel(application: Application, val demo: Boolean = false) : Androi
         val p = state.active ?: return@launch
         if (sql.isBlank()) return@launch
         val result: QueryResult = decode(expected, buildJsonObject { put("command", "query"); putJsonObject("request") { put("profileId", p.id); put("sql", sql); put("maxRows", 1000) } })
-        state = state.copy(lastExecuted = sql, queryColumns = result.columns.map { it.name }, queryRows = result.rows,
-            message = if (result.truncated) "Results truncated at 1,000 rows" else "${result.rows.size} rows · ${result.durationMs} ms")
+        val grid = withContext(Dispatchers.IO) { formatGrid(result.columns.map { it.name }, result.rows) }
+        checkEpoch(expected)
+        state = state.copy(
+            lastExecuted = sql,
+            queryGrid = grid,
+            queryTruncated = result.truncated,
+            queryStatus = if (result.truncated) "Results truncated at 1,000 rows" else "${result.rows.size} rows · ${result.durationMs} ms",
+        )
     }
     fun browse(schema: String, table: String, offset: Int = 0) = launch { expected ->
         val p = state.active ?: return@launch
         val page: TablePage = decode(expected, buildJsonObject { put("command", "loadTablePage"); putJsonObject("request") { put("profileId", p.id); put("schema", schema); put("table", table); put("offset", offset); put("limit", TABLE_PAGE_SIZE); putJsonArray("filters") {}; put("orderBy", JsonNull); put("includeTotal", false) } })
-        state = state.copy(screen = Screen.Browse, table = schema to table, columns = page.columns, rows = page.rows, offset = page.offset, hasMore = page.hasMore)
+        val grid = withContext(Dispatchers.IO) { formatGrid(page.columns, page.rows) }
+        checkEpoch(expected)
+        state = state.copy(screen = Screen.Browse, table = schema to table, tableGrid = grid, offset = page.offset, hasMore = page.hasMore)
     }
     fun backToQuery() { state = state.copy(screen = Screen.Query) }
     fun showTable() { if (state.table != null) state = state.copy(screen = Screen.Browse) }

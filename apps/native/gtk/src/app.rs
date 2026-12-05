@@ -77,6 +77,7 @@ pub struct Inner {
     css: gtk::CssProvider,
     css_signature: RefCell<String>,
     dialog_signature: RefCell<String>,
+    pub form_widgets: RefCell<Option<dialogs::FormWidgets>>,
 }
 
 #[derive(Clone)]
@@ -149,6 +150,7 @@ impl App {
             css,
             css_signature: RefCell::new(String::new()),
             dialog_signature: RefCell::new(String::new()),
+            form_widgets: RefCell::new(None),
         }));
         app.connect();
         let weak = Rc::downgrade(&app.0);
@@ -165,6 +167,10 @@ impl App {
 
     pub fn now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
+    }
+
+    pub fn is_rendering(&self) -> bool {
+        self.rendering.get()
     }
 
     /// Changes the state and renders. Ignored while rendering, so setting a
@@ -256,6 +262,33 @@ impl App {
     fn perform(&self, effect: Effect) {
         match effect {
             Effect::Copy(text) => self.window.clipboard().set_text(&text),
+            Effect::CopyResult {
+                tab,
+                columns,
+                result,
+            } => {
+                let app = self.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    let rows = result.rows.len() as u64;
+                    let csv = gtk::gio::spawn_blocking(move || {
+                        dbm_core::sql_text::csv_document(&columns, &result.rows)
+                    })
+                    .await;
+                    match csv {
+                        Ok(text) => {
+                            if app.state.borrow().tab(tab).is_some() {
+                                app.window.clipboard().set_text(&text);
+                            }
+                            app.update(|state| state.result_copied(tab, Ok(rows)));
+                        }
+                        Err(_) => {
+                            app.update(|state| {
+                                state.result_copied(tab, Err("The CSV writer stopped.".into()))
+                            });
+                        }
+                    }
+                });
+            }
             Effect::PickExport { tab, file_name } => {
                 let app = self.clone();
                 save_dialog(&self.window, &file_name, move |path| {
@@ -319,8 +352,15 @@ impl App {
         });
         let app = self.clone();
         self.shell.paned.connect_position_notify(move |paned| {
+            let Ok(state) = app.state.try_borrow() else {
+                return;
+            };
             let position = paned.position();
-            if !(220..=480).contains(&position) && !app.state.borrow().sidebar_collapsed {
+            if state.sidebar_collapsed {
+                if position != 48 {
+                    paned.set_position(48);
+                }
+            } else if !(220..=480).contains(&position) {
                 paned.set_position(position.clamp(220, 480));
             }
         });
@@ -388,14 +428,30 @@ impl App {
             });
         } else if lower == Key::s {
             // An edit still being typed is staged first: its entry commits
-            // when it gives up the keyboard.
-            let editing = {
-                let state = self.state.borrow();
-                state
-                    .active_tab
-                    .and_then(|tab| state.tables.get(&tab))
-                    .is_some_and(|table| table.editing.is_some())
-            };
+            // when it gives up the keyboard (grid cells and inspector fields).
+            let active_tab = self.state.borrow().active_tab;
+            let focused = gtk::prelude::GtkWindowExt::focus(&self.window);
+            let editing = active_tab.is_some_and(|tab| {
+                let grid_editing = self
+                    .state
+                    .borrow()
+                    .tables
+                    .get(&tab)
+                    .is_some_and(|table| table.editing.is_some());
+                if grid_editing {
+                    return true;
+                }
+                let Some(focused) = focused.as_ref() else {
+                    return false;
+                };
+                match self.views.borrow().get(&tab) {
+                    Some(View::Table(view)) => view.has_focused_editor(focused),
+                    Some(View::Query(view)) => view
+                        .table_view()
+                        .is_some_and(|table| table.has_focused_editor(focused)),
+                    None => false,
+                }
+            });
             if editing {
                 gtk::prelude::GtkWindowExt::set_focus(&self.window, gtk::Widget::NONE);
             }
@@ -599,7 +655,8 @@ impl App {
                 .borrow()
                 .get(settings::SIDEBAR_WIDTH)
                 .and_then(|w| w.parse().ok())
-                .unwrap_or(SIDEBAR_DEFAULT);
+                .unwrap_or(SIDEBAR_DEFAULT)
+                .clamp(220, 480);
             paned.set_position(width);
         }
     }
@@ -747,8 +804,13 @@ impl App {
         shell.toast.set_visible(state.toast.is_some());
         if let Some(toast) = &state.toast {
             set_text(&shell.toast_label, &toast.message.text);
-            let color = if toast.success { "#5ad394" } else { "#4c9aff" };
-            set_color_class(&shell.toast_dot, color);
+            if toast.success {
+                shell.toast_dot.remove_css_class("accent");
+                shell.toast_dot.add_css_class("success");
+            } else {
+                shell.toast_dot.remove_css_class("success");
+                shell.toast_dot.add_css_class("accent");
+            }
         }
     }
 
@@ -982,7 +1044,7 @@ fn build_shell() -> Shell {
     main.append(&tabs.root);
     main.append(&stack);
     paned.set_end_child(Some(&main));
-    let toast_dot = ui::dot("#4c9aff", true, 8);
+    let toast_dot = ui::semantic_dot("accent", 8);
     let toast_label = ui::label("", &["size-12-5"]);
     toast_label.set_wrap(true);
     toast_label.set_max_width_chars(60);

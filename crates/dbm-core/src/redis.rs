@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
 use redis_rs::aio::MultiplexedConnection;
@@ -30,13 +30,25 @@ const MAX_VALUE_BYTES: usize = 256 * 1024;
 const TRUNCATION_MARKER: &str = "… (truncated)";
 /// How long Preferred TLS may take before falling back to plaintext.
 const PREFERRED_TLS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Reuse a scanned key index across Next/Prev pagination turns (offset > 0)
+/// within this window; offset 0 (Refresh, new filter/sort) always rescans.
+const KEY_INDEX_CACHE_TTL: Duration = Duration::from_secs(15);
+const KEY_INDEX_CACHE_MAX_KEYS: usize = 200_000;
 const KEY_TYPES: [&str; 6] = ["string", "hash", "list", "set", "zset", "stream"];
+
+struct CachedKeyIndex {
+    filters: Vec<FilterCondition>,
+    order_by: Option<OrderSpec>,
+    index: KeyIndex,
+    scanned_at: Instant,
+}
 
 pub struct RedisSession {
     profile: ConnectionProfile,
     /// `MultiplexedConnection` is already `Clone + Send + Sync` and multiplexes
     /// concurrent commands over its internal channel without an outer mutex.
     connection: MultiplexedConnection,
+    key_index_cache: tokio::sync::Mutex<Option<CachedKeyIndex>>,
 }
 
 impl RedisSession {
@@ -50,6 +62,7 @@ impl RedisSession {
         Ok(Self {
             profile,
             connection,
+            key_index_cache: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -72,6 +85,10 @@ impl RedisSession {
         self.connection.clone()
     }
 
+    async fn invalidate_key_index_cache(&self) {
+        *self.key_index_cache.lock().await = None;
+    }
+
     pub async fn list_databases(&self) -> AppResult<Vec<DatabaseRef>> {
         let mut conn = self.conn();
         if cluster_enabled(&mut conn).await? {
@@ -92,6 +109,7 @@ impl RedisSession {
     }
 
     pub async fn schema_tree(&self) -> AppResult<Vec<SchemaNode>> {
+        self.invalidate_key_index_cache().await;
         let mut conn = self.conn();
         let mut nodes = vec![SchemaNode {
             name: "Keys".into(),
@@ -134,7 +152,37 @@ impl RedisSession {
     pub async fn table_page(&self, request: &TablePageRequest) -> AppResult<TablePage> {
         let mut conn = self.conn();
         if request.schema == "keys" && request.table == "all" {
-            return keys_table_page(&mut conn, request).await;
+            let cached = if request.offset > 0 {
+                let guard = self.key_index_cache.lock().await;
+                guard.as_ref().and_then(|entry| {
+                    if entry.scanned_at.elapsed() < KEY_INDEX_CACHE_TTL
+                        && entry.filters == request.filters
+                        && entry.order_by == request.order_by
+                    {
+                        Some(entry.index.clone())
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            let index = match cached {
+                Some(index) => index,
+                None => {
+                    let scanned = KeyIndex::scan(&mut conn, request).await?;
+                    if scanned.keys.len() <= KEY_INDEX_CACHE_MAX_KEYS {
+                        *self.key_index_cache.lock().await = Some(CachedKeyIndex {
+                            filters: request.filters.clone(),
+                            order_by: request.order_by.clone(),
+                            index: scanned.clone(),
+                            scanned_at: Instant::now(),
+                        });
+                    }
+                    scanned
+                }
+            };
+            return keys_table_page_with_index(&mut conn, request, index).await;
         }
         key_table_page(&mut conn, request).await
     }
@@ -191,7 +239,8 @@ impl RedisSession {
         if let Some(message) = connection_state_command_error(&command, &argv) {
             return Err(AppError::Unsupported(message.into()));
         }
-        if self.profile.read_only && !is_read_command(&argv) {
+        let read_only_cmd = is_read_command(&argv);
+        if self.profile.read_only && !read_only_cmd {
             return Err(AppError::Unsupported("profile is read-only".into()));
         }
         let max_rows = max_rows
@@ -204,6 +253,9 @@ impl RedisSession {
         let started = Instant::now();
         let mut conn = self.conn();
         let value: Value = cmd.query_async(&mut conn).await?;
+        if !read_only_cmd {
+            self.invalidate_key_index_cache().await;
+        }
         Ok(value_to_query_response(
             &argv,
             value,
@@ -216,6 +268,7 @@ impl RedisSession {
         if self.profile.read_only {
             return Err(AppError::Unsupported("profile is read-only".into()));
         }
+        self.invalidate_key_index_cache().await;
         let mut conn = self.conn();
         if batch.schema == "keys" && batch.table == "all" {
             return apply_key_index_mutations(&mut conn, batch).await;
@@ -278,8 +331,13 @@ async fn open_connection(
 ) -> ConnectAttempt {
     let info = connection_info(profile, password, tls)?;
     let connection = if tls {
-        let tls_config =
-            crate::tls::build_client_config(&profile.tls_mode, profile.ca_cert_path.as_deref())?;
+        let tls_mode = profile.tls_mode.clone();
+        let ca_cert_path = profile.ca_cert_path.clone();
+        let tls_config = tokio::task::spawn_blocking(move || {
+            crate::tls::build_client_config(&tls_mode, ca_cert_path.as_deref())
+        })
+        .await
+        .map_err(|error| AppError::Database(error.to_string()))??;
         let server_name = crate::tls::server_name(&profile.host)?;
         connect_rustls(
             &profile.host,
@@ -403,22 +461,28 @@ async fn tree_keys(
     budget: usize,
 ) -> AppResult<[BTreeSet<String>; KEY_TYPES.len()]> {
     let mut folders: [BTreeSet<String>; KEY_TYPES.len()] = Default::default();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut cursor = 0;
     let mut inspected = 0;
     loop {
-        let (next, keys) = scan_batch(conn, cursor, "*", None).await?;
+        let (next, mut keys) = scan_batch(conn, cursor, "*", None).await?;
         cursor = next;
         // Batches of only non-UTF-8 names still count, so the pass ends.
         inspected += keys.len().max(1);
-        let types = key_types(conn, &keys).await?;
-        for (key, key_type) in keys.into_iter().zip(types) {
-            if let Some(folder) = KEY_TYPES
-                .iter()
-                .position(|known| *known == key_type)
-                .map(|index| &mut folders[index])
-                && folder.len() < TREE_KEYS_PER_TYPE
-            {
-                folder.insert(key);
+        // SCAN can return the same key across batches; skip already-seen keys
+        // before sending pipelined TYPE commands.
+        keys.retain(|key| seen.insert(key.clone()));
+        if !keys.is_empty() {
+            let types = key_types(conn, &keys).await?;
+            for (key, key_type) in keys.into_iter().zip(types) {
+                if let Some(folder) = KEY_TYPES
+                    .iter()
+                    .position(|known| *known == key_type)
+                    .map(|index| &mut folders[index])
+                    && folder.len() < TREE_KEYS_PER_TYPE
+                {
+                    folder.insert(key);
+                }
             }
         }
         if cursor == 0
@@ -506,6 +570,7 @@ async fn key_types(conn: &mut MultiplexedConnection, keys: &[String]) -> AppResu
 
 /// The key index's keys: everything matching the request's key-name filters,
 /// deduplicated and in the requested key order.
+#[derive(Clone)]
 struct KeyIndex {
     keys: Vec<String>,
     /// Without filters and ordered by key name, a page is a slice of `keys`
@@ -595,13 +660,13 @@ impl KeyIndex {
     }
 }
 
-async fn keys_table_page(
+async fn keys_table_page_with_index(
     conn: &mut MultiplexedConnection,
     request: &TablePageRequest,
+    index: KeyIndex,
 ) -> AppResult<TablePage> {
     let metadata = key_index_metadata();
     let limit = request.limit.clamp(1, MAX_PAGE_SIZE);
-    let index = KeyIndex::scan(conn, request).await?;
     let offset = usize::try_from(request.offset).unwrap_or(0);
     let take = usize::try_from(limit).unwrap_or(0);
     let (page_rows, total) = if index.pages_by_key {
@@ -2296,33 +2361,50 @@ fn json_from_redis(value: Value) -> JsonValue {
 
 fn bulk_bytes_to_json(bytes: Vec<u8>) -> JsonValue {
     if bytes.len() <= MAX_VALUE_BYTES {
-        match String::from_utf8(bytes) {
-            Ok(text) => return JsonValue::String(text),
-            Err(error) => return bulk_to_json(error.as_bytes()),
-        }
+        return match String::from_utf8(bytes) {
+            Ok(text) => JsonValue::String(text),
+            Err(error) => binary_hex_to_json(error.as_bytes()),
+        };
     }
     bulk_to_json(&bytes)
 }
 
 fn bulk_to_json(bytes: &[u8]) -> JsonValue {
-    match std::str::from_utf8(bytes) {
-        Ok(text) if text.len() > MAX_VALUE_BYTES => JsonValue::String(format!(
+    if bytes.len() <= MAX_VALUE_BYTES {
+        return match std::str::from_utf8(bytes) {
+            Ok(text) => JsonValue::String(text.to_owned()),
+            Err(_) => binary_hex_to_json(bytes),
+        };
+    }
+    // Only validate the bounded prefix we actually display so multi-megabyte
+    // values don't pay a full-buffer UTF-8 scan.
+    let prefix_len = bytes.len().min(MAX_VALUE_BYTES + 3);
+    match std::str::from_utf8(&bytes[..prefix_len]) {
+        Ok(text) => JsonValue::String(format!(
             "{}{TRUNCATION_MARKER}",
             &text[..text.floor_char_boundary(MAX_VALUE_BYTES)]
         )),
-        Ok(text) => JsonValue::String(text.to_owned()),
-        // Binary values are capped like text: the hex of the first 256 KiB.
-        Err(_) => {
-            let shown = &bytes[..bytes.len().min(MAX_VALUE_BYTES)];
-            let mut text = String::with_capacity(2 + shown.len() * 2 + TRUNCATION_MARKER.len());
-            text.push_str("\\x");
-            push_hex(&mut text, shown);
-            if shown.len() < bytes.len() {
-                text.push_str(TRUNCATION_MARKER);
-            }
-            JsonValue::String(text)
+        Err(error) if error.error_len().is_none() => {
+            // A multi-byte character straddled `prefix_len`; everything before
+            // `valid_up_to()` is valid UTF-8.
+            let valid = std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default();
+            let end = valid.floor_char_boundary(MAX_VALUE_BYTES.min(valid.len()));
+            JsonValue::String(format!("{}{TRUNCATION_MARKER}", &valid[..end]))
         }
+        Err(_) => binary_hex_to_json(bytes),
     }
+}
+
+fn binary_hex_to_json(bytes: &[u8]) -> JsonValue {
+    // Binary values are capped like text: the hex of the first 256 KiB.
+    let shown = &bytes[..bytes.len().min(MAX_VALUE_BYTES)];
+    let mut text = String::with_capacity(2 + shown.len() * 2 + TRUNCATION_MARKER.len());
+    text.push_str("\\x");
+    push_hex(&mut text, shown);
+    if shown.len() < bytes.len() {
+        text.push_str(TRUNCATION_MARKER);
+    }
+    JsonValue::String(text)
 }
 
 /// Key names are table names and mutation targets, so a lossy or hex preview

@@ -13,7 +13,7 @@ use dbm_core::sql_text::{
 use dbm_ui::a11y::{Node, Role};
 use dbm_ui::icons::{self, Icon};
 use dbm_ui::input::{Key, Modifiers};
-use dbm_ui::text_edit::{EditState, TextEdit, layout_lines, locate};
+use dbm_ui::text_edit::{EditState, LineSpan, TextEdit, layout_lines, line_of, locate};
 use dbm_ui::widgets::{icon_button, primary_button, secondary_button};
 use dbm_ui::{
     Color32, CursorIcon, Dir, Id, Layer, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, Vec2, pos2,
@@ -33,34 +33,41 @@ fn editor_font() -> dbm_ui::Font {
     theme::ui(12.5)
 }
 
-fn script_hash(engine: DatabaseEngine, text: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (engine == DatabaseEngine::Redis, text).hash(&mut h);
-    h.finish()
-}
+type SpansKey = (u64, bool, u64, usize);
+type LinesKey = (u64, u64, usize);
 
 struct TargetCache {
-    key: (u64, usize, usize, usize),
+    key: (u64, bool, u64, usize, usize, usize),
     target: Option<ExecutionTarget>,
 }
 
 thread_local! {
     /// The last highlighted script and its colour spans; tokenizing runs
-    /// only when the text changes.
-    static SPANS: RefCell<(u64, Rc<[(usize, Color32)]>)> =
-        RefCell::new((0, Rc::from([])));
+    /// only when the tab's SQL revision changes.
+    static SPANS: RefCell<Option<(SpansKey, Rc<[(usize, Color32)]>)>> =
+        const { RefCell::new(None) };
     /// The last execution target, cached across toolbar and active-band passes.
     static TARGET: RefCell<Option<TargetCache>> = const { RefCell::new(None) };
+    /// Cached line spans for the active SQL tab.
+    static LINES: RefCell<Option<(LinesKey, Rc<[LineSpan]>)>> = const { RefCell::new(None) };
 }
 
 fn cached_execution_target(
+    tab_id: u64,
     engine: DatabaseEngine,
+    revision: u64,
     text: &str,
     from: usize,
     to: usize,
 ) -> Option<ExecutionTarget> {
-    let key = (script_hash(engine, text), text.len(), from, to);
+    let key = (
+        tab_id,
+        engine == DatabaseEngine::Redis,
+        revision,
+        text.len(),
+        from,
+        to,
+    );
     TARGET.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(entry) = cache.as_ref()
@@ -77,26 +84,50 @@ fn cached_execution_target(
     })
 }
 
-fn spans(engine: DatabaseEngine, text: &str) -> Rc<[(usize, Color32)]> {
-    let key = script_hash(engine, text);
+fn spans(tab_id: u64, engine: DatabaseEngine, revision: u64, text: &str) -> Rc<[(usize, Color32)]> {
+    let key = (
+        tab_id,
+        engine == DatabaseEngine::Redis,
+        revision,
+        text.len(),
+    );
     SPANS.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.0 != key {
-            let mut out = Vec::new();
-            for token in highlight(engine, text) {
-                let color = match token.kind {
-                    TokenKind::Keyword => Color32::from_rgb(0xc6, 0x9c, 0xff),
-                    TokenKind::String => Color32::from_rgb(0x9f, 0xd8, 0x8a),
-                    TokenKind::Number => Color32::from_rgb(0xf0, 0xb1, 0x4c),
-                    TokenKind::Comment => theme::FAINT,
-                    TokenKind::QuotedIdentifier => theme::ACCENT_TEXT,
-                };
-                out.push((token.from, color));
-                out.push((token.to, theme::TEXT));
-            }
-            *cache = (key, out.into());
+        if let Some((cached, spans)) = cache.as_ref()
+            && *cached == key
+        {
+            return Rc::clone(spans);
         }
-        Rc::clone(&cache.1)
+        let mut out = Vec::new();
+        for token in highlight(engine, text) {
+            let color = match token.kind {
+                TokenKind::Keyword => Color32::from_rgb(0xc6, 0x9c, 0xff),
+                TokenKind::String => Color32::from_rgb(0x9f, 0xd8, 0x8a),
+                TokenKind::Number => Color32::from_rgb(0xf0, 0xb1, 0x4c),
+                TokenKind::Comment => theme::FAINT,
+                TokenKind::QuotedIdentifier => theme::ACCENT_TEXT,
+            };
+            out.push((token.from, color));
+            out.push((token.to, theme::TEXT));
+        }
+        let spans: Rc<[(usize, Color32)]> = out.into();
+        *cache = Some((key, Rc::clone(&spans)));
+        spans
+    })
+}
+
+fn cached_lines(tab_id: u64, revision: u64, text: &str) -> Rc<[LineSpan]> {
+    let key = (tab_id, revision, text.len());
+    LINES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((cached, lines)) = cache.as_ref()
+            && *cached == key
+        {
+            return Rc::clone(lines);
+        }
+        let lines: Rc<[LineSpan]> = layout_lines(text, true).into();
+        *cache = Some((key, Rc::clone(&lines)));
+        lines
     })
 }
 
@@ -144,10 +175,16 @@ impl Workbench {
         let redis = engine == DatabaseEngine::Redis;
         let running = self.busy(RequestKind::Query, Some(tab_id));
         let exporting = self.exporting(tab_id);
-        let target =
-            self.tabs.iter().find(|t| t.id == tab_id).and_then(|t| {
-                cached_execution_target(engine, &t.sql, t.selection.0, t.selection.1)
-            });
+        let target = self.tabs.iter().find(|t| t.id == tab_id).and_then(|t| {
+            cached_execution_target(
+                tab_id,
+                engine,
+                t.sql_revision,
+                &t.sql,
+                t.selection.0,
+                t.selection.1,
+            )
+        });
         let run_label = match target.as_ref().map(|t| t.kind) {
             Some(ExecutionKind::Selection) => "Run selection",
             _ if redis => "Run command",
@@ -205,7 +242,10 @@ impl Workbench {
                 .show(&mut row)
                 .on_any_hover_text(tip);
             if refresh.clicked {
-                run = tab.last_executed.clone().map(|sql| (sql, true));
+                run = tab
+                    .last_executed
+                    .as_deref()
+                    .map(|sql| (sql.to_owned(), true));
                 self.focus_editor = Some(tab_id);
             }
             let left = row.available_rect();
@@ -294,9 +334,10 @@ impl Workbench {
         {
             t.selection = (sql.len(), sql.len());
             // One undo step, so Ctrl+Z brings back what the pick replaced.
-            let mut st = EditState::load(ui, Id::new(("sql-editor", tab_id))).unwrap_or_default();
-            st.replace_all(&mut t.sql, sql);
-            st.store(ui, Id::new(("sql-editor", tab_id)));
+            EditState::with_mut(ui, Id::new(("sql-editor", tab_id)), |st| {
+                st.replace_all(&mut t.sql, sql);
+            });
+            t.bump_sql();
             self.focus_editor = Some(tab_id);
         }
         let card_inner = card.shrink(1.0);
@@ -466,19 +507,19 @@ impl Workbench {
             Some((open.start, open.items.get(index)?.clone())).filter(|_| replaceable)
         });
         if let Some((start, word)) = accepted {
-            tab.sql.replace_range(start..end, &word);
+            EditState::with_mut(ui, editor_id, |st| {
+                st.replace_range(&mut tab.sql, start..end, &word);
+            });
             let cursor = start + word.len();
             tab.selection = (cursor, cursor);
-            let mut st = EditState::load(ui, editor_id).unwrap_or_default();
-            st.set_caret(cursor);
-            st.store(ui, editor_id);
+            tab.bump_sql();
             completion = None;
         }
         completion = completion.filter(|c| !c.items.is_empty());
 
         let font = editor_font();
         let lh = font.line_height();
-        let lines = layout_lines(&tab.sql, true);
+        let lines = cached_lines(tab_id, tab.sql_revision, &tab.sql);
         let line_count = lines.len();
         // Gutter: right-aligned numbers left of a hairline.
         let digits = line_count.to_string().len().max(1);
@@ -513,13 +554,7 @@ impl Workbench {
             let row_y = |line: usize| origin.y + line as f32 * lh;
             // `.cm-activeLine`: the caret's row, while focused.
             if focused {
-                let (line, _) = locate(
-                    p.fonts(),
-                    &tab.sql,
-                    &lines,
-                    font,
-                    tab.selection.1.min(tab.sql.len()),
-                );
+                let line = line_of(&lines, tab.selection.1.min(tab.sql.len()));
                 p.rect_filled(
                     Rect::from_ltrb(
                         full_width.left(),
@@ -535,10 +570,11 @@ impl Workbench {
             // the statement Ctrl+Enter would run.
             let (from, to) = tab.selection;
             if from == to
-                && let Some(t) = cached_execution_target(engine, &tab.sql, from, to)
+                && let Some(t) =
+                    cached_execution_target(tab_id, engine, tab.sql_revision, &tab.sql, from, to)
             {
-                let (a, _) = locate(p.fonts(), &tab.sql, &lines, font, t.from);
-                let (b, _) = locate(p.fonts(), &tab.sql, &lines, font, t.to);
+                let a = line_of(&lines, t.from);
+                let b = line_of(&lines, t.to);
                 let band = Rect::from_ltrb(
                     full_width.left(),
                     row_y(a),
@@ -567,16 +603,24 @@ impl Workbench {
                 );
             }
         }
-        let colors = move |text: &str| spans(engine, text);
+        let rev = tab.sql_revision;
+        let colors = move |text: &str| spans(tab_id, engine, rev, text);
         let previous = tab.selection;
         let out = TextEdit::multiline(editor_id, &mut tab.sql)
             .font(font)
             .frameless()
             .margin(EDITOR_MARGIN.x, EDITOR_MARGIN.y)
             .colors(&colors)
+            .revision(rev)
             .name("SQL editor")
             .show_in(ui, text_rect);
         tab.selection = out.selection;
+        if out.response.changed {
+            tab.bump_sql();
+        }
+        if out.scroll != scroll || out.selection != previous || out.response.changed {
+            ui.ctx.request_rerun();
+        }
         // Open or refine keyword completion after typing an identifier.
         let (from, to) = tab.selection;
         if out.response.changed && from == to {
@@ -605,19 +649,38 @@ impl Workbench {
         }
         if let Some(open) = &completion {
             let lines = if out.response.changed {
-                layout_lines(&tab.sql, true)
+                cached_lines(tab_id, tab.sql_revision, &tab.sql)
             } else {
                 lines
             };
             let (line, x) = locate(&ui.ctx.fonts, &tab.sql, &lines, font, to);
             let o = out.text_origin;
-            let anchor = Pos2 {
-                x: o.x + x,
-                y: o.y + (line + 1) as f32 * lh + 2.0,
-            };
+            let screen = ui.ctx.screen_rect();
             let item_h = 22.0;
             let size = vec2(180.0, open.items.len() as f32 * item_h + 8.0);
-            let area = Rect::from_min_size(anchor, size);
+            let pad = 6.0;
+            let px = (o.x + x).clamp(
+                screen.left() + pad,
+                (screen.right() - size.x - pad).max(screen.left() + pad),
+            );
+            let below_y = o.y + (line + 1) as f32 * lh + 2.0;
+            let above_y = o.y + line as f32 * lh - size.y - 2.0;
+            let py = if below_y + size.y <= screen.bottom() - pad {
+                below_y
+            } else if above_y >= screen.top() + pad {
+                above_y
+            } else {
+                below_y.clamp(
+                    screen.top() + pad,
+                    (screen.bottom() - size.y - pad).max(screen.top() + pad),
+                )
+            };
+            let area = Rect::from_min_size(Pos2 { x: px, y: py }, size);
+            // Keep editor focus while clicking inside the completion popup so
+            // end_frame does not drop focus and destroy it before the pick.
+            if ui.ctx.press().is_some_and(|p| area.contains(p)) {
+                ui.ctx.request_focus(editor_id);
+            }
             let mut picked = None;
             ui.area(Layer::Popup, area, |ui| {
                 let _ = ui.interact(area, editor_id.with("completion-bg"), Sense::HOVER);
@@ -634,10 +697,12 @@ impl Workbench {
                     );
                     let id = editor_id.with(("completion", index));
                     let resp = ui.interact(r, id, Sense::CLICK.unfocusable());
-                    let mut node = Node::new(id.0, Role::ListItem, item, r);
-                    node.selected = Some(index == open.selected);
-                    ui.a11y(node);
                     let selected = index == open.selected;
+                    ui.a11y_with(|| {
+                        let mut node = Node::new(id.0, Role::ListItem, item, r);
+                        node.selected = Some(selected);
+                        node
+                    });
                     let mut p = ui.painter();
                     if selected || resp.hovered {
                         p.rect_filled(r, 5.0, theme::ACCENT_STRONG);
@@ -653,20 +718,24 @@ impl Workbench {
                             theme::TEXT
                         },
                     );
-                    if resp.clicked {
+                    if resp.pressed || resp.clicked {
                         picked = Some(index);
                     }
                 }
             });
-            if let Some(index) = picked {
-                let word = open.items[index].clone();
-                tab.sql.replace_range(open.start..to, &word);
+            if let Some(index) = picked
+                && open.start <= to
+                && tab.sql.is_char_boundary(open.start)
+                && let Some(word) = open.items.get(index).cloned()
+            {
+                EditState::with_mut(ui, editor_id, |st| {
+                    st.replace_range(&mut tab.sql, open.start..to, &word);
+                });
                 let cursor = open.start + word.len();
                 tab.selection = (cursor, cursor);
-                let mut st = EditState::load(ui, editor_id).unwrap_or_default();
-                st.set_caret(cursor);
-                st.store(ui, editor_id);
+                tab.bump_sql();
                 ui.ctx.request_focus(editor_id);
+                ui.ctx.request_rerun();
                 completion = None;
             }
         }
@@ -674,7 +743,8 @@ impl Workbench {
         let tab = self.tabs.iter().find(|t| t.id == tab_id)?;
         if run_pressed {
             let (from, to) = tab.selection;
-            return execution_target(engine, &tab.sql, from, to).map(|t| t.sql);
+            return cached_execution_target(tab_id, engine, tab.sql_revision, &tab.sql, from, to)
+                .map(|t| t.sql);
         }
         None
     }
@@ -756,11 +826,11 @@ impl Workbench {
                     let response = ui.interact(rect, id, Sense::CLICK).on_hover_text_with(|| {
                         format!("{} ms\n\n{}", entry.duration_ms, entry.sql)
                     });
-                    if ui.ctx.a11y_enabled() {
+                    ui.a11y_with(|| {
                         let mut node = Node::new(id.0, Role::ListItem, &entry.sql, rect);
                         node.focusable = true;
-                        ui.a11y(node);
-                    }
+                        node
+                    });
                     let hovered = response.hovered;
                     let mut p = ui.painter();
                     if hovered {
@@ -903,17 +973,15 @@ impl Workbench {
             .map(|c| dbm_core::cell_values::numeric_column(&c.data_type))
             .collect();
         let widths_id = Id::new(("result-widths", tab_id));
-        let mut widths: Vec<f32> = c
-            .ctx
-            .take_data::<Vec<f32>>(widths_id)
-            .filter(|w| w.len() == result.columns.len())
-            .unwrap_or_else(|| {
-                // Like the desktop's auto-width table, columns share the full
-                // width when they would otherwise leave it empty.
-                let w = ((grid_rect.width() - 2.0) / result.columns.len() as f32)
-                    .max(DEFAULT_COLUMN_WIDTH);
-                vec![w; result.columns.len()]
-            });
+        let col_count = result.columns.len();
+        let mut widths = std::mem::take(c.ctx.data_mut::<Vec<f32>>(widths_id, Vec::new));
+        if widths.len() != col_count {
+            // Like the desktop's auto-width table, columns share the full
+            // width when they would otherwise leave it empty.
+            let w = ((grid_rect.width() - 2.0) / col_count as f32).max(DEFAULT_COLUMN_WIDTH);
+            widths.clear();
+            widths.resize(col_count, w);
+        }
         {
             let mut g = c.child(grid_rect, Dir::Down);
             g.set_clip(grid_rect.shrink(1.0));
@@ -936,7 +1004,7 @@ impl Workbench {
         }
         c.painter()
             .rect_stroke(grid_rect, 10.0, Stroke::new(1.0, theme::BORDER));
-        c.ctx.insert_data(widths_id, widths);
+        *c.ctx.data_mut::<Vec<f32>>(widths_id, Vec::new) = widths;
         if export {
             self.save_result(tab_id);
         }

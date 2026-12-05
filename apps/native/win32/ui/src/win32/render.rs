@@ -59,11 +59,24 @@ pub fn wide(s: &str) -> Vec<u16> {
 
 /// DirectWrite: the Red Hat Mono collection, text formats and glyph advances.
 pub struct Text {
-    pub dwrite: IDWriteFactory5,
-    fonts: IDWriteFontCollection1,
-    formats: RefCell<HashMap<(u32, u8), IDWriteTextFormat>>,
-    faces: RefCell<HashMap<u8, (IDWriteFontFace, f32)>>,
     layouts: RefCell<LayoutCache>,
+    faces: RefCell<HashMap<u8, (IDWriteFontFace, f32)>>,
+    formats: RefCell<HashMap<(u32, u8), IDWriteTextFormat>>,
+    fonts: std::mem::ManuallyDrop<IDWriteFontCollection1>,
+    loader: IDWriteInMemoryFontFileLoader,
+    pub dwrite: IDWriteFactory5,
+}
+
+impl Drop for Text {
+    fn drop(&mut self) {
+        self.layouts.get_mut().map.clear();
+        self.faces.get_mut().clear();
+        self.formats.get_mut().clear();
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut self.fonts);
+            let _ = self.dwrite.UnregisterFontFileLoader(&self.loader);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -85,23 +98,35 @@ impl Text {
             let dwrite: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let loader = dwrite.CreateInMemoryFontFileLoader()?;
             dwrite.RegisterFontFileLoader(&loader)?;
-            let builder = dwrite.CreateFontSetBuilder()?;
-            for data in RED_HAT_MONO {
-                let file = loader.CreateInMemoryFontFileReference(
-                    &dwrite,
-                    data.as_ptr().cast(),
-                    data.len() as u32,
-                    None,
-                )?;
-                builder.AddFontFile(&file)?;
-            }
-            let fonts = dwrite.CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)?;
+            let fonts = (|| -> Result<IDWriteFontCollection1> {
+                unsafe {
+                    let builder = dwrite.CreateFontSetBuilder()?;
+                    for data in RED_HAT_MONO {
+                        let file = loader.CreateInMemoryFontFileReference(
+                            &dwrite,
+                            data.as_ptr().cast(),
+                            data.len() as u32,
+                            None,
+                        )?;
+                        builder.AddFontFile(&file)?;
+                    }
+                    dwrite.CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)
+                }
+            })();
+            let fonts = match fonts {
+                Ok(fonts) => fonts,
+                Err(err) => {
+                    let _ = dwrite.UnregisterFontFileLoader(&loader);
+                    return Err(err);
+                }
+            };
             Ok(Rc::new(Text {
-                dwrite,
-                fonts,
-                formats: RefCell::default(),
-                faces: RefCell::default(),
                 layouts: RefCell::default(),
+                faces: RefCell::default(),
+                formats: RefCell::default(),
+                fonts: std::mem::ManuallyDrop::new(fonts),
+                loader,
+                dwrite,
             }))
         }
     }
@@ -130,7 +155,7 @@ impl Text {
         let f = unsafe {
             let f = self.dwrite.CreateTextFormat(
                 w!("Red Hat Mono"),
-                &self.fonts,
+                &*self.fonts,
                 Self::weight(font),
                 Self::style(font),
                 DWRITE_FONT_STRETCH_NORMAL,
@@ -276,15 +301,16 @@ impl FontBackend for DWriteMetrics {
 
 pub struct Renderer {
     pub text: Rc<Text>,
-    d3d: ID3D11Device,
-    factory: ID2D1Factory,
-    dc: ID2D1DeviceContext,
-    swap: Option<IDXGISwapChain1>,
-    dcomp: Option<IDCompositionDevice>,
-    _target: Option<IDCompositionTarget>,
+    backbuffer: Option<(ID2D1Bitmap1, u32)>,
     _visual: Option<IDCompositionVisual>,
+    _target: Option<IDCompositionTarget>,
+    dcomp: Option<IDCompositionDevice>,
+    swap: Option<IDXGISwapChain1>,
     brush: ID2D1SolidColorBrush,
     round: ID2D1StrokeStyle,
+    dc: ID2D1DeviceContext,
+    factory: ID2D1Factory,
+    d3d: ID3D11Device,
     size: (u32, u32),
     /// Minimized: the swap chain is one pixel and nothing is presented.
     parked: bool,
@@ -316,15 +342,16 @@ impl Renderer {
             )?;
             let mut r = Renderer {
                 text,
-                d3d,
-                factory: factory0,
-                dc,
-                swap: None,
-                dcomp: None,
-                _target: None,
+                backbuffer: None,
                 _visual: None,
+                _target: None,
+                dcomp: None,
+                swap: None,
                 brush,
                 round,
+                dc,
+                factory: factory0,
+                d3d,
                 size: (width.max(1), height.max(1)),
                 parked: false,
             };
@@ -372,6 +399,27 @@ impl Renderer {
         }
     }
 
+    /// Releases the DirectComposition target and swap chain bound to the
+    /// window so a replacement renderer can attach to the same `HWND`.
+    pub fn detach(&mut self) {
+        unsafe {
+            self.dc.SetTarget(None);
+        }
+        self.backbuffer = None;
+        self._visual = None;
+        if let Some(target) = self._target.take() {
+            unsafe {
+                let _ = target.SetRoot(None);
+            }
+        }
+        if let Some(dcomp) = self.dcomp.take() {
+            unsafe {
+                let _ = dcomp.Commit();
+            }
+        }
+        self.swap = None;
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         let size = (width.max(1), height.max(1));
         self.parked = false;
@@ -379,6 +427,7 @@ impl Renderer {
             return;
         }
         self.size = size;
+        self.backbuffer = None;
         if let Some(swap) = &self.swap {
             unsafe {
                 self.dc.SetTarget(None);
@@ -401,6 +450,10 @@ impl Renderer {
     /// and stops presenting until the next `resize`: nothing shows the
     /// buffers, and a maximized 4K window's two take 66 MB of video memory.
     pub fn park(&mut self) {
+        self.backbuffer = None;
+        unsafe {
+            self.dc.SetTarget(None);
+        }
         self.resize(1, 1);
         self.parked = true;
     }
@@ -433,17 +486,35 @@ impl Renderer {
         let Some(swap) = self.swap.clone().filter(|_| !self.parked) else {
             return Ok(());
         };
+        let scale_bits = scale.to_bits();
+        let bmp = match &self.backbuffer {
+            Some((bmp, bits)) if *bits == scale_bits => bmp.clone(),
+            _ => {
+                self.backbuffer = None;
+                unsafe {
+                    let surface: IDXGISurface = swap.GetBuffer(0)?;
+                    let bmp = self.dc.CreateBitmapFromDxgiSurface(
+                        &surface,
+                        Some(&Self::target_props(scale, true)),
+                    )?;
+                    self.backbuffer = Some((bmp.clone(), scale_bits));
+                    bmp
+                }
+            }
+        };
         unsafe {
-            let surface: IDXGISurface = swap.GetBuffer(0)?;
-            let bmp = self
-                .dc
-                .CreateBitmapFromDxgiSurface(&surface, Some(&Self::target_props(scale, true)))?;
             self.dc.SetTarget(&bmp);
             self.draw(list, scale, clear);
             let result = self.dc.EndDraw(None, None);
             self.dc.SetTarget(None);
+            if result.is_err() {
+                self.backbuffer = None;
+            }
             result?;
-            swap.Present(sync_interval, DXGI_PRESENT(0)).ok()?;
+            if let Err(err) = swap.Present(sync_interval, DXGI_PRESENT(0)).ok() {
+                self.backbuffer = None;
+                return Err(err);
+            }
         }
         self.text.end_frame();
         Ok(())
@@ -761,10 +832,6 @@ impl Renderer {
             sink.Close().ok()?;
             Some(geo)
         }
-    }
-
-    pub fn text(&self) -> Rc<Text> {
-        self.text.clone()
     }
 
     /// Renders `list` off screen at `scale` and writes a PNG.

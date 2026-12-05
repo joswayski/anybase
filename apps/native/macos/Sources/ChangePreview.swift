@@ -17,8 +17,9 @@ final class ChangePreviewController {
         close()
         self.row = row
         let bounds = window.frame
-        let width = min(680, max(380, ChangePreviewCard.idealWidth(pending: pending, columns: columns)), bounds.width - 32)
-        let card = ChangePreviewCard(pending: pending, columns: columns, width: width) { [weak self] in
+        let changes = ChangePreviewCard.changedColumns(pending: pending, columns: columns)
+        let width = min(680, max(380, ChangePreviewCard.idealWidth(changes: changes)), bounds.width - 32)
+        let card = ChangePreviewCard(deleted: pending.deleted, changes: changes, width: width) { [weak self] in
             self?.close()
             onDiscard()
         }
@@ -76,24 +77,43 @@ final class ChangePreviewController {
     }
 }
 
+private struct ColumnDiff {
+    let column: String
+    let before: String
+    let after: String
+}
+
 private final class ChangePreviewCard: PanelView {
+    private static let maxDiffChars = 2_000
     var onHover: ((Bool) -> Void)?
 
-    /// Wide enough for two value boxes of the longest changed value.
-    static func idealWidth(pending: PendingRow, columns: [Column]) -> CGFloat {
-        let longest = columns.indices.compactMap { index -> Int? in
+    private static func capped(_ text: String) -> String {
+        text.count > maxDiffChars ? String(text.prefix(maxDiffChars)) : text
+    }
+
+    static func changedColumns(pending: PendingRow, columns: [Column]) -> [ColumnDiff] {
+        guard !pending.deleted else { return [] }
+        return columns.indices.compactMap { index in
             guard index < pending.original.count, index < pending.changes.count,
                   !jsonValuesEqual(pending.changes[index], pending.original[index]) else { return nil }
-            return max(displayValue(pending.original[index]).count, displayValue(pending.changes[index]).count)
-        }.max() ?? 0
+            return ColumnDiff(
+                column: columns[index].name,
+                before: displayValue(pending.original[index]),
+                after: displayValue(pending.changes[index])
+            )
+        }
+    }
+
+    /// Wide enough for two value boxes of the longest changed value.
+    static func idealWidth(changes: [ColumnDiff]) -> CGFloat {
+        let longest = changes.map { max($0.before.count, $0.after.count) }.max() ?? 0
         return CGFloat(min(longest, 42)) * 7 * 2 + 90
     }
 
-    init(pending: PendingRow, columns: [Column], width: CGFloat, onDiscard: @escaping () -> Void) {
+    init(deleted: Bool, changes: [ColumnDiff], width: CGFloat, onDiscard: @escaping () -> Void) {
         super.init(fill: Graphite.popover)
         radius = 10
         outline = Graphite.borderStrong
-        let deleted = pending.deleted
         let dot = PanelView(fill: deleted ? Graphite.danger : Graphite.modified)
         dot.radius = 3.5
         dot.widthAnchor.constraint(equalToConstant: 7).isActive = true
@@ -108,12 +128,9 @@ private final class ChangePreviewCard: PanelView {
         if deleted {
             rows.append(label("This row will be deleted when changes are saved.", font: Graphite.ui(12), color: Graphite.muted))
         } else {
-            for index in columns.indices where index < pending.original.count && index < pending.changes.count
-                && !jsonValuesEqual(pending.changes[index], pending.original[index]) {
-                rows.append(Self.diffRow(column: columns[index].name,
-                                         before: displayValue(pending.original[index]),
-                                         after: displayValue(pending.changes[index]),
-                                         textWidth: (width - 24 - 16 - 16) / 2 - 16))
+            let textWidth = (width - 24 - 16 - 16) / 2 - 16
+            for change in changes {
+                rows.append(Self.diffRow(column: change.column, before: change.before, after: change.after, textWidth: textWidth))
             }
         }
         let stack = vstack(rows, spacing: 10)
@@ -125,7 +142,7 @@ private final class ChangePreviewCard: PanelView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
+        trackingAreas.filter { $0.owner === self }.forEach(removeTrackingArea)
         addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
     }
 
@@ -134,7 +151,7 @@ private final class ChangePreviewCard: PanelView {
 
     /// `.change-diff`: a top rule, the mono column name, then Before → After.
     private static func diffRow(column: String, before: String, after: String, textWidth: CGFloat) -> NSView {
-        let diff = Helpers.inlineDiff(before: before, after: after)
+        let diff = Helpers.inlineDiff(before: capped(before), after: capped(after))
         let rule = PanelView(fill: Graphite.border)
         rule.heightAnchor.constraint(equalToConstant: 1).isActive = true
         let name = label(column, font: Graphite.mono(11.5, .medium), color: Graphite.secondary)

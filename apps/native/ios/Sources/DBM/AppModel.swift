@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import UIKit
 
 @MainActor
 final class AppModel: ObservableObject {
@@ -22,6 +23,7 @@ final class AppModel: ObservableObject {
     @Published var notice: String?
     @Published var privacyEpoch = 0
     private var started = false
+    private var disposeTaskID: UIBackgroundTaskIdentifier = .invalid
     let bridge = Bridge()
     var isDemo: Bool { bridge.demo }
     var grid: GridData { showingTable ? tableGrid : queryGrid }
@@ -39,22 +41,37 @@ final class AppModel: ObservableObject {
         self?.profiles = (value as? [[String: Any]] ?? []).map { Profile($0["profile"] as? [String: Any] ?? [:]) }.sorted { $0.name < $1.name }
     } }
     func save(_ draft: ProfileDraft, completion: @escaping (Bool) -> Void) {
-        send(["command": "saveProfile", "input": draft.input]) { [weak self] _ in self?.loadProfiles(); completion(true) } failure: { _ in completion(false) }
+        // Plain save never retains a password in Rust memory; clear any prior
+        // in-memory password for this profile while preserving saved fields.
+        var sanitized = draft
+        sanitized.password = ""
+        send(["command": "saveProfile", "input": sanitized.input]) { [weak self] _ in
+            self?.loadProfiles()
+            completion(true)
+        } failure: { _ in completion(false) }
     }
     func saveAndConnect(_ draft: ProfileDraft, completion: @escaping (Bool) -> Void) {
         send(["command": "saveProfile", "input": draft.input]) { [weak self] value in
             guard let self, let object = value as? [String: Any] else { completion(false); return }
             let profile = Profile(object)
-            profiles.removeAll { $0.id == profile.id }
-            profiles.append(profile); profiles.sort { $0.name < $1.name }
-            connect(profile); completion(true)
+            self.profiles.removeAll { $0.id == profile.id }
+            self.profiles.append(profile); self.profiles.sort { $0.name < $1.name }
+            self.connect(profile) { [weak self] ok in
+                if ok {
+                    completion(true)
+                } else {
+                    // Release the in-memory password stored by saveProfile when connect fails.
+                    self?.bridge.call(["command": "disconnect", "profile_id": profile.id]) { _ in }
+                    completion(false)
+                }
+            }
         } failure: { _ in completion(false) }
     }
     /// Parses a connection URL with the desktop's Rust parser. Errors arrive as
     /// `.failure` for the form to show inline, not as the global alert.
     func parseConnectionURL(_ url: String, completion: @escaping @MainActor (Result<[String: Any], Error>) -> Void) {
         let epoch = privacyEpoch
-        bridge.call(["command": "parseConnectionUrl", "url": url]) { [weak self] result in
+        bridge.helper(["command": "parseConnectionUrl", "url": url]) { [weak self] result in
             guard let self, self.privacyEpoch == epoch else { return }
             completion(result.map { $0 as? [String: Any] ?? [:] })
         }
@@ -63,13 +80,39 @@ final class AppModel: ObservableObject {
         send(["command": "testProfile", "input": draft.input]) { _ in completion(true) } failure: { _ in completion(false) }
     }
     func delete(_ profile: Profile) { send(["command": "deleteProfile", "profile_id": profile.id]) { [weak self] _ in self?.loadProfiles() } }
-    func connect(_ profile: Profile) {
-        send(["command": "connect", "profile_id": profile.id]) { [weak self] value in
-            guard let self, let object = value as? [String: Any] else { return }
-            active = profile
-            databases = (object["databases"] as? [[String: Any]] ?? []).filter { $0["isConnectable"] as? Bool ?? true }.compactMap { $0["name"] as? String }
-            database = profile.database; route = .workspace; sql = profile.engine == .redis ? "PING" : "SELECT 1"
-            lastExecuted = nil; queryGrid = GridData(); tableGrid = GridData(); showingTable = false; selectedTable = nil; schema = []; loadSchema()
+    func connect(_ profile: Profile, completion: ((Bool) -> Void)? = nil) {
+        guard !loading else { completion?(false); return }
+        let doConnect: () -> Void = { [weak self] in
+            guard let self else { completion?(false); return }
+            self.send(["command": "connect", "profile_id": profile.id]) { [weak self] value in
+                guard let self, let object = value as? [String: Any] else { completion?(false); return }
+                let connected = (object["profile"] as? [String: Any]).map(Profile.init) ?? profile
+                self.active = connected
+                self.databases = (object["databases"] as? [[String: Any]] ?? []).filter { $0["isConnectable"] as? Bool ?? true }.compactMap { $0["name"] as? String }
+                self.database = connected.database
+                self.route = .workspace
+                self.sql = connected.engine == .redis ? "PING" : "SELECT 1"
+                self.lastExecuted = nil; self.queryGrid = GridData(); self.tableGrid = GridData(); self.showingTable = false; self.selectedTable = nil; self.schema = []
+                self.loadSchema()
+                completion?(true)
+            } failure: { _ in
+                completion?(false)
+            }
+        }
+        if let previousID = active?.id, previousID != profile.id {
+            send(["command": "disconnect", "profile_id": previousID]) { [weak self] _ in
+                if self?.active?.id == previousID {
+                    self?.active = nil; self?.databases = []; self?.database = ""
+                    self?.schema = []; self?.queryGrid = GridData(); self?.tableGrid = GridData()
+                    self?.showingTable = false; self?.selectedTable = nil; self?.lastExecuted = nil
+                    self?.route = .connections
+                }
+                doConnect()
+            } failure: { _ in
+                doConnect()
+            }
+        } else {
+            doConnect()
         }
     }
     func switchDatabase(_ name: String) { guard let active else { return }; send(["command": "connectDatabase", "profile_id": active.id, "database": name]) { [weak self] _ in self?.database = name; self?.lastExecuted = nil; self?.queryGrid = GridData(); self?.tableGrid = GridData(); self?.showingTable = false; self?.selectedTable = nil; self?.schema = []; self?.loadSchema() } }
@@ -95,12 +138,29 @@ final class AppModel: ObservableObject {
         privacyEpoch += 1; started = false; loading = false
         active = nil; sql = ""; lastExecuted = nil; queryGrid = GridData(); tableGrid = GridData(); showingTable = false; schema = []; databases = []; database = ""
         selectedTable = nil; error = nil; notice = nil; route = .connections
-        bridge.dispose()
+        endDisposeBackgroundTask()
+        let epoch = privacyEpoch
+        disposeTaskID = UIApplication.shared.beginBackgroundTask(withName: "DisposeDatabaseSession") { [weak self] in
+            Task { @MainActor [weak self] in self?.endDisposeBackgroundTask(ifEpoch: epoch) }
+        }
+        bridge.dispose { [weak self] in
+            self?.endDisposeBackgroundTask(ifEpoch: epoch)
+        }
+    }
+    private func endDisposeBackgroundTask(ifEpoch epoch: Int? = nil) {
+        if let epoch, privacyEpoch != epoch { return }
+        guard disposeTaskID != .invalid else { return }
+        let id = disposeTaskID
+        disposeTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(id)
     }
     func disconnect() { background(); start() }
 
     private func send(_ request: [String: Any], success: @escaping (Any) -> Void, failure: ((Error) -> Void)? = nil) {
-        guard !loading else { return }
+        guard !loading else {
+            failure?(BridgeError.message("Another request is already in progress."))
+            return
+        }
         let epoch = privacyEpoch
         loading = true; error = nil
         bridge.call(request) { [weak self] result in

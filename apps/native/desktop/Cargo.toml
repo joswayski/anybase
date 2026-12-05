@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 dbm-core = { path = "../../../crates/dbm-core" }
 dbm-update = { path = "../../../crates/dbm-update" }
+directories.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }

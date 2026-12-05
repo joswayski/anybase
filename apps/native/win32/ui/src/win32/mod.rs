@@ -167,7 +167,8 @@ pub(crate) struct State {
     hwnd: HWND,
     ctx: Context,
     app: Box<dyn App>,
-    renderer: render::Renderer,
+    renderer: Option<render::Renderer>,
+    text: Rc<render::Text>,
     _platform: Rc<WinPlatform>,
     events: Vec<Event>,
     start: Instant,
@@ -175,7 +176,10 @@ pub(crate) struct State {
     size_px: (u32, u32),
     cursor: CursorIcon,
     pub(crate) tree: Tree,
+    last_a11y_query: Option<Instant>,
     dirty: bool,
+    minimized: bool,
+    buttons_down: u8,
     next_frame: Option<Instant>,
     high_surrogate: Option<u16>,
     tracking: bool,
@@ -297,7 +301,7 @@ pub fn run(options: Options, make: impl FnOnce(Waker) -> Box<dyn App>) -> Result
             hwnd: RefCell::new(hwnd),
         });
         let mut ctx = Context::new(
-            Fonts::new(Box::new(render::DWriteMetrics(text))),
+            Fonts::new(Box::new(render::DWriteMetrics(text.clone()))),
             platform.clone(),
         );
         ctx.set_a11y_enabled(false);
@@ -308,7 +312,8 @@ pub fn run(options: Options, make: impl FnOnce(Waker) -> Box<dyn App>) -> Result
                 hwnd,
                 ctx,
                 app,
-                renderer,
+                renderer: Some(renderer),
+                text,
                 _platform: platform,
                 events: Vec::new(),
                 start: Instant::now(),
@@ -316,7 +321,10 @@ pub fn run(options: Options, make: impl FnOnce(Waker) -> Box<dyn App>) -> Result
                 size_px,
                 cursor: CursorIcon::Default,
                 tree: Tree::default(),
+                last_a11y_query: None,
                 dirty: true,
+                minimized: false,
+                buttons_down: 0,
                 next_frame: None,
                 high_surrogate: None,
                 tracking: false,
@@ -357,12 +365,16 @@ pub fn run(options: Options, make: impl FnOnce(Waker) -> Box<dyn App>) -> Result
                 if s.closing {
                     return INFINITE;
                 }
-                let now = Instant::now();
-                if s.next_frame.is_some_and(|t| t <= now) {
-                    s.next_frame = None;
-                    s.dirty = true;
+                if !s.minimized {
+                    let now = Instant::now();
+                    if s.next_frame.is_some_and(|t| t <= now) {
+                        s.next_frame = None;
+                        s.dirty = true;
+                    }
                 }
-                if s.dirty {
+                if s.dirty
+                    && (!s.minimized || s.events.iter().any(|e| matches!(e, Event::CloseRequested)))
+                {
                     s.frame();
                 }
                 if s.app.should_exit() {
@@ -370,19 +382,23 @@ pub fn run(options: Options, make: impl FnOnce(Waker) -> Box<dyn App>) -> Result
                     let _ = DestroyWindow(s.hwnd);
                     return 0;
                 }
-                let wait = match s.next_frame {
-                    _ if s.dirty => 0,
-                    Some(t) => {
-                        let nanos = t.saturating_duration_since(Instant::now()).as_nanos();
-                        if nanos == 0 {
-                            0
-                        } else {
-                            // Round up sub-millisecond waits so we sleep at least 1 ms
-                            // instead of busy-spinning until the deadline passes.
-                            nanos.div_ceil(1_000_000).min(u32::MAX as u128) as u32
+                let wait = if s.minimized {
+                    INFINITE
+                } else {
+                    match s.next_frame {
+                        _ if s.dirty => 0,
+                        Some(t) => {
+                            let nanos = t.saturating_duration_since(Instant::now()).as_nanos();
+                            if nanos == 0 {
+                                0
+                            } else {
+                                // Round up sub-millisecond waits so we sleep at least 1 ms
+                                // instead of busy-spinning until the deadline passes.
+                                nanos.div_ceil(1_000_000).min(u32::MAX as u128) as u32
+                            }
                         }
+                        None => INFINITE,
                     }
-                    None => INFINITE,
                 };
                 if wait > 0 {
                     wait.min(s.write_frame_log())
@@ -422,12 +438,32 @@ fn read_placement(path: &std::path::Path) -> Option<(i32, i32, i32, i32, bool)> 
 }
 
 impl State {
+    pub(crate) fn touch_a11y(&mut self) {
+        self.last_a11y_query = Some(Instant::now());
+    }
+
     fn frame(&mut self) {
-        self.frame_with_sync(true);
+        self.frame_inner(true, false);
     }
 
     fn frame_with_sync(&mut self, sync: bool) {
+        self.frame_inner(sync, false);
+    }
+
+    fn frame_inner(&mut self, sync: bool, force_a11y: bool) {
         self.dirty = false;
+        let recent_query = self
+            .last_a11y_query
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30));
+        if !force_a11y
+            && self.ctx.a11y_enabled()
+            && !recent_query
+            && !unsafe { UiaClientsAreListening().as_bool() }
+        {
+            self.ctx.set_a11y_enabled(false);
+            self.tree = Tree::default();
+            self.last_a11y_query = None;
+        }
         let screen = vec2(
             self.size_px.0 as f32 / self.scale,
             self.size_px.1 as f32 / self.scale,
@@ -468,31 +504,42 @@ impl State {
         let Some(out) = output else { return };
         let changed = self.last_list.as_ref() != Some(&out.list);
         if changed {
-            if let Err(e) =
-                self.renderer
+            if self.renderer.is_none() {
+                let (w, h) = self.size_px;
+                match render::Renderer::new(Some(self.hwnd), self.text.clone(), w.max(1), h.max(1))
+                {
+                    Ok(rebuilt) => self.renderer = Some(rebuilt),
+                    Err(err) => eprintln!("renderer create failed: {err}"),
+                }
+            }
+            let present_err = self.renderer.as_mut().and_then(|renderer| {
+                renderer
                     .present(&out.list, self.scale, BACKGROUND, u32::from(sync))
-            {
+                    .err()
+            });
+            if let Some(e) = present_err {
                 let code = e.code();
                 if code == D2DERR_RECREATE_TARGET
                     || code == DXGI_ERROR_DEVICE_REMOVED
                     || code == DXGI_ERROR_DEVICE_RESET
                 {
+                    // Detach and drop the old DirectComposition target bound to
+                    // `hwnd` before creating a replacement for the same window.
+                    if let Some(mut old) = self.renderer.take() {
+                        old.detach();
+                    }
                     let (w, h) = self.size_px;
                     match render::Renderer::new(
                         Some(self.hwnd),
-                        self.renderer.text(),
+                        self.text.clone(),
                         w.max(1),
                         h.max(1),
                     ) {
-                        Ok(rebuilt) => {
-                            self.renderer = rebuilt;
+                        Ok(mut rebuilt) => {
                             self.last_list = None;
-                            let _ = self.renderer.present(
-                                &out.list,
-                                self.scale,
-                                BACKGROUND,
-                                u32::from(sync),
-                            );
+                            let _ =
+                                rebuilt.present(&out.list, self.scale, BACKGROUND, u32::from(sync));
+                            self.renderer = Some(rebuilt);
                         }
                         Err(rebuild_err) => eprintln!("renderer recreate failed: {rebuild_err}"),
                     }
@@ -505,9 +552,8 @@ impl State {
         }
         if let Some(path) = self.app.snapshot_path() {
             let (w, h) = self.size_px;
-            if let Err(e) = self
-                .renderer
-                .snapshot(&out.list, w, h, self.scale, BACKGROUND, &path)
+            if let Some(renderer) = &self.renderer
+                && let Err(e) = renderer.snapshot(&out.list, w, h, self.scale, BACKGROUND, &path)
             {
                 eprintln!("snapshot {} failed: {e}", path.display());
             }
@@ -545,8 +591,13 @@ impl State {
             }
         }
         if self.ctx.a11y_enabled() {
-            let focus_changed = out.a11y.focus != self.tree.focus;
-            self.tree = out.a11y;
+            let tree = if out.rerun {
+                self.ctx.take_a11y_tree()
+            } else {
+                out.a11y
+            };
+            let focus_changed = tree.focus != self.tree.focus;
+            self.tree = tree;
             if focus_changed {
                 uia::focus_changed(&self.tree);
             }
@@ -725,9 +776,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 // Outside the state borrow: UIA calls straight back into the providers.
                 if lp.0 as i32 == UiaRootObjectId {
                     with_state(|s| {
+                        s.touch_a11y();
                         if !s.ctx.a11y_enabled() {
                             s.ctx.set_a11y_enabled(true);
-                            s.frame();
+                            s.frame_inner(true, true);
                         }
                     });
                     return UiaReturnRawElementProvider(hwnd, wp, lp, &uia::root());
@@ -755,11 +807,18 @@ unsafe fn handle(s: &mut State, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRES
     unsafe {
         let button = |s: &mut State, button: Button, pressed: bool, double: bool| {
             let pos = s.dip(lp);
+            let bit = 1u8 << (button as u8);
             if pressed {
-                SetCapture(s.hwnd);
+                if s.buttons_down == 0 {
+                    SetCapture(s.hwnd);
+                }
+                s.buttons_down |= bit;
                 let _ = SetFocus(Some(s.hwnd));
             } else {
-                let _ = ReleaseCapture();
+                s.buttons_down &= !bit;
+                if s.buttons_down == 0 {
+                    let _ = ReleaseCapture();
+                }
             }
             s.push(Event::PointerButton {
                 pos,
@@ -785,11 +844,17 @@ unsafe fn handle(s: &mut State, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRES
                 let w = (lp.0 & 0xffff) as u32;
                 let h = ((lp.0 >> 16) & 0xffff) as u32;
                 if wp.0 == SIZE_MINIMIZED as usize {
-                    s.renderer.park();
+                    s.minimized = true;
+                    if let Some(r) = &mut s.renderer {
+                        r.park();
+                    }
                     s.last_list = None;
                 } else if w > 0 && h > 0 {
+                    s.minimized = false;
                     s.size_px = (w, h);
-                    s.renderer.resize(w, h);
+                    if let Some(r) = &mut s.renderer {
+                        r.resize(w, h);
+                    }
                     s.last_list = None;
                     // Resizing runs a modal loop: draw now without waiting for VSync.
                     s.frame_with_sync(false);
@@ -816,7 +881,9 @@ unsafe fn handle(s: &mut State, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRES
                 let (w, h) = (client.right - client.left, client.bottom - client.top);
                 if w > 0 && h > 0 {
                     s.size_px = (w as u32, h as u32);
-                    s.renderer.resize(w as u32, h as u32);
+                    if let Some(r) = &mut s.renderer {
+                        r.resize(w as u32, h as u32);
+                    }
                 }
                 s.last_list = None;
                 s.frame_with_sync(false);
@@ -940,11 +1007,15 @@ unsafe fn handle(s: &mut State, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRES
                 Some(LRESULT(0))
             }
             WM_CAPTURECHANGED => {
-                s.push(Event::PointerGone);
+                if lp.0 != s.hwnd.0 as isize {
+                    s.buttons_down = 0;
+                    s.push(Event::CaptureLost);
+                }
                 Some(LRESULT(0))
             }
             WM_KILLFOCUS => {
                 s.high_surrogate = None;
+                s.buttons_down = 0;
                 s.push(Event::FocusLost);
                 Some(LRESULT(0))
             }

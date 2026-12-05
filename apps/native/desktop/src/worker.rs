@@ -55,15 +55,17 @@ pub enum Lane {
 impl Command {
     pub fn lane(&self) -> Lane {
         match self {
-            Self::LoadProfiles | Self::TestProfile(_) | Self::ConnectionUrl(..) => Lane::App,
+            Self::LoadProfiles
+            | Self::TestProfile(_)
+            | Self::ConnectionUrl(..)
+            | Self::History(..) => Lane::App,
             // Saving an existing profile closes its session.
             Self::SaveProfile(input) => input.id.map_or(Lane::App, Lane::Profile),
             Self::DeleteProfile(id)
             | Self::Connect(id)
             | Self::SwitchDatabase(id, _)
             | Self::Disconnect(id)
-            | Self::Schema(id)
-            | Self::History(id, _) => Lane::Profile(*id),
+            | Self::Schema(id) => Lane::Profile(*id),
             Self::Query(request) => Lane::Profile(request.profile_id),
             Self::Table(request) => Lane::Profile(request.profile_id),
             Self::Mutate(batch) => Lane::Profile(batch.profile_id),
@@ -115,7 +117,7 @@ pub struct Worker {
 
 impl Worker {
     pub fn start(wake: crate::Wake, demo: bool) -> Self {
-        Self::serve(wake, move || {
+        Self::serve_with_shutdown(wake, move || {
             let backend = Arc::new(if demo {
                 Backend::Demo(tokio::sync::Mutex::new(DemoBackend::new()))
             } else {
@@ -124,21 +126,50 @@ impl Worker {
                     Err(error) => Backend::Unavailable(error.to_string()),
                 }
             });
-            move |command| {
+            let shutdown_backend = backend.clone();
+            let execute = move |command| {
                 let backend = backend.clone();
                 async move { backend.execute(command).await }
-            }
+            };
+            let shutdown = move || {
+                let backend = shutdown_backend.clone();
+                async move {
+                    if let Backend::Live(state) = backend.as_ref() {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            state.close_all(),
+                        )
+                        .await;
+                    }
+                }
+            };
+            (execute, shutdown)
         })
     }
 
     /// Answers commands with the executor `open` returns, each lane in order
     /// and the lanes concurrently. `open` runs on the worker thread, so
     /// opening the local store never delays the first frame.
+    #[cfg(test)]
     fn serve<Open, Execute, Answer>(wake: crate::Wake, open: Open) -> Self
     where
         Open: FnOnce() -> Execute + Send + 'static,
         Execute: Fn(Command) -> Answer + Send + Sync + 'static,
         Answer: Future<Output = Result<Payload, String>> + Send + 'static,
+    {
+        Self::serve_with_shutdown(wake, move || (open(), || async {}))
+    }
+
+    fn serve_with_shutdown<Open, Execute, Answer, Shutdown, ShutdownFut>(
+        wake: crate::Wake,
+        open: Open,
+    ) -> Self
+    where
+        Open: FnOnce() -> (Execute, Shutdown) + Send + 'static,
+        Execute: Fn(Command) -> Answer + Send + Sync + 'static,
+        Answer: Future<Output = Result<Payload, String>> + Send + 'static,
+        Shutdown: FnOnce() -> ShutdownFut + Send + 'static,
+        ShutdownFut: Future<Output = ()> + Send + 'static,
     {
         let (work_tx, work_rx) = mpsc::channel::<Work>();
         let (done_tx, done_rx) = mpsc::channel();
@@ -150,7 +181,8 @@ impl Worker {
                     .enable_all()
                     .build()
                     .expect("database runtime");
-                let execute = Arc::new(open());
+                let (execute, shutdown) = open();
+                let execute = Arc::new(execute);
                 let mut lanes = HashMap::new();
                 while let Ok(work) = work_rx.recv() {
                     let lane = work.command.lane();
@@ -171,6 +203,8 @@ impl Worker {
                         lanes.remove(&lane);
                     }
                 }
+                drop(lanes);
+                runtime.block_on(shutdown());
             })
             .expect("start database worker");
         Self {
@@ -280,15 +314,16 @@ async fn execute_live(state: &Arc<AppState>, command: Command) -> Result<Payload
         }
         Command::DeleteProfile(id) => {
             state.disconnect(id).await;
-            let state = state.clone();
+            let state_copy = state.clone();
             blocking(move || {
-                state
+                state_copy
                     .credentials
                     .delete_password(id)
                     .map_err(string_error)?;
-                state.store.delete_profile(id).map_err(string_error)
+                state_copy.store.delete_profile(id).map_err(string_error)
             })
             .await?;
+            state.prune_lifecycle(id);
             Payload::Deleted(id)
         }
         Command::Connect(id) => {

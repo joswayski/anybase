@@ -17,6 +17,24 @@ use crate::state::{
 };
 use crate::ui;
 
+/// Live widget handles for the connection form, updated in place by
+/// [`refresh`] so toggling password visibility, picking colors, showing
+/// feedback, or async keychain `PASSWORD_LOAD` completing never rebuilds
+/// the modal or steals focus/scroll.
+pub struct FormWidgets {
+    fields: gtk::Box,
+    preview: gtk::Entry,
+    show_url: gtk::CheckButton,
+    password: gtk::Entry,
+    reveal: gtk::Button,
+    swatches: Vec<(&'static str, gtk::Box)>,
+    custom_color: gtk::ColorDialogButton,
+    feedback: gtk::Label,
+    delete: Option<gtk::Button>,
+    test: gtk::Button,
+    save: gtk::Button,
+}
+
 /// What the open dialog shows; a change rebuilds it.
 pub fn signature(state: &State) -> String {
     if let Some(id) = state.confirm_delete {
@@ -24,13 +42,7 @@ pub fn signature(state: &State) -> String {
         return format!("delete|{id}|{busy}");
     }
     if let Some(form) = &state.profile_form {
-        return format!(
-            "form|{:?}|{}|{}|{:?}",
-            form.id,
-            form.revision,
-            state.profile_form_busy(),
-            form.feedback
-        );
+        return format!("form|{:?}|{}", form.id, form.revision);
     }
     if let Some(confirm) = &state.confirm_query {
         return format!("query|{}|{}", confirm.tab, confirm.sql);
@@ -75,11 +87,96 @@ pub fn dismiss(state: &mut State) {
     state.confirm_export = None;
 }
 
-/// Per-render updates that need no rebuild. Dialogs change only through
-/// their signature today, so there is nothing to do between rebuilds.
-pub fn refresh(_app: &App, _state: &State) {}
+/// Per-render in-place updates for the connection form that preserve focus
+/// and scroll position.
+pub fn refresh(app: &App, state: &State) {
+    if state.confirm_delete.is_some() {
+        return;
+    }
+    let Some(form) = &state.profile_form else {
+        return;
+    };
+    let widgets = app.form_widgets.borrow();
+    let Some(widgets) = widgets.as_ref() else {
+        return;
+    };
+    let busy = state.profile_form_busy();
+    widgets.fields.set_sensitive(!busy);
+    let url_text = url_preview_text(form);
+    if widgets.preview.text() != url_text {
+        widgets.preview.set_text(&url_text);
+        widgets.preview.set_tooltip_text(Some(&url_text));
+    }
+    if widgets.show_url.is_active() != form.show_url_password {
+        widgets.show_url.set_active(form.show_url_password);
+    }
+    if gtk::prelude::EntryExt::is_visible(&widgets.password) != form.show_password {
+        widgets.password.set_visibility(form.show_password);
+    }
+    let placeholder = password_placeholder(form);
+    if widgets.password.placeholder_text().as_deref() != Some(placeholder) {
+        widgets.password.set_placeholder_text(Some(placeholder));
+    }
+    if form.password_loaded && !form.password_edited && widgets.password.text() != form.password {
+        widgets.password.set_text(&form.password);
+    }
+    ui::set_button_text(
+        &widgets.reveal,
+        if form.show_password { "Hide" } else { "Show" },
+    );
+    for (color, dot) in &widgets.swatches {
+        if form.color.eq_ignore_ascii_case(color) {
+            dot.add_css_class("swatch-selected");
+        } else {
+            dot.remove_css_class("swatch-selected");
+        }
+    }
+    if let Ok(rgba) = gtk::gdk::RGBA::parse(&form.color)
+        && widgets.custom_color.rgba() != rgba
+    {
+        widgets.custom_color.set_rgba(&rgba);
+    }
+    match &form.feedback {
+        Some((kind, message)) => {
+            crate::app::set_text(&widgets.feedback, message);
+            for class in ["info", "success", "error"] {
+                widgets.feedback.remove_css_class(class);
+            }
+            widgets.feedback.add_css_class(match kind {
+                FeedbackKind::Info => "info",
+                FeedbackKind::Success => "success",
+                FeedbackKind::Error => "error",
+            });
+            widgets.feedback.set_visible(true);
+        }
+        None => {
+            widgets.feedback.set_visible(false);
+        }
+    }
+    if let Some(delete) = &widgets.delete {
+        delete.set_sensitive(!busy);
+    }
+    let testing = busy && !form.saving;
+    ui::set_button_text(
+        &widgets.test,
+        if testing {
+            "Testing…"
+        } else {
+            "Test connection"
+        },
+    );
+    widgets.test.set_sensitive(!busy);
+    let save_label = match (&form.feedback, form.saving) {
+        (Some((FeedbackKind::Info, _)), true) => "Testing…",
+        (_, true) => "Connecting…",
+        _ => "Save & connect",
+    };
+    ui::set_button_text(&widgets.save, save_label);
+    widgets.save.set_sensitive(!busy);
+}
 
 pub fn build(app: &App, state: &State) -> Option<gtk::Widget> {
+    *app.form_widgets.borrow_mut() = None;
     let (content, width) = if let Some(id) = state.confirm_delete {
         (delete_dialog(app, state, id), 420)
     } else if let Some(form) = &state.profile_form {
@@ -523,6 +620,16 @@ fn field(
     entry
 }
 
+fn password_placeholder(form: &ProfileForm) -> &'static str {
+    if form.password_load_failed {
+        "Enter password"
+    } else if form.id.is_some() && !form.password_loaded {
+        "Loading saved password…"
+    } else {
+        "Stored in OS keychain"
+    }
+}
+
 fn url_preview_text(form: &ProfileForm) -> String {
     if form.password_loaded {
         display_connection_url(&form.input(), form.show_url_password).unwrap_or_else(|e| e)
@@ -641,7 +748,11 @@ fn form_dialog(app: &App, state: &State, form: &ProfileForm) -> gtk::Box {
     let handle = app.clone();
     show_url.connect_toggled(move |check| {
         let on = check.is_active();
-        update_form(&handle, |form| form.show_url_password = on);
+        handle.update(|state| {
+            if let Some(form) = &mut state.profile_form {
+                form.show_url_password = on;
+            }
+        });
     });
     url_options.append(&show_url);
     let import = ui::button(
@@ -719,6 +830,7 @@ fn form_dialog(app: &App, state: &State, form: &ProfileForm) -> gtk::Box {
     );
     fields.append(&labeled("Name", &name));
     let colors = ui::hbox(6);
+    let mut swatches = Vec::with_capacity(CONNECTION_COLORS.len());
     for color in CONNECTION_COLORS {
         let swatch = gtk::Button::new();
         swatch.add_css_class("swatch-button");
@@ -729,7 +841,14 @@ fn form_dialog(app: &App, state: &State, form: &ProfileForm) -> gtk::Box {
         swatch.set_child(Some(&dot));
         swatch.set_tooltip_text(Some(&format!("Use connection color {color}")));
         let handle = app.clone();
-        swatch.connect_clicked(move |_| update_form(&handle, |form| form.color = color.into()));
+        swatch.connect_clicked(move |_| {
+            handle.update(|state| {
+                if let Some(form) = &mut state.profile_form {
+                    form.color = color.into();
+                }
+            });
+        });
+        swatches.push((color, dot));
         colors.append(&swatch);
     }
     let custom = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
@@ -753,8 +872,10 @@ fn form_dialog(app: &App, state: &State, form: &ProfileForm) -> gtk::Box {
             byte(rgba.green()),
             byte(rgba.blue())
         );
-        update_form(&handle, |form| {
-            if !form.color.eq_ignore_ascii_case(&hex) {
+        handle.update(|state| {
+            if let Some(form) = &mut state.profile_form
+                && !form.color.eq_ignore_ascii_case(&hex)
+            {
                 form.color = hex;
             }
         });
@@ -807,13 +928,7 @@ fn form_dialog(app: &App, state: &State, form: &ProfileForm) -> gtk::Box {
     password.set_hexpand(true);
     password.set_visibility(form.show_password);
     password.set_text(&form.password);
-    password.set_placeholder_text(Some(if form.password_load_failed {
-        "Enter password"
-    } else if form.id.is_some() && !form.password_loaded {
-        "Loading saved password…"
-    } else {
-        "Stored in OS keychain"
-    }));
+    password.set_placeholder_text(Some(password_placeholder(form)));
     let handle = app.clone();
     let preview_ref = preview.downgrade();
     password.connect_changed(move |entry| {
@@ -842,7 +957,11 @@ fn form_dialog(app: &App, state: &State, form: &ProfileForm) -> gtk::Box {
     );
     let handle = app.clone();
     reveal.connect_clicked(move |_| {
-        update_form(&handle, |form| form.show_password = !form.show_password);
+        handle.update(|state| {
+            if let Some(form) = &mut state.profile_form {
+                form.show_password = !form.show_password;
+            }
+        });
     });
     let password_row = ui::hbox(8);
     password_row.append(&password);
@@ -911,28 +1030,32 @@ fn form_dialog(app: &App, state: &State, form: &ProfileForm) -> gtk::Box {
     fields.append(&read_only);
     fields.append(&startup);
     content.append(&fields);
+    let feedback = body("", &["feedback"]);
     if let Some((kind, message)) = &form.feedback {
-        let feedback = body(message, &["feedback"]);
+        feedback.set_text(message);
         feedback.add_css_class(match kind {
             FeedbackKind::Info => "info",
             FeedbackKind::Success => "success",
             FeedbackKind::Error => "error",
         });
-        content.append(&feedback);
+    } else {
+        feedback.set_visible(false);
     }
+    content.append(&feedback);
     content.append(&body(
         "Passwords are stored in your operating system credential manager and are never written to Anybase's profile database.",
         &["note"],
     ));
     let actions = ui::hbox(8);
     actions.set_margin_top(8);
-    if form.id.is_some() {
+    let delete = form.id.is_some().then(|| {
         let delete = ui::button("danger-button", None, "Delete", "");
         delete.set_sensitive(!busy);
         let handle = app.clone();
         delete.connect_clicked(move |_| handle.update(State::request_delete_profile));
         actions.append(&delete);
-    }
+        delete
+    });
     actions.append(&ui::spacer());
     let testing = busy && !form.saving;
     let test = ui::button(
@@ -961,6 +1084,19 @@ fn form_dialog(app: &App, state: &State, form: &ProfileForm) -> gtk::Box {
     actions.append(&save);
     actions.add_css_class("dialog-actions");
     content.append(&actions);
+    *app.form_widgets.borrow_mut() = Some(FormWidgets {
+        fields,
+        preview,
+        show_url,
+        password,
+        reveal,
+        swatches,
+        custom_color: custom,
+        feedback,
+        delete,
+        test,
+        save,
+    });
     // A fresh dialog starts in its first field; a rebuild keeps quiet.
     if form.revision == 0 && form.id.is_none() {
         let name = name.downgrade();

@@ -70,8 +70,10 @@ pub struct Updates {
 
 impl Updates {
     pub fn new(wake: crate::Wake) -> Self {
-        remove_previous_executable();
-        remove_stale_update_dirs();
+        std::thread::spawn(|| {
+            remove_previous_executable();
+            remove_stale_update_dirs();
+        });
         let (sender, receiver) = mpsc::channel();
         Self {
             state: State::Idle,
@@ -173,8 +175,10 @@ impl Updates {
         let sender = self.sender.clone();
         let wake = self.wake.clone();
         std::thread::spawn(move || {
-            let directory = std::env::temp_dir().join(format!("dbm-update-{}", update.build));
-            let result = dbm_update::download(&update, &directory);
+            let result = match prepare_update_stage_dir(update.build) {
+                Ok(directory) => dbm_update::download(&update, &directory),
+                Err(error) => Err(error),
+            };
             let _ = sender.send(Event::Downloaded(result));
             wake();
         });
@@ -327,17 +331,61 @@ fn appimage() -> Option<PathBuf> {
         .filter(|path| path.is_file())
 }
 
+fn update_cache_root() -> Option<PathBuf> {
+    directories::ProjectDirs::from("io", "github", "dbm")
+        .map(|dirs| dirs.cache_dir().join("updates"))
+}
+
+fn prepare_update_stage_dir(build: u64) -> Result<PathBuf, String> {
+    let root = update_cache_root().unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&root)
+        .map_err(|error| format!("Couldn't prepare the update folder: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+    }
+    let directory = root.join(format!("dbm-update-{build}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory)
+        .map_err(|error| format!("Couldn't prepare the update folder: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(directory)
+}
+
 fn remove_stale_update_dirs() {
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name
-            .to_str()
-            .is_some_and(|name| name.starts_with("dbm-update-"))
-        {
-            let _ = std::fs::remove_dir_all(entry.path());
+    let cutoff = std::time::Duration::from_secs(60 * 60);
+    let mut roots = Vec::with_capacity(2);
+    if let Some(cache) = update_cache_root() {
+        roots.push(cache);
+    }
+    roots.push(std::env::temp_dir());
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name
+                .to_str()
+                .is_some_and(|name| name.starts_with("dbm-update-"))
+            {
+                continue;
+            }
+            // Leave recently modified staging folders alone so a second
+            // launched instance cannot delete an in-progress download.
+            let is_recent = entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age < cutoff);
+            if !is_recent {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
         }
     }
 }
@@ -351,14 +399,22 @@ fn replace_and_restart(download: &Path) -> Result<(), String> {
         Some(image) => image,
         None => std::env::current_exe().map_err(failed)?,
     };
+    let mut windows_previous: Option<PathBuf> = None;
     if cfg!(windows) {
         let previous = previous_executable(&current);
         let _ = std::fs::remove_file(&previous);
         std::fs::rename(&current, &previous).map_err(failed)?;
-        if let Err(error) = std::fs::copy(download, &current) {
+        let copy_result = std::fs::copy(download, &current).map(|_| {
+            if let Ok(file) = std::fs::File::open(&current) {
+                let _ = file.sync_all();
+            }
+        });
+        if let Err(error) = copy_result {
+            let _ = std::fs::remove_file(&current);
             let _ = std::fs::rename(&previous, &current);
             return Err(failed(error));
         }
+        windows_previous = Some(previous);
     } else {
         // Copy beside the executable first so the final rename is atomic on
         // one filesystem; the running process keeps its open inode.
@@ -380,7 +436,7 @@ fn replace_and_restart(download: &Path) -> Result<(), String> {
             return Err(failed(error));
         }
     }
-    std::process::Command::new(&current)
+    if let Err(error) = std::process::Command::new(&current)
         .args(
             std::env::args_os()
                 .skip(1)
@@ -388,7 +444,13 @@ fn replace_and_restart(download: &Path) -> Result<(), String> {
         )
         .arg("--after-update")
         .spawn()
-        .map_err(failed)?;
+    {
+        if let Some(previous) = windows_previous {
+            let _ = std::fs::remove_file(&current);
+            let _ = std::fs::rename(&previous, &current);
+        }
+        return Err(failed(error));
+    }
     std::process::exit(0);
 }
 

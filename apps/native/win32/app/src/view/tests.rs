@@ -6,8 +6,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dbm_desktop::worker::Command;
+use dbm_ui::a11y::Tree;
 use dbm_ui::ctx::NullPlatform;
-use dbm_ui::input::{Event, Key, Modifiers};
+use dbm_ui::input::{Button, Event, Key, Modifiers};
 use dbm_ui::text::MonoMetrics;
 use dbm_ui::{Context, Fonts, Id, Layer, RawInput, Rect, Ui, pos2, vec2};
 
@@ -19,6 +20,7 @@ struct Harness {
     ctx: Context,
     view: View,
     time: f64,
+    last_a11y: Tree,
 }
 
 impl Harness {
@@ -35,6 +37,7 @@ impl Harness {
             ctx,
             view,
             time: 0.0,
+            last_a11y: Tree::default(),
         };
         harness.settle();
         let app = &mut harness.view.app;
@@ -72,7 +75,9 @@ impl Harness {
                 );
                 self.view.update(&mut ui);
             }
-            if !self.ctx.end_frame().rerun {
+            let out = self.ctx.end_frame();
+            if !out.rerun {
+                self.last_a11y = out.a11y;
                 break;
             }
         }
@@ -397,4 +402,108 @@ fn keys_do_not_reach_the_table_behind_a_dialog() {
     // With the dialog gone, Delete stages the selected row again.
     h.key(Modifiers::NONE, Key::Delete);
     assert_eq!(h.view.app.tables[&tab].pending.len(), 1);
+}
+
+#[test]
+fn double_clicking_query_tab_keeps_rename_open() {
+    let mut h = Harness::connected();
+    let tab = h.active_tab();
+    let tab_rect = h
+        .ctx
+        .data::<Rect>(Id::new(("tab-rect", tab)))
+        .expect("query tab rect recorded");
+    let p = tab_rect.center();
+    // Hover, then double-click the query tab.
+    h.frame(vec![Event::PointerMoved(p)]);
+    h.frame(vec![Event::PointerButton {
+        pos: p,
+        button: Button::Primary,
+        pressed: true,
+        double: true,
+    }]);
+    h.frame(vec![Event::PointerButton {
+        pos: p,
+        button: Button::Primary,
+        pressed: false,
+        double: false,
+    }]);
+    assert!(
+        h.view.app.renaming.is_some(),
+        "double-clicking a query tab must not immediately cancel rename"
+    );
+    assert_eq!(h.ctx.focused(), Some(Id::new(("tab-title-input", tab))));
+}
+
+#[test]
+fn clicking_sql_completion_inserts_word_and_supports_undo() {
+    let mut h = Harness::connected();
+    let tab = h.active_tab();
+    h.key(Modifiers::COMMAND, Key::A);
+    h.text("SEL");
+    let open = h
+        .view
+        .app
+        .completion
+        .as_ref()
+        .expect("completion popup should open after typing SEL");
+    let expected = open.items[0].clone();
+    let item_id = Id::new(("sql-editor", tab)).with(("completion", 0usize));
+    let item_rect = h
+        .last_a11y
+        .get(item_id.0)
+        .expect("completion item in accessibility tree")
+        .rect;
+    let p = item_rect.center();
+    h.frame(vec![Event::PointerMoved(p)]);
+    h.frame(vec![Event::PointerButton {
+        pos: p,
+        button: Button::Primary,
+        pressed: true,
+        double: false,
+    }]);
+    h.frame(vec![Event::PointerButton {
+        pos: p,
+        button: Button::Primary,
+        pressed: false,
+        double: false,
+    }]);
+    assert_eq!(h.sql(), expected);
+    assert!(h.view.app.completion.is_none());
+    assert_eq!(h.ctx.focused(), Some(h.editor()));
+    // Undo brings back the typed prefix.
+    h.key(Modifiers::COMMAND, Key::Z);
+    assert_eq!(h.sql(), "SEL");
+}
+
+#[test]
+fn closing_table_tab_frees_inspector_scroll_state() {
+    let mut h = Harness::connected();
+    let tab = h.open_users();
+    h.app()
+        .tables
+        .get_mut(&tab)
+        .unwrap()
+        .click_row(0, false, false);
+    h.frame(Vec::new());
+    let inspector_scroll = Id::new(("inspector", tab, false));
+    // Simulate scrolled inspector state stored under the ScrollArea's exact key.
+    h.ctx.insert_data(
+        inspector_scroll,
+        dbm_ui::scroll::ScrollState {
+            offset: vec2(0.0, 42.0),
+            ..Default::default()
+        },
+    );
+    assert!(
+        h.ctx
+            .data::<dbm_ui::scroll::ScrollState>(inspector_scroll)
+            .is_some()
+    );
+    h.key(Modifiers::COMMAND, Key::W);
+    assert!(
+        h.ctx
+            .data::<dbm_ui::scroll::ScrollState>(inspector_scroll)
+            .is_none(),
+        "closing a tab should remove its inspector scroll state"
+    );
 }

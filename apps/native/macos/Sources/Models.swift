@@ -179,21 +179,23 @@ struct Column {
 }
 
 struct TablePage {
-    let raw: [String: Any]
     let columns: [Column]
     let primaryKey: [String]
     let rows: [[Any]]
-    var total: Int? { optionalInt(raw["totalRows"]) }
-    var offset: Int { int(raw["offset"]) }
-    var limit: Int { max(1, int(raw["limit"])) }
-    var hasMore: Bool { bool(raw["hasMore"]) }
+    let total: Int?
+    let offset: Int
+    let limit: Int
+    let hasMore: Bool
 
     init(_ raw: [String: Any]) {
-        self.raw = raw
         let metadata = dictionary(raw["metadata"])
         columns = array(metadata["columns"]).map(Column.init)
         primaryKey = metadata["primaryKey"] as? [String] ?? []
         rows = raw["rows"] as? [[Any]] ?? []
+        total = optionalInt(raw["totalRows"])
+        offset = int(raw["offset"])
+        limit = max(1, int(raw["limit"]))
+        hasMore = bool(raw["hasMore"])
     }
 }
 
@@ -206,10 +208,16 @@ final class PendingRow {
 
     init(page: TablePage, row: [Any]) {
         let count = page.columns.count
-        original = Array(row.prefix(count))
-        changes = original
+        var padded = Array(row.prefix(count))
+        if padded.count < count {
+            padded.append(contentsOf: Array(repeating: NSNull() as Any, count: count - padded.count))
+        }
+        original = padded
+        changes = padded
         primaryKey = page.primaryKey.compactMap { key in
-            page.columns.firstIndex(where: { $0.name == key }).map { row[$0] }
+            page.columns.firstIndex(where: { $0.name == key }).map { index in
+                padded.indices.contains(index) ? padded[index] : NSNull()
+            }
         }
         xmin = row.count > count ? (row[count] as? String).map { $0 as Any } ?? NSNull() : NSNull()
     }
@@ -338,7 +346,9 @@ final class TableState {
     }
 
     func values(_ row: Int) -> [Any] {
-        pending[row]?.changes ?? page.map { Array($0.rows[row].prefix($0.columns.count)) } ?? []
+        if let changes = pending[row]?.changes { return changes }
+        guard let page, page.rows.indices.contains(row) else { return [] }
+        return Array(page.rows[row].prefix(page.columns.count))
     }
 
     func value(row: Int, column: Int) -> Any {
@@ -350,17 +360,23 @@ final class TableState {
         return page.rows[row][column]
     }
 
-    func stage(row: Int, column: Int, text: String) {
-        guard let page, page.rows.indices.contains(row) else { return }
-        let pendingRow = pending[row] ?? PendingRow(page: page, row: page.rows[row])
+    @discardableResult
+    func stage(row: Int, column: Int, text: String) -> Bool {
+        guard let page, page.rows.indices.contains(row), page.columns.indices.contains(column),
+              page.rows[row].indices.contains(column) else { return false }
+        let existing = pending[row]
+        let pendingRow = existing ?? PendingRow(page: page, row: page.rows[row])
+        guard pendingRow.original.indices.contains(column), pendingRow.changes.indices.contains(column) else { return false }
         let parsed = Helpers.parseCell(text, column: page.columns[column], original: pendingRow.original[column])
+        if jsonValuesEqual(pendingRow.changes[column], parsed) { return false }
         pendingRow.changes[column] = parsed
         if !pendingRow.deleted && jsonEqual(pendingRow.changes, pendingRow.original) {
+            guard existing != nil else { return false }
             pending[row] = nil
         } else {
             pending[row] = pendingRow
         }
-        dataRevision &+= 1
+        return true
     }
 
     /// Stages deletion of `rows`, or restores them when all are already staged.

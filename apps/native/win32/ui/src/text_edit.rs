@@ -13,7 +13,7 @@ use crate::text::Font;
 use crate::ui::Ui;
 
 /// Per-field memory kept between frames.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct EditState {
     /// (anchor, caret) byte offsets.
     pub selection: (usize, usize),
@@ -26,6 +26,32 @@ pub struct EditState {
     goal_x: Option<f32>,
     drag_anchor: Option<usize>,
     blink_from: f64,
+    /// Programmatic caret movement (completion, history pick) should scroll
+    /// the caret into view on the next pass.
+    reveal_caret: bool,
+    /// Cached multiline line spans for `(revision, byte_len)`.
+    lines_rev: Option<(u64, usize)>,
+    lines: Rc<[LineSpan]>,
+    /// Cached widest line width for `(font_size_bits, style_bits)` matching `lines_rev`.
+    widest: Option<(u32, u8, f32)>,
+}
+
+impl Default for EditState {
+    fn default() -> Self {
+        Self {
+            selection: (0, 0),
+            scroll: Vec2::ZERO,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            goal_x: None,
+            drag_anchor: None,
+            blink_from: 0.0,
+            reveal_caret: false,
+            lines_rev: None,
+            lines: Rc::from([]),
+            widest: None,
+        }
+    }
 }
 
 impl EditState {
@@ -40,11 +66,18 @@ impl EditState {
     }
 
     pub fn store(self, ui: &mut Ui, id: Id) {
-        ui.ctx.insert_data(id, self);
+        *ui.ctx.data_mut(id, EditState::default) = self;
+    }
+
+    /// Mutates a field's `EditState` in place without re-boxing it.
+    pub fn with_mut<R>(ui: &mut Ui, id: Id, f: impl FnOnce(&mut EditState) -> R) -> R {
+        let st = ui.ctx.data_mut(id, EditState::default);
+        f(st)
     }
 
     pub fn set_caret(&mut self, at: usize) {
         self.selection = (at, at);
+        self.reveal_caret = true;
     }
 
     /// Replaces the whole text as one undoable step (a History pick), with
@@ -54,6 +87,20 @@ impl EditState {
         *text = new;
         self.set_caret(text.len());
         self.goal_x = None;
+        self.lines_rev = None;
+        self.widest = None;
+    }
+
+    /// Replaces `range` as one undoable step (e.g. accepting a completion),
+    /// with the caret at the end of the inserted text.
+    pub fn replace_range(&mut self, text: &mut String, range: std::ops::Range<usize>, with: &str) {
+        push_undo(self, text);
+        let start = range.start;
+        text.replace_range(range, with);
+        self.set_caret(start + with.len());
+        self.goal_x = None;
+        self.lines_rev = None;
+        self.widest = None;
     }
 
     /// Selects everything in a field holding `len` bytes, so typing
@@ -84,6 +131,7 @@ pub struct TextEdit<'t> {
     colors: Option<&'t dyn Fn(&str) -> std::rc::Rc<[(usize, Color32)]>>,
     name: &'t str,
     read_only: bool,
+    revision: Option<u64>,
 }
 
 pub struct TextEditOutput {
@@ -129,6 +177,7 @@ impl<'t> TextEdit<'t> {
             colors: None,
             name: "",
             read_only: false,
+            revision: None,
         }
     }
 
@@ -218,6 +267,13 @@ impl<'t> TextEdit<'t> {
         self
     }
 
+    /// Monotonic revision of the text buffer; when unchanged, multiline line
+    /// layout and widest-line width are reused across frames and wheel ticks.
+    pub fn revision(mut self, rev: u64) -> Self {
+        self.revision = Some(rev);
+        self
+    }
+
     /// The accessible name (the field's label).
     pub fn name(mut self, name: &'t str) -> Self {
         self.name = name;
@@ -251,10 +307,35 @@ impl<'t> TextEdit<'t> {
         sense.takes_keys = true;
         sense.plain_cursor = true;
         let mut response = ui.interact(rect, id, sense);
-        let mut st = ui.ctx.take_data::<EditState>(id).unwrap_or_default();
+        let font_key = (
+            font.size.to_bits(),
+            font.bold as u8 | (font.italic as u8) << 1,
+        );
+        let (had_state, mut vs, mut cached_rc, mut cached_widest) =
+            if let Some(st) = ui.ctx.data_ref::<EditState>(id) {
+                let vs = ViewState::from_edit(st);
+                let cache_hit = self.multiline
+                    && !self.password
+                    && self
+                        .revision
+                        .is_some_and(|rev| st.lines_rev == Some((rev, self.text.len())));
+                let lines = cache_hit.then(|| Rc::clone(&st.lines));
+                let widest = cache_hit
+                    .then(|| {
+                        st.widest
+                            .filter(|&(s, b, _)| s == font_key.0 && b == font_key.1)
+                            .map(|(_, _, w)| w)
+                    })
+                    .flatten();
+                (true, vs, lines, widest)
+            } else {
+                (false, ViewState::default(), None, None)
+            };
+        let initial_view = vs;
+        let initial_selection = vs.selection;
         let len = self.text.len();
-        st.selection.0 = clamp_boundary(self.text, st.selection.0.min(len));
-        st.selection.1 = clamp_boundary(self.text, st.selection.1.min(len));
+        vs.selection.0 = clamp_boundary(self.text, vs.selection.0.min(len));
+        vs.selection.1 = clamp_boundary(self.text, vs.selection.1.min(len));
         let inner = rect
             .shrink2(self.margin)
             .with_min_x(rect.left() + self.margin.x + self.pad_left);
@@ -275,49 +356,60 @@ impl<'t> TextEdit<'t> {
         if let Some(value) = ui.ctx.take_a11y_value(id)
             && editable
         {
-            push_undo(&mut st, self.text);
-            *self.text = value;
-            st.set_caret(self.text.len());
+            sync_edit(ui, id, &mut vs, |st| {
+                push_undo(st, self.text);
+                *self.text = value;
+                st.set_caret(self.text.len());
+                st.lines_rev = None;
+                st.widest = None;
+            });
+            cached_rc = None;
+            cached_widest = None;
             response.changed = true;
         }
         // Pointer: place caret, extend with Shift, select words on double click.
-        let origin = pos2(inner.left() - st.scroll.x, inner.top() - st.scroll.y);
+        let origin = pos2(inner.left() - vs.scroll.x, inner.top() - vs.scroll.y);
         let mut cached_lines: Option<Vec<LineSpan>> = None;
         let has_pointer_edit = (response.pressed || response.dragged) && self.interactive;
         let mut focused = ui.ctx.has_focus(id);
         let has_pending_keys = self.interactive && !ui.ctx.events_empty();
         if has_pointer_edit || (focused && has_pending_keys) {
-            let lines = {
+            let mut owned_lines: Option<Vec<LineSpan>> = None;
+            {
                 let shown = display(self.text, password);
-                let lines = layout_lines(&shown, self.multiline);
+                let lines_slice: &[LineSpan] = if let Some(rc) = &cached_rc {
+                    rc
+                } else {
+                    owned_lines.insert(layout_lines(&shown, self.multiline))
+                };
                 if has_pointer_edit && let Some(p) = ui.ctx.pointer() {
                     let at = map_offset(
                         &shown,
                         self.text,
-                        hit(&ui.ctx.fonts, &shown, &lines, font, origin, p),
+                        hit(&ui.ctx.fonts, &shown, lines_slice, font, origin, p),
                     );
                     if response.pressed {
                         ui.ctx.request_focus(id);
                         focused = ui.ctx.has_focus(id);
-                        st.blink_from = ui.ctx.time();
+                        vs.blink_from = ui.ctx.time();
                         if response.double_clicked {
                             let (a, b) = word_at(self.text, at);
-                            st.selection = (a, b);
-                            st.drag_anchor = None;
+                            vs.selection = (a, b);
+                            vs.drag_anchor = None;
                         } else if ui.ctx.modifiers().shift {
-                            st.selection.1 = at;
-                            st.drag_anchor = Some(st.selection.0);
+                            vs.selection.1 = at;
+                            vs.drag_anchor = Some(vs.selection.0);
                         } else {
-                            st.selection = (at, at);
-                            st.drag_anchor = Some(at);
+                            vs.selection = (at, at);
+                            vs.drag_anchor = Some(at);
                         }
-                        st.goal_x = None;
-                    } else if let Some(anchor) = st.drag_anchor {
-                        st.selection = (anchor, at);
+                        vs.goal_x = None;
+                    } else if let Some(anchor) = vs.drag_anchor {
+                        vs.selection = (anchor, at);
                     }
                 }
-                lines
-            };
+            }
+            let mut lines_dirty = false;
             if focused && has_pending_keys {
                 let events = ui.ctx.take_events();
                 let mut rest = Vec::new();
@@ -336,12 +428,19 @@ impl<'t> TextEdit<'t> {
                             }
                             let room = self.char_limit.saturating_sub(
                                 self.text.chars().count()
-                                    - selected(self.text, st.selection).chars().count(),
+                                    - selected(self.text, vs.selection).chars().count(),
                             );
                             let t: String = t.chars().take(room).collect();
                             if !t.is_empty() {
-                                insert(self.text, &mut st, &t);
+                                sync_edit(ui, id, &mut vs, |st| {
+                                    insert(self.text, st, &t);
+                                    st.lines_rev = None;
+                                    st.widest = None;
+                                });
+                                cached_rc = None;
+                                cached_widest = None;
                                 response.changed = true;
+                                lines_dirty = true;
                             }
                         }
                         Event::Key {
@@ -349,8 +448,41 @@ impl<'t> TextEdit<'t> {
                             pressed: true,
                             modifiers,
                         } => {
-                            match self.key(ui, &mut st, key, modifiers, &lines, origin, editable) {
-                                KeyResult::Handled(changed) => response.changed |= changed,
+                            if lines_dirty
+                                && self.multiline
+                                && matches!(
+                                    key,
+                                    Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown
+                                )
+                            {
+                                owned_lines = Some(layout_lines(self.text, true));
+                                lines_dirty = false;
+                            }
+                            let lines_slice: &[LineSpan] = if let Some(v) = &owned_lines {
+                                v
+                            } else if let Some(rc) = &cached_rc {
+                                rc
+                            } else {
+                                &[]
+                            };
+                            match self.key(
+                                ui,
+                                id,
+                                &mut vs,
+                                key,
+                                modifiers,
+                                lines_slice,
+                                origin,
+                                editable,
+                            ) {
+                                KeyResult::Handled(changed) => {
+                                    if changed {
+                                        response.changed = true;
+                                        lines_dirty = true;
+                                        cached_rc = None;
+                                        cached_widest = None;
+                                    }
+                                }
                                 KeyResult::Submit => {
                                     submitted = true;
                                     ui.ctx.surrender_focus(id);
@@ -369,7 +501,7 @@ impl<'t> TextEdit<'t> {
                                     modifiers,
                                 }),
                             }
-                            st.blink_from = ui.ctx.time();
+                            vs.blink_from = ui.ctx.time();
                         }
                         other => rest.push(other),
                     }
@@ -377,62 +509,105 @@ impl<'t> TextEdit<'t> {
                 ui.ctx.put_back_events(rest);
                 focused = ui.ctx.has_focus(id);
             }
-            if !response.changed {
-                cached_lines = Some(lines);
+            if !lines_dirty && (!response.changed || !password) {
+                cached_lines = owned_lines;
             }
         }
         if response.drag_stopped || !ui.ctx.primary_down() {
-            st.drag_anchor = None;
+            vs.drag_anchor = None;
         }
         response.has_focus = focused;
-        // Lay out once (or reuse if text did not change).
+        // Lay out once (or reuse cached spans when text did not change).
         let shown = display(self.text, password);
-        let lines = cached_lines.unwrap_or_else(|| layout_lines(&shown, self.multiline));
-        // The wheel scrolls a multi-line field (the SQL editor). Only measure
-        // every line when a wheel event actually arrived this frame.
+        let mut store_lines_cache: Option<Rc<[LineSpan]>> = None;
+        let mut store_widest_cache: Option<f32> = None;
+        let owned_layout;
+        let lines_rc;
+        let lines: &[LineSpan] = if let Some(rc) = cached_rc {
+            lines_rc = rc;
+            &lines_rc
+        } else if let Some(v) = cached_lines {
+            if self.multiline && !password && !response.changed && self.revision.is_some() {
+                let rc: Rc<[LineSpan]> = v.into();
+                store_lines_cache = Some(Rc::clone(&rc));
+                lines_rc = rc;
+                &lines_rc
+            } else {
+                owned_layout = v;
+                &owned_layout
+            }
+        } else {
+            let v = layout_lines(&shown, self.multiline);
+            if self.multiline && !password && !response.changed && self.revision.is_some() {
+                let rc: Rc<[LineSpan]> = v.into();
+                store_lines_cache = Some(Rc::clone(&rc));
+                lines_rc = rc;
+                &lines_rc
+            } else {
+                owned_layout = v;
+                &owned_layout
+            }
+        };
+        // The wheel scrolls a multi-line field (the SQL editor). Measure the
+        // widest line only when a wheel event arrived and the cached width is
+        // missing.
         if self.multiline && response.hovered && ui.ctx.wheel() != Vec2::ZERO {
-            let widest = lines
-                .iter()
-                .map(|l| ui.ctx.fonts.width(&shown[l.start..l.end], font))
-                .fold(0.0, f32::max);
+            let widest = cached_widest.unwrap_or_else(|| {
+                let w = lines
+                    .iter()
+                    .map(|l| ui.ctx.fonts.width(&shown[l.start..l.end], font))
+                    .fold(0.0, f32::max);
+                if !password && !response.changed && self.revision.is_some() {
+                    store_widest_cache = Some(w);
+                }
+                w
+            });
             let content = vec2(widest + 8.0, lines.len() as f32 * lh);
             let inner = rect.shrink2(self.margin);
             let can_h = content.x > inner.width();
             let can_v = content.y > inner.height();
             if can_h || can_v {
                 let d = ui.ctx.take_wheel(can_h, can_v);
-                st.scroll.x = (st.scroll.x - d.x).clamp(0.0, (content.x - inner.width()).max(0.0));
-                st.scroll.y = (st.scroll.y - d.y).clamp(0.0, (content.y - inner.height()).max(0.0));
+                vs.scroll.x = (vs.scroll.x - d.x).clamp(0.0, (content.x - inner.width()).max(0.0));
+                vs.scroll.y = (vs.scroll.y - d.y).clamp(0.0, (content.y - inner.height()).max(0.0));
             }
         }
         let fonts = &ui.ctx.fonts;
-        let caret_shown = map_offset_rev(self.text, &shown, st.selection.1);
-        let (cl, cx) = locate(fonts, &shown, &lines, font, caret_shown);
-        // Keep the caret in view.
-        if focused {
+        let caret_shown = map_offset_rev(self.text, &shown, vs.selection.1);
+        let (cl, cx) = locate(fonts, &shown, lines, font, caret_shown);
+        // Keep the caret in view only when the caret/selection moved, text
+        // changed, or the field just gained focus—not after a wheel scroll.
+        let selection_changed = vs.selection != initial_selection;
+        let just_gained_focus = focused && ui.ctx.focused_at_frame_start() != Some(id);
+        let reveal = std::mem::take(&mut vs.reveal_caret);
+        if focused && (selection_changed || response.changed || just_gained_focus || reveal) {
             let caret_x = cx;
             let caret_y = cl as f32 * lh;
-            if caret_x - st.scroll.x > inner.width() - 2.0 {
-                st.scroll.x = caret_x - inner.width() + 2.0;
+            if caret_x - vs.scroll.x > inner.width() - 2.0 {
+                vs.scroll.x = caret_x - inner.width() + 2.0;
             }
-            if caret_x < st.scroll.x {
-                st.scroll.x = caret_x;
+            if caret_x < vs.scroll.x {
+                vs.scroll.x = caret_x;
             }
             if self.multiline {
-                if caret_y + lh - st.scroll.y > inner.height() {
-                    st.scroll.y = caret_y + lh - inner.height();
+                if caret_y + lh - vs.scroll.y > inner.height() {
+                    vs.scroll.y = caret_y + lh - inner.height();
                 }
-                if caret_y < st.scroll.y {
-                    st.scroll.y = caret_y;
+                if caret_y < vs.scroll.y {
+                    vs.scroll.y = caret_y;
                 }
             }
         }
         if !self.multiline {
-            let w = fonts.width(&shown, font);
-            st.scroll.x = st.scroll.x.min((w - inner.width() + 2.0).max(0.0)).max(0.0);
-            st.scroll.y = 0.0;
+            if vs.scroll.x > 0.0 {
+                let w = fonts.width(&shown, font);
+                vs.scroll.x = vs.scroll.x.min((w - inner.width() + 2.0).max(0.0)).max(0.0);
+            } else {
+                vs.scroll.x = 0.0;
+            }
+            vs.scroll.y = 0.0;
         }
-        let origin = pos2(inner.left() - st.scroll.x, inner.top() - st.scroll.y);
+        let origin = pos2(inner.left() - vs.scroll.x, inner.top() - vs.scroll.y);
         // Paint.
         let enabled = ui.is_enabled();
         let window_focused = ui.ctx.window_focused();
@@ -464,13 +639,15 @@ impl<'t> TextEdit<'t> {
         } else {
             self.text_color.gamma_multiply(0.6)
         };
-        let first = ((st.scroll.y / lh).floor().max(0.0)) as usize;
+        let first = ((vs.scroll.y / lh).floor().max(0.0)) as usize;
         let visible = (clip.height() / lh).ceil() as usize + 2;
+        let vis_min_x = (clip.left() - origin.x).max(0.0);
+        let vis_max_x = (clip.right() - origin.x).max(0.0);
         {
             let mut p = ui.painter_at(clip);
             let fonts = p.fonts();
             // Selection (only visible lines need measurement and rects).
-            let (a, b) = order(st.selection);
+            let (a, b) = order(vs.selection);
             if a != b && (focused || !self.interactive || self.read_only) {
                 let (a, b) = (
                     map_offset_rev(self.text, &shown, a),
@@ -488,7 +665,7 @@ impl<'t> TextEdit<'t> {
                             return None;
                         }
                         let x0 = fonts.width(&shown[line.start..s], font);
-                        let mut x1 = fonts.width(&shown[line.start..e], font);
+                        let mut x1 = x0 + fonts.width(&shown[s..e], font);
                         if b > line.end {
                             x1 += font.size * 0.4;
                         }
@@ -523,14 +700,23 @@ impl<'t> TextEdit<'t> {
             for (i, line) in lines.iter().enumerate().skip(first).take(visible) {
                 let y = origin.y + i as f32 * lh;
                 let text = &shown[line.start..line.end];
-                if spans.is_empty() {
-                    p.text(pos2(origin.x, y), text, font, color);
+                let (s, e, sx) = fonts.visible_range(text, font, vis_min_x, vis_max_x);
+                if s >= e {
                     continue;
                 }
-                // Coloured runs within the line.
-                let mut x = origin.x;
-                let mut at = line.start;
-                while at < line.end {
+                if spans.is_empty() {
+                    p.text(pos2(origin.x + sx, y), &text[s..e], font, color);
+                    continue;
+                }
+                // Coloured runs within the visible window of the line.
+                let vis_start = line.start + s;
+                let vis_end = line.start + e;
+                if span_idx < spans.len() && spans[span_idx].0 <= vis_start {
+                    span_idx += spans[span_idx..].partition_point(|(st, _)| *st <= vis_start);
+                }
+                let mut x = origin.x + sx;
+                let mut at = vis_start;
+                while at < vis_end {
                     while span_idx < spans.len() && spans[span_idx].0 <= at {
                         span_idx += 1;
                     }
@@ -541,10 +727,10 @@ impl<'t> TextEdit<'t> {
                     };
                     let next = spans
                         .get(span_idx)
-                        .map_or(line.end, |(s, _)| (*s).min(line.end))
+                        .map_or(vis_end, |(st, _)| (*st).min(vis_end))
                         .max(at + 1);
-                    let next = clamp_boundary(&shown, next.min(line.end));
-                    let next = if next <= at { line.end } else { next };
+                    let next = clamp_boundary(&shown, next.min(vis_end));
+                    let next = if next <= at { vis_end } else { next };
                     let run = &shown[at..next];
                     p.text(pos2(x, y), run, font, c);
                     x += fonts.width(run, font);
@@ -554,7 +740,7 @@ impl<'t> TextEdit<'t> {
             // Caret: blinks every half second, solid while typing; hidden
             // while another window has the keyboard.
             if focused && editable && window_focused {
-                let phase = ((time - st.blink_from) / 0.5) as i64;
+                let phase = ((time - vs.blink_from) / 0.5) as i64;
                 if phase % 2 == 0 {
                     let x = (origin.x + cx).round();
                     let y = origin.y + cl as f32 * lh;
@@ -569,7 +755,7 @@ impl<'t> TextEdit<'t> {
         if focused && editable {
             // No blink frames in a background window: it stays idle.
             if ui.ctx.window_focused() {
-                let next = 0.5 - ((time - st.blink_from) % 0.5);
+                let next = 0.5 - ((time - vs.blink_from) % 0.5);
                 ui.ctx.request_repaint_after(next);
             }
             ui.ctx.set_ime_rect(Rect::from_min_size(
@@ -578,9 +764,13 @@ impl<'t> TextEdit<'t> {
             ));
         }
         if ui.ctx.a11y_enabled() {
+            const MAX_A11Y_VALUE_BYTES: usize = 64 * 1024;
             let mut node = Node::new(id.0, Role::Edit, self.name, rect);
             node.value = Some(if self.password {
                 String::new()
+            } else if self.text.len() > MAX_A11Y_VALUE_BYTES {
+                let end = clamp_boundary(self.text, MAX_A11Y_VALUE_BYTES);
+                self.text[..end].to_owned()
             } else {
                 self.text.clone()
             });
@@ -592,14 +782,31 @@ impl<'t> TextEdit<'t> {
         if response.lost_focus || (ui.ctx.lost_pending() == Some(id) && !focused) {
             response.lost_focus = true;
         }
-        let selection = st.selection;
-        let scroll = st.scroll;
-        ui.ctx.insert_data(id, st);
+        let cache_updated = store_lines_cache.is_some() || store_widest_cache.is_some();
+        let needs_store =
+            had_state || focused || response.changed || cache_updated || vs != ViewState::default();
+        if needs_store && (!had_state || vs != initial_view || cache_updated || response.changed) {
+            let st = ui.ctx.data_mut(id, EditState::default);
+            vs.write_to(st);
+            if response.changed {
+                st.lines_rev = None;
+                st.widest = None;
+            } else {
+                if let (Some(rev), Some(rc)) = (self.revision, store_lines_cache) {
+                    st.lines_rev = Some((rev, self.text.len()));
+                    st.lines = rc;
+                    st.widest = None;
+                }
+                if let Some(w) = store_widest_cache {
+                    st.widest = Some((font_key.0, font_key.1, w));
+                }
+            }
+        }
         TextEditOutput {
             response,
             text_origin: origin,
-            selection,
-            scroll,
+            selection: vs.selection,
+            scroll: vs.scroll,
             submitted,
             escaped,
             line_height: lh,
@@ -609,7 +816,8 @@ impl<'t> TextEdit<'t> {
     fn key(
         &mut self,
         ui: &mut Ui,
-        st: &mut EditState,
+        id: Id,
+        vs: &mut ViewState,
         key: Key,
         m: Modifiers,
         lines: &[LineSpan],
@@ -624,20 +832,20 @@ impl<'t> TextEdit<'t> {
             ..m
         };
         let word = m.ctrl;
-        let caret = st.selection.1;
-        let moved = |st: &mut EditState, to: usize, keep_goal: bool| {
+        let caret = vs.selection.1;
+        let moved = |vs: &mut ViewState, to: usize, keep_goal: bool| {
             if m.shift {
-                st.selection.1 = to;
+                vs.selection.1 = to;
             } else {
-                st.selection = (to, to);
+                vs.selection = (to, to);
             }
             if !keep_goal {
-                st.goal_x = None;
+                vs.goal_x = None;
             }
         };
         match key {
             Key::ArrowLeft => {
-                let (a, b) = order(st.selection);
+                let (a, b) = order(vs.selection);
                 let to = if a != b && !m.shift {
                     a
                 } else if word {
@@ -645,10 +853,10 @@ impl<'t> TextEdit<'t> {
                 } else {
                     prev_char(text, caret)
                 };
-                moved(st, to, false);
+                moved(vs, to, false);
             }
             Key::ArrowRight => {
-                let (a, b) = order(st.selection);
+                let (a, b) = order(vs.selection);
                 let to = if a != b && !m.shift {
                     b
                 } else if word {
@@ -656,7 +864,7 @@ impl<'t> TextEdit<'t> {
                 } else {
                     next_char(text, caret)
                 };
-                moved(st, to, false);
+                moved(vs, to, false);
             }
             Key::Home => {
                 let to = if word || !self.multiline {
@@ -664,7 +872,7 @@ impl<'t> TextEdit<'t> {
                 } else {
                     text[..caret].rfind('\n').map_or(0, |i| i + 1)
                 };
-                moved(st, to, false);
+                moved(vs, to, false);
             }
             Key::End => {
                 let to = if word || !self.multiline {
@@ -672,13 +880,13 @@ impl<'t> TextEdit<'t> {
                 } else {
                     text[caret..].find('\n').map_or(text.len(), |i| caret + i)
                 };
-                moved(st, to, false);
+                moved(vs, to, false);
             }
             Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown if self.multiline => {
                 let fonts = &ui.ctx.fonts;
                 let shown_caret = caret; // multiline fields are never masked
                 let (line, x) = locate(fonts, text, lines, self.font, shown_caret);
-                let goal = st.goal_x.unwrap_or(x);
+                let goal = vs.goal_x.unwrap_or(x);
                 let step = if matches!(key, Key::PageUp | Key::PageDown) {
                     20
                 } else {
@@ -698,13 +906,13 @@ impl<'t> TextEdit<'t> {
                     None if matches!(key, Key::ArrowUp | Key::PageUp) => 0,
                     None => text.len(),
                 };
-                moved(st, to, true);
-                st.goal_x = Some(goal);
+                moved(vs, to, true);
+                vs.goal_x = Some(goal);
             }
-            Key::A if m.ctrl => st.selection = (0, text.len()),
+            Key::A if m.ctrl => vs.selection = (0, text.len()),
             Key::C if m.ctrl => {
                 if !self.password {
-                    let s = selected(text, st.selection);
+                    let s = selected(text, vs.selection);
                     if !s.is_empty() {
                         ui.ctx.copy_text(s);
                     }
@@ -712,11 +920,13 @@ impl<'t> TextEdit<'t> {
             }
             Key::X if m.ctrl => {
                 if !self.password && editable {
-                    let s = selected(text, st.selection).to_owned();
+                    let s = selected(text, vs.selection).to_owned();
                     if !s.is_empty() {
                         ui.ctx.copy_text(&s);
-                        push_undo(st, text);
-                        replace_selection(text, st, "");
+                        sync_edit(ui, id, vs, |st| {
+                            push_undo(st, text);
+                            replace_selection(text, st, "");
+                        });
                         return KeyResult::Handled(true);
                     }
                 }
@@ -728,46 +938,62 @@ impl<'t> TextEdit<'t> {
                         s = s.replace('\n', " ");
                     }
                     let room = self.char_limit.saturating_sub(
-                        text.chars().count() - selected(text, st.selection).chars().count(),
+                        text.chars().count() - selected(text, vs.selection).chars().count(),
                     );
                     let s: String = s.chars().take(room).collect();
-                    push_undo(st, text);
-                    replace_selection(text, st, &s);
+                    sync_edit(ui, id, vs, |st| {
+                        push_undo(st, text);
+                        replace_selection(text, st, &s);
+                    });
                     return KeyResult::Handled(true);
                 }
             }
             Key::Z if m.ctrl && editable => {
-                let from = if m.shift {
-                    st.redo.pop()
-                } else {
-                    st.undo.pop()
-                };
-                if let Some((t, sel)) = from {
-                    let current = (
-                        Rc::from(std::mem::replace(text, t.to_string())),
-                        st.selection,
-                    );
-                    if m.shift {
-                        st.undo.push(current)
+                let changed = sync_edit(ui, id, vs, |st| {
+                    let from = if m.shift {
+                        st.redo.pop()
                     } else {
-                        st.redo.push(current)
+                        st.undo.pop()
+                    };
+                    if let Some((t, sel)) = from {
+                        let current = (
+                            Rc::from(std::mem::replace(text, t.to_string())),
+                            st.selection,
+                        );
+                        if m.shift {
+                            st.undo.push(current)
+                        } else {
+                            st.redo.push(current)
+                        }
+                        st.selection = sel;
+                        true
+                    } else {
+                        false
                     }
-                    st.selection = sel;
+                });
+                if changed {
                     return KeyResult::Handled(true);
                 }
             }
             Key::Y if m.ctrl && editable => {
-                if let Some((t, sel)) = st.redo.pop() {
-                    st.undo.push((
-                        Rc::from(std::mem::replace(text, t.to_string())),
-                        st.selection,
-                    ));
-                    st.selection = sel;
+                let changed = sync_edit(ui, id, vs, |st| {
+                    if let Some((t, sel)) = st.redo.pop() {
+                        st.undo.push((
+                            Rc::from(std::mem::replace(text, t.to_string())),
+                            st.selection,
+                        ));
+                        st.selection = sel;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
                     return KeyResult::Handled(true);
                 }
             }
             Key::Backspace if editable => {
-                let (a, b) = order(st.selection);
+                let (a, b) = order(vs.selection);
                 if a == b {
                     let from = if word {
                         prev_word(text, a)
@@ -777,16 +1003,21 @@ impl<'t> TextEdit<'t> {
                     if from == a {
                         return KeyResult::Handled(false);
                     }
-                    push_undo(st, text);
-                    st.selection = (from, a);
+                    sync_edit(ui, id, vs, |st| {
+                        push_undo(st, text);
+                        st.selection = (from, a);
+                        replace_selection(text, st, "");
+                    });
                 } else {
-                    push_undo(st, text);
+                    sync_edit(ui, id, vs, |st| {
+                        push_undo(st, text);
+                        replace_selection(text, st, "");
+                    });
                 }
-                replace_selection(text, st, "");
                 return KeyResult::Handled(true);
             }
             Key::Delete if editable => {
-                let (a, b) = order(st.selection);
+                let (a, b) = order(vs.selection);
                 if a == b {
                     let to = if word {
                         next_word(text, a)
@@ -796,12 +1027,17 @@ impl<'t> TextEdit<'t> {
                     if to == a {
                         return KeyResult::Handled(false);
                     }
-                    push_undo(st, text);
-                    st.selection = (a, to);
+                    sync_edit(ui, id, vs, |st| {
+                        push_undo(st, text);
+                        st.selection = (a, to);
+                        replace_selection(text, st, "");
+                    });
                 } else {
-                    push_undo(st, text);
+                    sync_edit(ui, id, vs, |st| {
+                        push_undo(st, text);
+                        replace_selection(text, st, "");
+                    });
                 }
-                replace_selection(text, st, "");
                 return KeyResult::Handled(true);
             }
             Key::Enter if self.multiline && !m.ctrl && editable => {
@@ -811,17 +1047,18 @@ impl<'t> TextEdit<'t> {
                     .chars()
                     .take_while(|c| *c == ' ' || *c == '\t')
                     .collect();
-                insert(text, st, &format!("\n{indent}"));
+                sync_edit(ui, id, vs, |st| insert(text, st, &format!("\n{indent}")));
                 return KeyResult::Handled(true);
             }
             Key::Tab if self.multiline && !m.ctrl && editable => {
                 // Tab indents the selected lines and Shift+Tab outdents them
                 // (or the caret's line); otherwise Tab types two spaces.
-                let (a, b) = order(st.selection);
+                let (a, b) = order(vs.selection);
                 if m.shift || text[a..b].contains('\n') {
-                    return KeyResult::Handled(indent_lines(text, st, m.shift));
+                    let changed = sync_edit(ui, id, vs, |st| indent_lines(text, st, m.shift));
+                    return KeyResult::Handled(changed);
                 }
-                insert(text, st, "  ");
+                sync_edit(ui, id, vs, |st| insert(text, st, "  "));
                 return KeyResult::Handled(true);
             }
             Key::Enter if !self.multiline && !m.ctrl => return KeyResult::Submit,
@@ -830,6 +1067,49 @@ impl<'t> TextEdit<'t> {
         }
         KeyResult::Handled(false)
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ViewState {
+    selection: (usize, usize),
+    scroll: Vec2,
+    goal_x: Option<f32>,
+    drag_anchor: Option<usize>,
+    blink_from: f64,
+    reveal_caret: bool,
+}
+
+impl ViewState {
+    fn from_edit(st: &EditState) -> Self {
+        Self {
+            selection: st.selection,
+            scroll: st.scroll,
+            goal_x: st.goal_x,
+            drag_anchor: st.drag_anchor,
+            blink_from: st.blink_from,
+            reveal_caret: st.reveal_caret,
+        }
+    }
+
+    fn write_to(self, st: &mut EditState) {
+        st.selection = self.selection;
+        st.scroll = self.scroll;
+        st.goal_x = self.goal_x;
+        st.drag_anchor = self.drag_anchor;
+        st.blink_from = self.blink_from;
+        st.reveal_caret = self.reveal_caret;
+    }
+}
+
+fn sync_edit<R>(ui: &mut Ui, id: Id, vs: &mut ViewState, f: impl FnOnce(&mut EditState) -> R) -> R {
+    let st = ui.ctx.data_mut(id, EditState::default);
+    st.selection = vs.selection;
+    st.goal_x = vs.goal_x;
+    let r = f(st);
+    vs.selection = st.selection;
+    vs.goal_x = st.goal_x;
+    vs.reveal_caret |= st.reveal_caret;
+    r
 }
 
 enum KeyResult {
@@ -868,6 +1148,14 @@ pub fn layout_lines(text: &str, multiline: bool) -> Vec<LineSpan> {
     out
 }
 
+/// Line index of a byte offset in `lines` (binary search only, without
+/// measuring pixel widths).
+pub fn line_of(lines: &[LineSpan], at: usize) -> usize {
+    lines
+        .partition_point(|l| l.end < at)
+        .min(lines.len().saturating_sub(1))
+}
+
 /// (line index, x) of a byte offset in the shown text.
 pub fn locate(
     fonts: &crate::text::Fonts,
@@ -876,9 +1164,7 @@ pub fn locate(
     font: Font,
     at: usize,
 ) -> (usize, f32) {
-    let line = lines
-        .partition_point(|l| l.end < at)
-        .min(lines.len().saturating_sub(1));
+    let line = line_of(lines, at);
     let l = lines[line];
     let at = at.clamp(l.start, l.end);
     (line, fonts.width(&shown[l.start..at], font))
@@ -908,15 +1194,15 @@ fn hit(
 
 /// Maps an offset in the shown (possibly masked) text to the real text.
 fn map_offset(shown: &str, text: &str, at: usize) -> usize {
-    if shown.len() == text.len() {
+    if std::ptr::eq(shown.as_ptr(), text.as_ptr()) && shown.len() == text.len() {
         return at;
     }
-    let n = shown[..at].chars().count();
+    let n = shown[..at.min(shown.len())].chars().count();
     text.char_indices().nth(n).map_or(text.len(), |(i, _)| i)
 }
 
 fn map_offset_rev(text: &str, shown: &str, at: usize) -> usize {
-    if shown.len() == text.len() {
+    if std::ptr::eq(shown.as_ptr(), text.as_ptr()) && shown.len() == text.len() {
         return at;
     }
     let n = text[..at.min(text.len())].chars().count();
@@ -1049,15 +1335,20 @@ fn is_word(c: char) -> bool {
 
 pub fn prev_word(text: &str, at: usize) -> usize {
     let mut i = at;
-    let chars: Vec<(usize, char)> = text[..at].char_indices().collect();
-    let mut k = chars.len();
-    while k > 0 && !is_word(chars[k - 1].1) {
-        k -= 1;
-        i = chars[k].0;
+    let mut it = text[..at].char_indices().rev().peekable();
+    while let Some(&(idx, c)) = it.peek() {
+        if is_word(c) {
+            break;
+        }
+        i = idx;
+        it.next();
     }
-    while k > 0 && is_word(chars[k - 1].1) {
-        k -= 1;
-        i = chars[k].0;
+    while let Some(&(idx, c)) = it.peek() {
+        if !is_word(c) {
+            break;
+        }
+        i = idx;
+        it.next();
     }
     i
 }
@@ -1098,6 +1389,17 @@ fn word_at(text: &str, at: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ctx::{Context, NullPlatform};
+    use crate::input::RawInput;
+    use crate::paint::Layer;
+    use crate::text::{Fonts, MonoMetrics};
+
+    fn test_ctx() -> Context {
+        Context::new(
+            Fonts::new(Box::new(MonoMetrics)),
+            Rc::new(NullPlatform::default()),
+        )
+    }
 
     #[test]
     fn word_motion_skips_punctuation_then_a_word() {
@@ -1106,7 +1408,12 @@ mod tests {
         assert_eq!(next_word(t, 6), 9);
         assert_eq!(prev_word(t, 15), 11);
         assert_eq!(prev_word(t, 11), 7);
+        assert_eq!(prev_word(t, 0), 0);
         assert_eq!(word_at(t, 12), (11, 15));
+
+        let utf8 = "café, bar";
+        assert_eq!(prev_word(utf8, utf8.len()), 7);
+        assert_eq!(prev_word(utf8, 7), 0);
     }
 
     #[test]
@@ -1117,6 +1424,122 @@ mod tests {
         assert_eq!(map_offset(shown, text, 3), 1);
         assert_eq!(map_offset(shown, text, 6), 3);
         assert_eq!(map_offset_rev(text, shown, 3), 6);
+
+        // Same byte length (6 bytes) but different char boundaries:
+        // "😀" (4 bytes) + "é" (2 bytes) vs "••" (3 + 3 bytes).
+        let text = "😀é";
+        let shown = "••";
+        assert_eq!(text.len(), shown.len());
+        assert_eq!(map_offset(shown, text, 3), 4);
+        assert_eq!(map_offset_rev(text, shown, 4), 3);
+        // Unmasked (same slice pointer) is the identity.
+        assert_eq!(map_offset(text, text, 4), 4);
+        assert_eq!(map_offset_rev(text, text, 4), 4);
+    }
+
+    #[test]
+    fn focused_multiline_wheel_scroll_does_not_snap_back_to_caret() {
+        let mut ctx = test_ctx();
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 80.0));
+        let id = Id::new("editor");
+        let mut text = (0..30)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ctx.request_focus(id);
+        let mut run = |events: Vec<Event>, time: f64| {
+            ctx.begin_frame(RawInput {
+                events,
+                screen: area.size(),
+                time,
+                ..Default::default()
+            });
+            let scroll = {
+                let mut ui = Ui::root(&mut ctx, area, Layer::Background);
+                TextEdit::multiline(id, &mut text)
+                    .show_in(&mut ui, area)
+                    .scroll
+            };
+            ctx.end_frame();
+            scroll
+        };
+        // Initial frame focuses at caret (0, 0) and places pointer over the editor.
+        run(vec![Event::PointerMoved(pos2(50.0, 40.0))], 0.0);
+        // Wheel down scrolls the editor without snapping back to line 0.
+        let scrolled = run(vec![Event::Wheel(vec2(0.0, -100.0))], 0.1);
+        assert!(scrolled.y > 0.0, "expected wheel scroll, got {scrolled:?}");
+        // A later blink frame keeps the scrolled position.
+        let after_blink = run(Vec::new(), 0.7);
+        assert_eq!(after_blink, scrolled);
+    }
+
+    #[test]
+    fn same_frame_text_mutation_and_vertical_arrow_does_not_panic() {
+        let mut ctx = test_ctx();
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 120.0));
+        let id = Id::new("editor");
+        let mut text = String::from("abcdef\nghi");
+        ctx.request_focus(id);
+        // Prime focus and place caret at end of line 0 ("abcdef").
+        ctx.begin_frame(RawInput {
+            screen: area.size(),
+            ..Default::default()
+        });
+        {
+            let mut ui = Ui::root(&mut ctx, area, Layer::Background);
+            EditState::with_mut(&mut ui, id, |st| st.selection = (0, 10));
+            TextEdit::multiline(id, &mut text).show_in(&mut ui, area);
+        }
+        ctx.end_frame();
+
+        // In one frame: delete everything (shrinking text), insert two short
+        // lines, then press ArrowUp—stale `lines` would panic here.
+        ctx.begin_frame(RawInput {
+            events: vec![
+                Event::Key {
+                    key: Key::Backspace,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::Text("x\ny".into()),
+                Event::Key {
+                    key: Key::ArrowUp,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            screen: area.size(),
+            ..Default::default()
+        });
+        let sel = {
+            let mut ui = Ui::root(&mut ctx, area, Layer::Background);
+            TextEdit::multiline(id, &mut text)
+                .show_in(&mut ui, area)
+                .selection
+        };
+        ctx.end_frame();
+        assert_eq!(text, "x\ny");
+        assert!(sel.1 <= 1, "caret moved to first line, got {sel:?}");
+    }
+
+    #[test]
+    fn untouched_read_only_field_does_not_allocate_edit_state() {
+        let mut ctx = test_ctx();
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 30.0));
+        let id = Id::new("ro");
+        let mut text = String::from("value");
+        ctx.begin_frame(RawInput {
+            screen: area.size(),
+            ..Default::default()
+        });
+        {
+            let mut ui = Ui::root(&mut ctx, area, Layer::Background);
+            TextEdit::singleline(id, &mut text)
+                .interactive(false)
+                .show_in(&mut ui, area);
+        }
+        ctx.end_frame();
+        assert!(ctx.data_ref::<EditState>(id).is_none());
     }
 
     #[test]

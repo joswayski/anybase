@@ -68,7 +68,10 @@ impl FontBackend for MonoMetrics {
     }
 }
 
-struct AsciiTable([f32; 128]);
+struct AsciiTable {
+    advances: [f32; 128],
+    ellipsis: f32,
+}
 
 pub struct Fonts {
     backend: Box<dyn FontBackend>,
@@ -102,13 +105,16 @@ impl Fonts {
     fn ensure_ascii(&self, font: Font) -> (u32, u8) {
         let key = Self::font_key(font);
         if !self.ascii.borrow().contains_key(&key) {
-            let mut table = Box::new(AsciiTable([-1.0; 128]));
-            table.0[b'\n' as usize] = 0.0;
-            table.0[b'\r' as usize] = 0.0;
+            let mut advances = [-1.0; 128];
+            advances[b'\n' as usize] = 0.0;
+            advances[b'\r' as usize] = 0.0;
             let space = self.backend.advance(' ', font);
-            table.0[b' ' as usize] = space;
-            table.0[b'\t' as usize] = space * 4.0;
-            self.ascii.borrow_mut().insert(key, table);
+            advances[b' ' as usize] = space;
+            advances[b'\t' as usize] = space * 4.0;
+            let ellipsis = self.backend.advance('…', font);
+            self.ascii
+                .borrow_mut()
+                .insert(key, Box::new(AsciiTable { advances, ellipsis }));
         }
         key
     }
@@ -117,7 +123,7 @@ impl Fonts {
     fn advance_with_table(&self, ch: char, font: Font, table: &mut AsciiTable) -> f32 {
         let code = ch as u32;
         if code < 128 {
-            let slot = &mut table.0[code as usize];
+            let slot = &mut table.advances[code as usize];
             if *slot >= 0.0 {
                 return *slot;
             }
@@ -172,21 +178,56 @@ impl Fonts {
         sum
     }
 
+    /// Returns `(start_byte, end_byte, start_x)` for the substring of `line`
+    /// overlapping the horizontal interval `[min_x, max_x]`, stopping once
+    /// `x >= max_x` so very long lines are windowed before shaping.
+    pub fn visible_range(
+        &self,
+        line: &str,
+        font: Font,
+        min_x: f32,
+        max_x: f32,
+    ) -> (usize, usize, f32) {
+        if line.is_empty() || max_x <= 0.0 || max_x <= min_x {
+            return (0, 0, 0.0);
+        }
+        let fkey = self.ensure_ascii(font);
+        let mut ascii = self.ascii.borrow_mut();
+        let table = ascii.get_mut(&fkey).expect("ascii table initialized");
+        let mut x = 0.0;
+        let mut start = 0;
+        let mut start_x = 0.0;
+        let mut end = line.len();
+        for (idx, c) in line.char_indices() {
+            if x >= max_x {
+                end = idx;
+                break;
+            }
+            let w = self.advance_with_table(c, font, table);
+            if x + w <= min_x {
+                start = idx + c.len_utf8();
+                start_x = x + w;
+            }
+            x += w;
+        }
+        (start.min(end), end, start_x)
+    }
+
     /// `text` cut to fit `max_width` with a trailing ellipsis, its measured
     /// width, and whether it was cut. Newlines end the line. Runs in a single
     /// pass without scanning past `max_width`.
-    pub fn truncate_with_width(
+    pub fn truncate_with_width<'a>(
         &self,
-        text: &str,
+        text: &'a str,
         font: Font,
         max_width: f32,
-    ) -> (String, f32, bool) {
+    ) -> (std::borrow::Cow<'a, str>, f32, bool) {
         let line = text.split('\n').next().unwrap_or("");
         let has_newline = line.len() < text.len();
         let fkey = self.ensure_ascii(font);
-        let ellipsis = self.advance('…', font);
         let mut ascii = self.ascii.borrow_mut();
         let table = ascii.get_mut(&fkey).expect("ascii table initialized");
+        let ellipsis = table.ellipsis;
         let mut used = 0.0;
         let mut fit_end = 0;
         let mut fit_width = 0.0;
@@ -204,19 +245,19 @@ impl Fonts {
             used += w;
         }
         if !has_newline && !overflowed {
-            return (line.to_owned(), used, false);
+            return (std::borrow::Cow::Borrowed(line), used, false);
         }
         let mut out = String::with_capacity(fit_end + '…'.len_utf8());
         out.push_str(&line[..fit_end]);
         out.push('…');
-        (out, fit_width + ellipsis, true)
+        (std::borrow::Cow::Owned(out), fit_width + ellipsis, true)
     }
 
     /// `text` cut to fit `max_width` with a trailing ellipsis, and whether
     /// it was cut. Newlines end the line.
     pub fn truncate(&self, text: &str, font: Font, max_width: f32) -> (String, bool) {
         let (out, _, cut) = self.truncate_with_width(text, font, max_width);
-        (out, cut)
+        (out.into_owned(), cut)
     }
 
     /// Word-wrapped lines of `text` no wider than `max_width` (a word longer

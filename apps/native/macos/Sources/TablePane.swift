@@ -389,6 +389,12 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         return !(host?.isReadOnly(tab) ?? true) && !page.primaryKey.isEmpty
     }
 
+    private func updateClearButtonVisibility() {
+        guard state.page != nil else { clearButton.isHidden = true; return }
+        clearButton.isHidden = !(!state.applied.isEmpty || state.filters.count > 1
+            || state.filters.contains { !filterNeedsValue($0.operatorName) || !$0.value.trimmingCharacters(in: .whitespaces).isEmpty })
+    }
+
     private func reloadFilters() {
         // Disabled until a page has loaded, as in the desktop.
         let loaded = state.page != nil
@@ -415,8 +421,7 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
             sortDirection.isHidden = effective == nil
             directionLabel.isHidden = effective == nil
             resetColumnsButton.isHidden = !state.columnsResized && state.collapsedColumns.isEmpty
-            clearButton.isHidden = !(!state.applied.isEmpty || state.filters.count > 1
-                || state.filters.contains { !filterNeedsValue($0.operatorName) || !$0.value.trimmingCharacters(in: .whitespaces).isEmpty })
+            updateClearButtonVisibility()
         } else {
             // Until the first page arrives, hold the layout a loaded table
             // opens with (one disabled filter row, a sort direction, no Clear
@@ -437,13 +442,13 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
             let column = GPopUp(items: names, width: 170)
             column.selectItem(withTitle: filter.column)
             column.onSelect = { [weak self] selected in
-                guard let self, self.state.filters.indices.contains(index) else { return }
+                guard let self, self.state.filters.indices.contains(index), names.indices.contains(selected) else { return }
                 self.state.filters[index].column = names[selected]
             }
             let operatorPopup = GPopUp(items: filterOperators.map(\.1), width: 170)
             operatorPopup.selectItem(at: filterOperators.firstIndex { $0.0 == filter.operatorName } ?? 2)
             operatorPopup.onSelect = { [weak self] selected in
-                guard let self, self.state.filters.indices.contains(index) else { return }
+                guard let self, self.state.filters.indices.contains(index), filterOperators.indices.contains(selected) else { return }
                 self.state.filters[index].operatorName = filterOperators[selected].0
                 self.reload()
             }
@@ -453,10 +458,12 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
                 field.onChange = { [weak self] text in
                     guard let self, self.state.filters.indices.contains(index) else { return }
                     self.state.filters[index].value = text
+                    self.updateClearButtonVisibility()
                 }
                 field.onCommit = { [weak self] text in
                     guard let self, self.state.filters.indices.contains(index) else { return }
                     self.state.filters[index].value = text
+                    self.updateClearButtonVisibility()
                     if NSApp.currentEvent?.type == .keyDown, NSApp.currentEvent?.keyCode == 36 { self.applyFilters() }
                 }
                 value = field
@@ -552,10 +559,25 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
 
     @objc private func gridScrolled() { changePreview.close() }
 
+    private func reloadSingleRow(_ row: Int, column: Int? = nil) {
+        guard row >= 0, row < grid.numberOfRows, grid.numberOfColumns > 0 else { return }
+        let mark = state.pending[row].map { $0.deleted ? RowMark.deleted : .modified } ?? .none
+        (grid.rowView(atRow: row, makeIfNecessary: false) as? GridRowView)?.mark = mark
+        let cols: IndexSet
+        if let column, column >= 0, column < grid.numberOfColumns {
+            cols = IndexSet(integer: column)
+        } else {
+            cols = IndexSet(integersIn: 0..<grid.numberOfColumns)
+        }
+        grid.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: cols)
+        loadedRevision = (ObjectIdentifier(state), state.dataRevision)
+    }
+
     /// Discards a staged row, keeping its edits when only a delete is undone.
     private func discardPending(_ row: Int) {
         guard !state.loading, !(host?.isSaving(tab) ?? false) else { return }
         state.discardPending(row)
+        reloadSingleRow(row)
         reload()
     }
 
@@ -590,6 +612,11 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
     }
 
     func tableViewColumnDidResize(_ notification: Notification) {
+        if let editor, let cell = editingCell, cell.row < grid.numberOfRows, cell.column < grid.numberOfColumns {
+            editor.frame = grid.frameOfCell(atColumn: cell.column, row: cell.row)
+        } else if editor != nil {
+            endEditingOverlay()
+        }
         guard !adjustingColumns, !state.columnsResized, let column = notification.userInfo?["NSTableColumn"] as? NSTableColumn,
               let index = Int(column.identifier.rawValue), !state.collapsedColumns.contains(index) else { return }
         state.columnsResized = true
@@ -658,7 +685,8 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
 
     @objc private func doubleClicked() {
         let row = grid.clickedRow, column = grid.clickedColumn
-        guard row >= 0, column >= 0, editable, let page = state.page,
+        guard editable, let page = state.page,
+              page.rows.indices.contains(row), page.columns.indices.contains(column),
               !page.primaryKey.contains(page.columns[column].name), state.pending[row]?.deleted != true,
               !state.collapsedColumns.contains(column) else { return }
         if let size = largeValueSize(state.value(row: row, column: column)) {
@@ -670,13 +698,14 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
 
     private func beginEditing(row: Int, column: Int) {
         endEditingOverlay()
+        changePreview.close()
         let field = GTextField(Helpers.editableText(state.value(row: row, column: column)), mono: true, height: Graphite.rowHeight)
         if let cell = field.cell as? GTextFieldCell {
             cell.gridEditor = true
             cell.leftInset = 10
         }
         field.textColor = .white
-        if state.page?.columns[column].numeric == true { field.alignment = .right }
+        if let page = state.page, page.columns.indices.contains(column), page.columns[column].numeric { field.alignment = .right }
         field.constraints.filter { $0.firstAttribute == .height }.forEach { $0.isActive = false }
         field.frame = grid.frameOfCell(atColumn: column, row: row)
         field.translatesAutoresizingMaskIntoConstraints = true
@@ -685,9 +714,17 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
             guard let self else { return }
             // The rows may have been replaced since editing began.
             guard self.tab.tableState === editingState, !editingState.loading else { self.endEditingOverlay(); return }
-            self.state.stage(row: row, column: column, text: text)
+            let current = self.state.value(row: row, column: column)
+            if text == Helpers.editableText(current) {
+                self.endEditingOverlay()
+                return
+            }
+            let changed = self.state.stage(row: row, column: column, text: text)
             self.endEditingOverlay()
-            self.reload()
+            if changed {
+                self.reloadSingleRow(row, column: column)
+                self.reload()
+            }
         }
         field.onCancel = { [weak self] in self?.endEditingOverlay() }
         grid.addSubview(field)
@@ -993,7 +1030,27 @@ final class InspectorView: PanelView {
     func show(tab: WorkTab, host: TableHost?, editable: Bool, interactive: Bool, onStaged: @escaping () -> Void) {
         self.tab = tab
         self.onStaged = onStaged
-        guard let state = tab.tableState, let page = state.page else { return }
+        guard let state = tab.tableState, let page = state.page else {
+            if editors.contains(where: { $0.currentEditor() != nil }) {
+                shownRow = nil
+                committingBeforeSwitch = true
+                window?.makeFirstResponder(nil)
+                committingBeforeSwitch = false
+            }
+            shownState = tab.tableState
+            shownRow = nil
+            shownSignature = ""
+            fields.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            editors = []
+            notes = []
+            keySummary.stringValue = ""
+            badge.isHidden = true
+            scroll.isHidden = true
+            footer.isHidden = true
+            empty.isHidden = false
+            empty.stringValue = "Select a row to inspect and edit its fields."
+            return
+        }
         let single = state.selected.count == 1 ? state.selected.first.flatMap { page.rows.indices.contains($0) ? $0 : nil } : nil
         // End any active inspector edit before changing `shownRow` so an in-flight
         // edit commits to its own row rather than staging onto the newly selected row.
@@ -1026,7 +1083,9 @@ final class InspectorView: PanelView {
         badge.text = deleted ? "Staged for deletion" : "Edited"
         badge.color = deleted ? Graphite.danger : Graphite.modified
         keySummary.stringValue = page.primaryKey.compactMap { key in
-            page.columns.firstIndex { $0.name == key }.map { "\(key) = \(displayValue(page.rows[row][$0]))" }
+            page.columns.firstIndex { $0.name == key }.flatMap { col in
+                page.rows[row].indices.contains(col) ? "\(key) = \(displayValue(page.rows[row][col]))" : nil
+            }
         }.joined(separator: ", ")
         deleteButton.title = deleted ? "Restore row" : "Delete row"
         deleteButton.icon = deleted ? .undo : .trash
@@ -1064,7 +1123,7 @@ final class InspectorView: PanelView {
         for (index, column) in page.columns.enumerated() where editors.indices.contains(index) {
             let field = editors[index]
             let isKey = page.primaryKey.contains(column.name)
-            let original = page.rows[row][index]
+            let original: Any = page.rows[row].indices.contains(index) ? page.rows[row][index] : NSNull()
             let current = state.value(row: row, column: index)
             let changed = !deleted && pending != nil && !jsonValuesEqual(current, original)
             let large = largeValueSize(current)
@@ -1149,7 +1208,7 @@ final class LimitStepper: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
+        trackingAreas.filter { $0.owner === self }.forEach(removeTrackingArea)
         addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow], owner: self))
     }
 
@@ -1174,10 +1233,9 @@ final class LimitStepper: NSView {
 }
 
 /// Dims the grid with a "Refreshing…" pill while a visible page reloads.
-final class LoadingOverlay: NSView {
+final class LoadingOverlay: PanelView {
     init() {
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
+        super.init(fill: NSColor(red: 22 / 255, green: 22 / 255, blue: 24 / 255, alpha: 0.35))
         isHidden = true
         let pill = PanelView(fill: Graphite.popover)
         pill.radius = 13
@@ -1190,11 +1248,6 @@ final class LoadingOverlay: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor(red: 22 / 255, green: 22 / 255, blue: 24 / 255, alpha: 0.35).setFill()
-        bounds.fill()
-    }
 
     // Like `pointer-events: none`: the grid underneath keeps the cursor.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }

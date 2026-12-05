@@ -11,9 +11,12 @@ mod table;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
+
 use dbm_ui::input::{Key, Modifiers};
 use dbm_ui::theme;
-use dbm_ui::{Rect, Ui};
+use dbm_ui::{Id, Rect, Ui};
+use uuid::Uuid;
 
 use crate::messages;
 use crate::state::{ProfileForm, Workbench};
@@ -26,6 +29,10 @@ pub struct View {
     /// The tabs drawn last frame; a closed tab's editor memory (its text's
     /// undo history) is freed.
     tab_ids: Vec<u64>,
+    /// High-water `(columns, filters)` per tab for freeing field/filter keys on close.
+    tab_counts: HashMap<u64, (usize, usize)>,
+    /// Connected profiles drawn last frame; disconnecting cleans up their UI state.
+    profile_ids: Vec<Uuid>,
 }
 
 impl View {
@@ -35,6 +42,8 @@ impl View {
             store,
             saved: (false, 260.0),
             tab_ids: Vec::new(),
+            tab_counts: HashMap::new(),
+            profile_ids: Vec::new(),
         };
         view.app.sidebar_collapsed = view.store.get(store::SIDEBAR_COLLAPSED) == Some("true");
         if let Some(w) = view
@@ -117,6 +126,13 @@ impl View {
         }
         app.dialogs(ui);
         toast(app, ui);
+        for (&tab_id, table) in &app.tables {
+            let cols = table.page.as_ref().map_or(0, |p| p.metadata.columns.len());
+            let filters = table.filters.len();
+            let entry = self.tab_counts.entry(tab_id).or_insert((0, 0));
+            entry.0 = entry.0.max(cols);
+            entry.1 = entry.1.max(filters);
+        }
         if !app
             .tabs
             .iter()
@@ -125,33 +141,70 @@ impl View {
         {
             let open: Vec<u64> = app.tabs.iter().map(|t| t.id).collect();
             for &closed in self.tab_ids.iter().filter(|id| !open.contains(id)) {
-                ui.ctx.remove_data(dbm_ui::Id::new(("sql-editor", closed)));
+                let (max_cols, max_filters) = self.tab_counts.remove(&closed).unwrap_or((0, 0));
+                ui.ctx.remove_data(Id::new(("sql-editor", closed)));
+                ui.ctx.remove_data(Id::new(("result-widths", closed)));
                 ui.ctx
-                    .remove_data(dbm_ui::Id::new(("result-widths", closed)));
-                ui.ctx
-                    .remove_data(dbm_ui::Id::new(("result", closed)).with("scroll"));
-                ui.ctx.remove_data(dbm_ui::Id::new(("tab-rect", closed)));
+                    .remove_data(Id::new(("result", closed)).with("scroll"));
+                ui.ctx.remove_data(Id::new(("tab-rect", closed)));
+                ui.ctx.remove_data(Id::new(("tab-title-input", closed)));
                 for embedded in [false, true] {
                     ui.ctx
-                        .remove_data(dbm_ui::Id::new(("grid", closed, embedded)).with("scroll"));
-                    ui.ctx.remove_data(
-                        dbm_ui::Id::new(("inspector", closed, embedded)).with("scroll"),
-                    );
-                    ui.ctx.remove_data(dbm_ui::Id::new((
-                        "filter-controls-width",
-                        closed,
-                        embedded,
-                    )));
+                        .remove_data(Id::new(("grid", closed, embedded)).with("scroll"));
+                    ui.ctx.remove_data(Id::new(("inspector", closed, embedded)));
                     ui.ctx
-                        .remove_data(dbm_ui::Id::new(("limit", closed, embedded)));
+                        .remove_data(Id::new(("filter-controls-width", closed, embedded)));
+                    ui.ctx.remove_data(Id::new(("limit", closed, embedded)));
                     ui.ctx
-                        .remove_data(dbm_ui::Id::new(("column-action", closed, embedded)));
-                    ui.ctx.remove_data(
-                        dbm_ui::Id::new(("change-preview", closed, embedded)).with("height"),
-                    );
+                        .remove_data(Id::new(("column-action", closed, embedded)));
+                    ui.ctx
+                        .remove_data(Id::new(("change-preview", closed, embedded)).with("height"));
+                    ui.ctx
+                        .remove_data(Id::new(("cell-editor", closed, embedded)));
+                    let ctx_id = Id::new(("grid-context", closed, embedded)).with("context");
+                    ui.ctx.remove_data(ctx_id.with("at"));
+                    ui.ctx.remove_data(ctx_id.with("height"));
+                    ui.ctx.remove_data(ctx_id.with("scroll"));
+                    for combo in ["sort-direction", "sort-column"] {
+                        let cid = Id::new((combo, closed, embedded));
+                        ui.ctx.remove_data(cid.with("height"));
+                        ui.ctx.remove_data(cid.with("scroll"));
+                    }
+                    for col in 0..max_cols {
+                        ui.ctx
+                            .remove_data(Id::new(("field-editor", closed, embedded, col)));
+                    }
+                    for index in 0..max_filters {
+                        ui.ctx
+                            .remove_data(Id::new((closed, embedded, "filter-value", index)));
+                        for combo in ["filter-column", "filter-operator"] {
+                            let cid = Id::new((closed, embedded, combo, index));
+                            ui.ctx.remove_data(cid.with("height"));
+                            ui.ctx.remove_data(cid.with("scroll"));
+                        }
+                    }
                 }
             }
             self.tab_ids = open;
+        }
+        if app.workspaces.len() != self.profile_ids.len()
+            || !self
+                .profile_ids
+                .iter()
+                .all(|id| app.workspaces.contains_key(id))
+        {
+            for &closed in self
+                .profile_ids
+                .iter()
+                .filter(|id| !app.workspaces.contains_key(id))
+            {
+                ui.ctx.remove_data(Id::new(("history-scroll", closed)));
+                ui.ctx.remove_data(Id::new(("schema-filter", closed)));
+                let db_id = Id::new(("db", closed));
+                ui.ctx.remove_data(db_id.with("height"));
+                ui.ctx.remove_data(db_id.with("scroll"));
+            }
+            self.profile_ids = app.workspaces.keys().copied().collect();
         }
         self.persist(ui.ctx.primary_down());
     }

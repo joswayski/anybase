@@ -5,6 +5,7 @@
 //! follow the same rules (AGENTS.md "Product behavior to preserve").
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use dbm_core::connection_url::{engine_defaults, parse_connection_url};
 use dbm_core::models::{
@@ -73,15 +74,22 @@ pub struct Tab {
     pub title: String,
     pub kind: TabKind,
     pub sql: String,
+    /// Monotonic counter bumped whenever `sql` changes, avoiding per-frame
+    /// full-script hashing and layout scans.
+    pub sql_revision: u64,
     /// Editor selection as UTF-8 byte offsets (anchor, caret).
     pub selection: (usize, usize),
-    pub last_executed: Option<String>,
+    pub last_executed: Option<Arc<str>>,
     /// A `SELECT * FROM table` result shown in the editable table viewer.
     pub embedded: Option<(String, String)>,
     pub collapsed: bool,
 }
 
 impl Tab {
+    pub fn bump_sql(&mut self) {
+        self.sql_revision = self.sql_revision.wrapping_add(1);
+    }
+
     /// A per-frame copy for drawing chrome, leaving out the editor text,
     /// which can be megabytes.
     pub fn without_sql(&self) -> Self {
@@ -91,6 +99,7 @@ impl Tab {
             title: self.title.clone(),
             kind: self.kind.clone(),
             sql: String::new(),
+            sql_revision: self.sql_revision,
             selection: self.selection,
             last_executed: self.last_executed.clone(),
             embedded: self.embedded.clone(),
@@ -368,7 +377,7 @@ pub struct Workbench {
     /// work without clicking into the editor first.
     pub focus_editor: Option<u64>,
     pub active_profile: Option<Uuid>,
-    pub query_results: HashMap<u64, QueryResponse>,
+    pub query_results: HashMap<u64, Arc<QueryResponse>>,
     pub histories: HashMap<(Uuid, String), Vec<QueryHistoryEntry>>,
     pub tables: HashMap<u64, TableState>,
     pub next_id: u64,
@@ -783,7 +792,7 @@ impl Workbench {
                             && let Some(result) =
                                 target.and_then(|tab| self.query_results.get_mut(&tab))
                         {
-                            result.rows = Vec::new();
+                            Arc::make_mut(result).rows = Vec::new();
                         }
                     }
                 }
@@ -899,7 +908,7 @@ impl Workbench {
             .as_deref()
             .and_then(|sql| resolve_full_table_select(sql, tree));
         let embedded = tab.embedded.is_some();
-        self.query_results.insert(tab_id, result);
+        self.query_results.insert(tab_id, Arc::new(result));
         self.tables.remove(&tab_id);
         if embedded {
             let state = match self.restoring_pages.remove(&tab_id) {
@@ -1025,6 +1034,7 @@ impl Workbench {
             kind: TabKind::Query,
             selection: (0, 0),
             sql,
+            sql_revision: 0,
             last_executed: None,
             embedded: None,
             collapsed: false,
@@ -1060,6 +1070,7 @@ impl Workbench {
             title,
             kind,
             sql: String::new(),
+            sql_revision: 0,
             selection: (0, 0),
             last_executed: None,
             embedded: None,
@@ -1122,8 +1133,8 @@ impl Workbench {
         match &tab.kind {
             TabKind::Table { .. } => self.load_table(tab_id),
             TabKind::Query => {
-                if let Some(sql) = tab.last_executed.clone() {
-                    self.run_query(tab_id, sql, true, false);
+                if let Some(sql) = tab.last_executed.as_deref() {
+                    self.run_query(tab_id, sql.to_owned(), true, false);
                 }
             }
         }
@@ -1430,7 +1441,7 @@ impl Workbench {
             return;
         }
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-            tab.last_executed = Some(sql.clone());
+            tab.last_executed = Some(Arc::from(sql.as_str()));
         }
         self.query_errors.remove(&tab_id);
         self.dispatch(
@@ -1550,7 +1561,7 @@ impl Workbench {
 
     /// Saves the displayed rows of a query result as CSV.
     pub fn save_result(&mut self, tab_id: u64) {
-        let Some(result) = self.query_results.get(&tab_id) else {
+        let Some(result) = self.query_results.get(&tab_id).cloned() else {
             return;
         };
         let title = self
@@ -1560,13 +1571,12 @@ impl Workbench {
             .map_or("query", |t| t.title.as_str());
         let file_name = format!("{}.csv", safe_file_name(title));
         let columns = result.columns.iter().map(|c| c.name.clone()).collect();
-        let rows = result.rows.clone();
         self.query_errors.remove(&tab_id);
         let done = self.saved_results.0.clone();
         match crate::platform::save_result_csv(
             file_name,
             columns,
-            rows,
+            result,
             self.wake.clone(),
             move |outcome| {
                 let _ = done.send((tab_id, outcome));
@@ -1677,6 +1687,7 @@ impl Workbench {
                 kind: kind.clone(),
                 selection: (saved.sql.len(), saved.sql.len()),
                 sql: saved.sql,
+                sql_revision: 0,
                 last_executed: None,
                 embedded: None,
                 collapsed: saved.collapsed && !active,
@@ -1779,7 +1790,10 @@ impl Workbench {
                         TabKind::Query => None,
                     },
                     sql: tab.sql.clone(),
-                    embedded_sql: tab.embedded.as_ref().and(tab.last_executed.clone()),
+                    embedded_sql: tab
+                        .embedded
+                        .as_ref()
+                        .and_then(|_| tab.last_executed.as_deref().map(str::to_owned)),
                     collapsed: tab.collapsed,
                     page: page.or_else(|| self.restoring_pages.get(&tab.id).cloned()),
                 }
@@ -1933,7 +1947,7 @@ mod tests {
         app.open_query(profile, true);
         let tab = app.active_tab.unwrap();
         let sql = format!("SELECT * FROM {schema}.{table}");
-        app.tabs[0].last_executed = Some(sql.clone());
+        app.tabs[0].last_executed = Some(Arc::from(sql.as_str()));
         let result = store.run_query(&QueryRequest {
             profile_id: profile,
             sql,

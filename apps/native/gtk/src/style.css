@@ -63,6 +63,11 @@ label { color: inherit; }
 .accent-text { color: @accent_text; }
 .danger-text { color: @danger; }
 .modified-text { color: @modified; }
+.dot { border-radius: 999px; }
+.dot.success { background-color: @success; }
+.dot.danger { background-color: @danger; }
+.dot.modified { background-color: @modified; }
+.dot.accent { background-color: @accent; }
 .section-label { font-size: 11px; font-weight: 700; color: @muted; }
 .eyebrow { font-size: 10.5px; font-weight: 700; color: @faint; }
 /* Links in release notes: accent text that brightens and underlines on hover. */

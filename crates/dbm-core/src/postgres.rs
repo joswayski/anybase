@@ -8,7 +8,7 @@ use crate::models::{
     COUNTED_ROWS_LIMIT, ConnectionProfile, DatabaseEngine, DatabaseRef, FilterCondition,
     FilterOperator, MutationBatch, MutationResult, OrderSpec, QueryColumn, QueryResponse,
     RowMutation, SchemaNode, TableColumn, TableMetadata, TablePage, TablePageRequest, TlsMode,
-    escape_like, json_integer, page_total, reenables_writes, sql_statement_words,
+    escape_like, is_mutating_sql, json_integer, page_total,
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures_util::TryStreamExt;
@@ -156,23 +156,24 @@ impl PgSession {
     pub async fn table_metadata(&self, schema: &str, table: &str) -> AppResult<TableMetadata> {
         self.table_metadata_with_oids(schema, table)
             .await
-            .map(|(metadata, _)| metadata)
+            .map(|(metadata, _, _)| metadata)
     }
 
     async fn table_metadata_with_oids(
         &self,
         schema: &str,
         table: &str,
-    ) -> AppResult<(TableMetadata, Vec<u32>)> {
+    ) -> AppResult<(TableMetadata, Vec<u32>, Option<u64>)> {
         // One round trip against pg_catalog (avoiding information_schema's
         // per-row privilege checks). Returns primary-key columns in index key
-        // order and each column's type OID so table pages and exports know
-        // which columns need ::text casts without an extra prepare() RTT.
+        // order, each column's type OID so table pages and exports know which
+        // columns need ::text casts without an extra prepare() RTT, and
+        // reltuples so large unfiltered tables don't need a second pg_class RTT.
         let rows = self
             .client
             .query_typed(
                 "WITH rel AS (
-                     SELECT c.oid, c.relkind
+                     SELECT c.oid, c.relkind, c.reltuples::bigint AS reltuples
                      FROM pg_class c
                      JOIN pg_namespace n ON n.oid = c.relnamespace
                      WHERE n.nspname = $1 AND c.relname = $2
@@ -195,7 +196,8 @@ impl PgSession {
                         pg_catalog.pg_get_expr(ad.adbin, ad.adrelid),
                         rel.relkind,
                         (SELECT columns FROM pk),
-                        a.atttypid
+                        a.atttypid,
+                        rel.reltuples
                  FROM rel
                  JOIN pg_attribute a ON a.attrelid = rel.oid
                  JOIN pg_type t ON t.oid = a.atttypid
@@ -217,6 +219,9 @@ impl PgSession {
         let primary_key = first
             .try_get::<_, Option<Vec<String>>>(6)?
             .unwrap_or_default();
+        let reltuples = first
+            .try_get::<_, Option<i64>>(8)?
+            .and_then(|estimate| u64::try_from(estimate).ok());
         let mut columns = Vec::with_capacity(rows.len());
         let mut oids = Vec::with_capacity(rows.len());
         for row in rows {
@@ -238,6 +243,7 @@ impl PgSession {
                 has_xmin,
             },
             oids,
+            reltuples,
         ))
     }
 
@@ -251,7 +257,7 @@ impl PgSession {
         request: &TablePageRequest,
         counted_limit: u64,
     ) -> AppResult<TablePage> {
-        let (metadata, oids) = self
+        let (metadata, oids, reltuples) = self
             .table_metadata_with_oids(&request.schema, &request.table)
             .await?;
         let limit = request.limit.clamp(1, MAX_PAGE_SIZE);
@@ -296,22 +302,12 @@ impl PgSession {
         // The page and the count are pipelined on the connection.
         let (rows, counted) = futures_util::future::join(page, count).await;
         let rows = rows?;
-        // Past the limit, an unfiltered table shows the planner's row estimate.
+        // Past the limit, an unfiltered table shows the planner's row estimate
+        // already fetched in `table_metadata_with_oids`.
         let estimate = if counted.is_some_and(|counted| counted > counted_limit)
             && request.filters.is_empty()
         {
-            self.client
-                .query_typed(
-                    "SELECT c.reltuples::bigint
-                     FROM pg_class c
-                     JOIN pg_namespace n ON n.oid = c.relnamespace
-                     WHERE n.nspname = $1 AND c.relname = $2",
-                    &[(&request.schema, Type::NAME), (&request.table, Type::NAME)],
-                )
-                .await
-                .ok()
-                .and_then(|rows| rows.first()?.try_get::<_, i64>(0).ok())
-                .and_then(|estimate| u64::try_from(estimate).ok())
+            reltuples
         } else {
             None
         };
@@ -353,7 +349,7 @@ impl PgSession {
         request: &TablePageRequest,
         sink: &mut RowSink<'_>,
     ) -> AppResult<u64> {
-        let (metadata, oids) = self
+        let (metadata, oids, _) = self
             .table_metadata_with_oids(&request.schema, &request.table)
             .await?;
         let table_name = qualified_name(&request.schema, &request.table)?;
@@ -718,12 +714,23 @@ struct SimpleResult {
     command_count: Option<u64>,
 }
 
+/// Whether `sql` is a single row-returning statement that can safely be
+/// prepared via the extended query protocol. Multi-statement scripts (any
+/// non-whitespace, non-comment token after a top-level `;`) return `false` so
+/// they go straight to `simple_query_raw` without triggering SQLSTATE 42601
+/// (which would abort an open transaction).
 fn returns_rows(sql: &str) -> bool {
     let bytes = sql.as_bytes();
     let mut index = 0usize;
     let mut saw_first = false;
+    let mut saw_rows = false;
+    let mut saw_semicolon = false;
     while index < bytes.len() {
         let byte = bytes[index];
+        if byte.is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
         // Line comment `-- ...`
         if byte == b'-' && bytes.get(index + 1) == Some(&b'-') {
             index += 2;
@@ -747,6 +754,16 @@ fn returns_rows(sql: &str) -> bool {
                     index += 1;
                 }
             }
+            continue;
+        }
+        if saw_semicolon {
+            // Any token (even another semicolon) after a statement terminator
+            // means a multi-statement script that cannot be prepared.
+            return false;
+        }
+        if byte == b';' {
+            saw_semicolon = true;
+            index += 1;
             continue;
         }
         // Quoted string or identifier (`'...'`, `"..."`)
@@ -820,16 +837,16 @@ fn returns_rows(sql: &str) -> bool {
                     || word.eq_ignore_ascii_case("explain")
                     || word.eq_ignore_ascii_case("table")
                 {
-                    return true;
+                    saw_rows = true;
                 }
             } else if word.eq_ignore_ascii_case("returning") {
-                return true;
+                saw_rows = true;
             }
             continue;
         }
         index += 1;
     }
-    false
+    saw_rows
 }
 
 /// Scripts with several statements cannot be prepared; the server reports
@@ -854,6 +871,7 @@ fn decodes_natively(ty: &Type) -> bool {
         Type::FLOAT8,
         Type::JSON,
         Type::JSONB,
+        Type::UUID,
         Type::DATE,
         Type::TIME,
         Type::TIMESTAMP,
@@ -890,8 +908,13 @@ async fn connect_client(profile: &ConnectionProfile, password: Option<&str>) -> 
     if matches!(profile.tls_mode, TlsMode::Disabled) {
         return connect_without_tls(profile, password).await;
     }
-    let tls_config =
-        crate::tls::build_client_config(&profile.tls_mode, profile.ca_cert_path.as_deref())?;
+    let tls_mode = profile.tls_mode.clone();
+    let ca_cert_path = profile.ca_cert_path.clone();
+    let tls_config = tokio::task::spawn_blocking(move || {
+        crate::tls::build_client_config(&tls_mode, ca_cert_path.as_deref())
+    })
+    .await
+    .map_err(|error| AppError::Database(error.to_string()))??;
     let make_connector = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config);
     match base_config(profile, password).connect(make_connector).await {
         Ok((client, connection)) => {
@@ -1049,25 +1072,7 @@ fn quote_identifier(identifier: &str) -> String {
 /// and quoted text are ignored. The server-side read-only session still
 /// rejects writes this cannot recognize.
 fn is_mutating_statement(sql: &str) -> bool {
-    sql_statement_words(DatabaseEngine::Postgres, sql)
-        .iter()
-        .any(|words| {
-            reenables_writes(words)
-                || words.first().is_some_and(|word| {
-                    matches!(
-                        word.as_str(),
-                        "insert"
-                            | "update"
-                            | "delete"
-                            | "alter"
-                            | "drop"
-                            | "truncate"
-                            | "create"
-                            | "grant"
-                            | "revoke"
-                    )
-                })
-        })
+    is_mutating_sql(DatabaseEngine::Postgres, sql)
 }
 
 fn qualified_name(schema: &str, table: &str) -> AppResult<String> {
@@ -1270,88 +1275,138 @@ fn text_cast_columns_by_oid(quoted_columns: Vec<String>, column_oids: &[u32]) ->
         .collect()
 }
 
+/// Decodes PostgreSQL `uuid` (16 big-endian bytes) directly from the binary
+/// protocol without pulling in an extra `tokio-postgres` feature.
+struct RawUuid(uuid::Uuid);
+
+impl<'a> FromSql<'a> for RawUuid {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(uuid::Uuid::from_slice(raw)?))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::UUID
+    }
+}
+
 fn value_from_row(row: &Row, index: usize) -> Value {
     let ty = row.columns()[index].type_();
     if *ty == Type::BOOL {
         return row
-            .try_get::<_, bool>(index)
-            .map(Value::Bool)
-            .unwrap_or(Value::Null);
+            .try_get::<_, Option<bool>>(index)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, Value::Bool);
     }
     if *ty == Type::INT2 {
         return row
-            .try_get::<_, i16>(index)
-            .map(|value| Value::Number(serde_json::Number::from(i64::from(value))))
-            .unwrap_or(Value::Null);
+            .try_get::<_, Option<i16>>(index)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, |value| {
+                Value::Number(serde_json::Number::from(i64::from(value)))
+            });
     }
     if *ty == Type::INT4 {
         return row
-            .try_get::<_, i32>(index)
-            .map(|value| Value::Number(serde_json::Number::from(i64::from(value))))
-            .unwrap_or(Value::Null);
+            .try_get::<_, Option<i32>>(index)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, |value| {
+                Value::Number(serde_json::Number::from(i64::from(value)))
+            });
     }
     if *ty == Type::INT8 {
         return row
-            .try_get::<_, i64>(index)
-            .map(json_integer)
-            .unwrap_or(Value::Null);
+            .try_get::<_, Option<i64>>(index)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, json_integer);
     }
     if *ty == Type::OID {
         return row
-            .try_get::<_, u32>(index)
-            .map(|value| Value::Number(serde_json::Number::from(u64::from(value))))
-            .unwrap_or(Value::Null);
+            .try_get::<_, Option<u32>>(index)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, |value| {
+                Value::Number(serde_json::Number::from(u64::from(value)))
+            });
     }
     if *ty == Type::FLOAT4 {
         // Widen through the shortest f32 text so 0.1 does not become
         // 0.10000000149011612.
         return row
-            .try_get::<_, f32>(index)
-            .map(|value| float_value(value.to_string().parse().unwrap_or(f64::from(value))))
-            .unwrap_or(Value::Null);
+            .try_get::<_, Option<f32>>(index)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, |value| {
+                float_value(value.to_string().parse().unwrap_or(f64::from(value)))
+            });
     }
     if *ty == Type::FLOAT8 {
         return row
-            .try_get::<_, f64>(index)
-            .map(float_value)
-            .unwrap_or(Value::Null);
+            .try_get::<_, Option<f64>>(index)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, float_value);
     }
     if [Type::JSON, Type::JSONB].contains(ty) {
-        return row.try_get::<_, Value>(index).unwrap_or(Value::Null);
+        return row
+            .try_get::<_, Option<Value>>(index)
+            .ok()
+            .flatten()
+            .unwrap_or(Value::Null);
+    }
+    if *ty == Type::UUID {
+        return row
+            .try_get::<_, Option<RawUuid>>(index)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, |value| Value::String(value.0.to_string()));
     }
     if *ty == Type::DATE {
         return row
-            .try_get::<_, Date<NaiveDate>>(index)
-            .map(|value| match value {
+            .try_get::<_, Option<Date<NaiveDate>>>(index)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, |value| match value {
                 Date::Value(value) => Value::String(value.to_string()),
                 Date::PosInfinity => Value::String("infinity".into()),
                 Date::NegInfinity => Value::String("-infinity".into()),
-            })
-            .unwrap_or(Value::Null);
+            });
     }
     if *ty == Type::TIME {
         return row
-            .try_get::<_, NaiveTime>(index)
-            .map(|value| Value::String(value.to_string()))
-            .unwrap_or(Value::Null);
+            .try_get::<_, Option<NaiveTime>>(index)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, |value| Value::String(value.to_string()));
     }
     if *ty == Type::TIMESTAMP {
         return row
-            .try_get::<_, Timestamp<NaiveDateTime>>(index)
-            .map(|value| infinite_or(value, |value| value.to_string()))
-            .unwrap_or(Value::Null);
+            .try_get::<_, Option<Timestamp<NaiveDateTime>>>(index)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, |value| {
+                infinite_or(value, |value| value.to_string())
+            });
     }
     if *ty == Type::TIMESTAMPTZ {
         return row
-            .try_get::<_, Timestamp<DateTime<Utc>>>(index)
-            .map(|value| infinite_or(value, |value| value.to_rfc3339()))
-            .unwrap_or(Value::Null);
+            .try_get::<_, Option<Timestamp<DateTime<Utc>>>>(index)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, |value| {
+                infinite_or(value, |value| value.to_rfc3339())
+            });
     }
     row.try_get::<_, Option<String>>(index)
         .ok()
         .flatten()
-        .map(Value::String)
-        .unwrap_or(Value::Null)
+        .map_or(Value::Null, Value::String)
 }
 
 /// A float as JSON; NaN and the infinities, which JSON numbers cannot hold,
@@ -1391,6 +1446,30 @@ mod tests {
     fn identifiers_and_literals_are_quoted() {
         assert_eq!(quote_identifier("user\"name"), "\"user\"\"name\"");
         assert_eq!(quote_literal("O'Reilly"), "'O''Reilly'");
+    }
+
+    #[test]
+    fn returns_rows_skips_multi_statement_scripts() {
+        assert!(returns_rows("SELECT 1"));
+        assert!(returns_rows("SELECT 1;  -- trailing comment\n"));
+        assert!(returns_rows("SELECT ';'; /* comment */"));
+        assert!(returns_rows("UPDATE items SET x = 1 RETURNING id;"));
+        assert!(!returns_rows("SELECT 1; SELECT 2"));
+        assert!(!returns_rows("SELECT 1; UPDATE items SET x = 2"));
+        assert!(!returns_rows(
+            "UPDATE items SET x = 1 RETURNING id; UPDATE items SET x = 2"
+        ));
+        assert!(!returns_rows("BEGIN; SELECT 1"));
+        assert!(!returns_rows("SELECT 1;;"));
+    }
+
+    #[test]
+    fn raw_uuid_decodes_binary_uuid() {
+        let expected = uuid::Uuid::parse_str("12345678-1234-4234-8234-123456789abc").unwrap();
+        assert!(<RawUuid as FromSql>::accepts(&Type::UUID));
+        assert!(!<RawUuid as FromSql>::accepts(&Type::TEXT));
+        let decoded = <RawUuid as FromSql>::from_sql(&Type::UUID, expected.as_bytes()).unwrap();
+        assert_eq!(decoded.0, expected);
     }
 
     #[test]
@@ -1596,7 +1675,7 @@ mod tests {
         );
         assert_eq!(value_from_text(None, Some(&Type::TEXT)), Value::Null);
         assert!(decodes_natively(&Type::VARCHAR));
-        assert!(!decodes_natively(&Type::UUID));
+        assert!(decodes_natively(&Type::UUID));
         assert!(!decodes_natively(&Type::NUMERIC));
     }
 

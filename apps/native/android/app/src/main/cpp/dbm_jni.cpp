@@ -1,40 +1,156 @@
 #include <jni.h>
+#include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <string>
+#include <new>
 #include <vector>
 #include <dbm_bridge.h>
 
 extern "C" DbmBridgeSession *dbm_bridge_mobile_session_create(const uint8_t *, size_t, char **);
 
-static jbyteArray bytes(JNIEnv *env, const char *text) {
+namespace {
+
+void scrub(uint8_t *buf, size_t len) {
+    if (!buf || len == 0) return;
+    volatile unsigned char *p = reinterpret_cast<volatile unsigned char *>(buf);
+    while (len--) *p++ = 0;
+}
+
+struct BufferScrubber {
+    uint8_t *stack;
+    size_t stack_len;
+    std::vector<uint8_t> *heap;
+    ~BufferScrubber() {
+        scrub(stack, stack_len);
+        if (heap && !heap->empty()) {
+            scrub(heap->data(), heap->size());
+        }
+    }
+};
+
+struct RustStringGuard {
+    char *ptr;
+    ~RustStringGuard() {
+        if (ptr) dbm_bridge_response_free(ptr);
+    }
+};
+
+void throwOom(JNIEnv *env, const char *message) {
+    if (env->ExceptionCheck()) return;
+    jclass oom = env->FindClass("java/lang/OutOfMemoryError");
+    if (oom) {
+        env->ThrowNew(oom, message);
+        env->DeleteLocalRef(oom);
+    }
+}
+
+jbyteArray bytes(JNIEnv *env, const char *text) {
     if (!text) return nullptr;
-    const auto size = static_cast<jsize>(strlen(text));
+    const size_t len = strlen(text);
+    if (len > static_cast<size_t>(INT32_MAX)) {
+        throwOom(env, "Bridge response exceeds maximum JNI byte array size");
+        return nullptr;
+    }
+    const auto size = static_cast<jsize>(len);
     jbyteArray result = env->NewByteArray(size);
     if (!result) return nullptr;
     if (size > 0) env->SetByteArrayRegion(result, 0, size, reinterpret_cast<const jbyte *>(text));
     return result;
 }
 
+jstring utf8String(JNIEnv *env, const char *text) {
+    jbyteArray data = bytes(env, text);
+    if (!data || env->ExceptionCheck()) {
+        if (data) env->DeleteLocalRef(data);
+        return nullptr;
+    }
+    jclass stringClass = env->FindClass("java/lang/String");
+    if (!stringClass) {
+        env->DeleteLocalRef(data);
+        return nullptr;
+    }
+    jclass charsetsClass = env->FindClass("java/nio/charset/StandardCharsets");
+    if (!charsetsClass) {
+        env->DeleteLocalRef(stringClass);
+        env->DeleteLocalRef(data);
+        return nullptr;
+    }
+    jfieldID utf8Field = env->GetStaticFieldID(charsetsClass, "UTF_8", "Ljava/nio/charset/Charset;");
+    jmethodID ctor = utf8Field ? env->GetMethodID(stringClass, "<init>", "([BLjava/nio/charset/Charset;)V") : nullptr;
+    jobject utf8 = (utf8Field && ctor) ? env->GetStaticObjectField(charsetsClass, utf8Field) : nullptr;
+    jstring result = nullptr;
+    if (utf8 && !env->ExceptionCheck()) {
+        result = static_cast<jstring>(env->NewObject(stringClass, ctor, data, utf8));
+    }
+    if (utf8) env->DeleteLocalRef(utf8);
+    env->DeleteLocalRef(charsetsClass);
+    env->DeleteLocalRef(stringClass);
+    env->DeleteLocalRef(data);
+    return result;
+}
+
+void throwIllegalState(JNIEnv *env, const char *message) {
+    if (env->ExceptionCheck()) return;
+    jstring msg = utf8String(env, message ? message : "Unable to create DBM session");
+    if (env->ExceptionCheck()) {
+        if (msg) env->DeleteLocalRef(msg);
+        return;
+    }
+    jclass exClass = env->FindClass("java/lang/IllegalStateException");
+    if (!exClass) {
+        if (msg) env->DeleteLocalRef(msg);
+        return;
+    }
+    jmethodID ctor = env->GetMethodID(exClass, "<init>", "(Ljava/lang/String;)V");
+    if (ctor) {
+        jthrowable ex = static_cast<jthrowable>(env->NewObject(exClass, ctor, msg));
+        if (ex && !env->ExceptionCheck()) {
+            env->Throw(ex);
+        }
+        if (ex) env->DeleteLocalRef(ex);
+    }
+    env->DeleteLocalRef(exClass);
+    if (msg) env->DeleteLocalRef(msg);
+}
+
+}  // namespace
+
 extern "C" JNIEXPORT jlong JNICALL Java_com_dbm_nativeapp_NativeBridge_create(JNIEnv *env, jobject, jbyteArray path) {
-    const jsize size = env->GetArrayLength(path);
-    uint8_t stack[1024];
-    std::vector<uint8_t> heap;
-    uint8_t *buf = stack;
-    if (size > static_cast<jsize>(sizeof(stack))) {
-        heap.resize(static_cast<size_t>(size));
-        buf = heap.data();
+    if (!path) {
+        throwIllegalState(env, "Session path is null");
+        return 0;
     }
-    if (size > 0) env->GetByteArrayRegion(path, 0, size, reinterpret_cast<jbyte *>(buf));
     char *error = nullptr;
-    auto session = dbm_bridge_mobile_session_create(buf, static_cast<size_t>(size), &error);
-    if (!session) {
-        std::string message = error ? error : "Unable to create DBM session";
-        dbm_bridge_response_free(error);
-        jclass type = env->FindClass("java/lang/IllegalStateException");
-        if (type) env->ThrowNew(type, message.c_str());
+    try {
+        const jsize size = env->GetArrayLength(path);
+        if (size < 0) {
+            throwIllegalState(env, "Invalid session path length");
+            return 0;
+        }
+        uint8_t stack[1024];
+        std::vector<uint8_t> heap;
+        uint8_t *buf = stack;
+        if (size > static_cast<jsize>(sizeof(stack))) {
+            heap.resize(static_cast<size_t>(size));
+            buf = heap.data();
+        }
+        if (size > 0) {
+            env->GetByteArrayRegion(path, 0, size, reinterpret_cast<jbyte *>(buf));
+            if (env->ExceptionCheck()) return 0;
+        }
+        auto session = dbm_bridge_mobile_session_create(buf, static_cast<size_t>(size), &error);
+        RustStringGuard errorGuard{error};
+        error = nullptr;
+        if (!session) {
+            throwIllegalState(env, errorGuard.ptr);
+        }
+        return reinterpret_cast<jlong>(session);
+    } catch (const std::bad_alloc &) {
+        if (error) dbm_bridge_response_free(error);
+        throwOom(env, "Out of memory creating DBM session");
+        return 0;
     }
-    return reinterpret_cast<jlong>(session);
 }
 
 extern "C" JNIEXPORT jlong JNICALL Java_com_dbm_nativeapp_NativeBridge_createDemo(JNIEnv *, jobject) {
@@ -42,19 +158,32 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_dbm_nativeapp_NativeBridge_createDem
 }
 
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_dbm_nativeapp_NativeBridge_call(JNIEnv *env, jobject, jlong handle, jbyteArray request) {
-    const jsize size = env->GetArrayLength(request);
-    uint8_t stack[1024];
-    std::vector<uint8_t> heap;
-    uint8_t *buf = stack;
-    if (size > static_cast<jsize>(sizeof(stack))) {
-        heap.resize(static_cast<size_t>(size));
-        buf = heap.data();
+    if (!request) return nullptr;
+    char *response = nullptr;
+    try {
+        const jsize size = env->GetArrayLength(request);
+        if (size < 0) return nullptr;
+        uint8_t stack[1024];
+        std::vector<uint8_t> heap;
+        BufferScrubber scrubber{stack, sizeof(stack), &heap};
+        uint8_t *buf = stack;
+        if (size > static_cast<jsize>(sizeof(stack))) {
+            heap.resize(static_cast<size_t>(size));
+            buf = heap.data();
+        }
+        if (size > 0) {
+            env->GetByteArrayRegion(request, 0, size, reinterpret_cast<jbyte *>(buf));
+            if (env->ExceptionCheck()) return nullptr;
+        }
+        response = dbm_bridge_session_call(reinterpret_cast<DbmBridgeSession *>(handle), buf, static_cast<size_t>(size));
+        RustStringGuard responseGuard{response};
+        response = nullptr;
+        return bytes(env, responseGuard.ptr);
+    } catch (const std::bad_alloc &) {
+        if (response) dbm_bridge_response_free(response);
+        throwOom(env, "Out of memory in native bridge call");
+        return nullptr;
     }
-    if (size > 0) env->GetByteArrayRegion(request, 0, size, reinterpret_cast<jbyte *>(buf));
-    char *response = dbm_bridge_session_call(reinterpret_cast<DbmBridgeSession *>(handle), buf, static_cast<size_t>(size));
-    jbyteArray result = bytes(env, response);
-    dbm_bridge_response_free(response);
-    return result;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_dbm_nativeapp_NativeBridge_free(JNIEnv *, jobject, jlong handle) {

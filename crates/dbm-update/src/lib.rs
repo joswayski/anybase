@@ -660,7 +660,8 @@ fn fetch(url: &str, limit: u64) -> Result<Vec<u8>, String> {
     }
     let capacity = declared
         .and_then(|len| usize::try_from(len).ok())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(1024 * 1024);
     let mut data = Vec::with_capacity(capacity);
     response
         .into_reader()

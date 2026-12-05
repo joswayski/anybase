@@ -40,9 +40,12 @@ fn na() -> Error {
 }
 
 fn with_node<R>(id: u64, f: impl FnOnce(&A11yNode, &super::State) -> R) -> Result<R> {
-    super::with_state(|s| s.tree.get(id).map(|n| f(n, s)))
-        .flatten()
-        .ok_or_else(na)
+    super::with_state(|s| {
+        s.touch_a11y();
+        s.tree.get(id).map(|n| f(n, s))
+    })
+    .flatten()
+    .ok_or_else(na)
 }
 
 fn control_type(role: Role) -> UIA_CONTROLTYPE_ID {
@@ -180,6 +183,7 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
     fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
         let id = self.id;
         let target = super::with_state(|s| {
+            s.touch_a11y();
             let tree = &s.tree;
             match direction {
                 NavigateDirection_Parent => parent_of(tree, id),
@@ -189,23 +193,12 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
                 NavigateDirection_LastChild => {
                     tree.children(child_parent(id)).next_back().map(|n| n.id)
                 }
-                NavigateDirection_NextSibling => {
-                    let p = parent_of(tree, id)?;
-                    let mut sibs = tree.children(child_parent(p));
-                    sibs.find(|n| n.id == id)?;
-                    sibs.next().map(|n| n.id)
-                }
-                NavigateDirection_PreviousSibling => {
-                    let p = parent_of(tree, id)?;
-                    let mut prev = None;
-                    for n in tree.children(child_parent(p)) {
-                        if n.id == id {
-                            return prev;
-                        }
-                        prev = Some(n.id);
-                    }
-                    None
-                }
+                NavigateDirection_NextSibling => (id != ROOT)
+                    .then(|| tree.next_sibling(id).map(|n| n.id))
+                    .flatten(),
+                NavigateDirection_PreviousSibling => (id != ROOT)
+                    .then(|| tree.prev_sibling(id).map(|n| n.id))
+                    .flatten(),
                 _ => None,
             }
         })

@@ -131,6 +131,7 @@ final class ProfileFormViewController: UIViewController, UITextFieldDelegate {
     private let url = GraphiteTextField(placeholder: "postgres://user:pass@host/db", identifier: "connection-url", size: 12)
     private var importURL: UIButton!
     private var previousURL = ""
+    private var urlImportGeneration: UInt64 = 0
     private let urlStatus = label(size: 11)
     private var focusURL: Bool
     private let usernameLabel = label(size: 11, color: Graphite.muted), databaseLabel = label(size: 11, color: Graphite.muted)
@@ -254,7 +255,15 @@ final class ProfileFormViewController: UIViewController, UITextFieldDelegate {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        if presentingViewController == nil { draft.password = ""; password.text = ""; url.text = "" }
+        if presentingViewController == nil { scrubCredentials() }
+    }
+
+    func scrubCredentials() {
+        urlImportGeneration &+= 1
+        draft.password = ""
+        password.text = ""
+        url.text = ""
+        previousURL = ""
     }
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
@@ -273,8 +282,10 @@ final class ProfileFormViewController: UIViewController, UITextFieldDelegate {
     private func importConnectionURL() {
         let text = (url.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        urlImportGeneration &+= 1
+        let generation = urlImportGeneration
         model.parseConnectionURL(text) { [weak self] result in
-            guard let self else { return }
+            guard let self, self.urlImportGeneration == generation else { return }
             switch result {
             case .success(let imported):
                 draft.apply(imported: imported); fill()
@@ -325,5 +336,5 @@ final class ProfileFormViewController: UIViewController, UITextFieldDelegate {
         status.text = text; status.isHidden = text.isEmpty; status.textColor = color
     }
 
-    private func close() { draft.password = ""; password.text = ""; url.text = ""; dismiss(animated: true) }
+    private func close() { scrubCredentials(); dismiss(animated: true) }
 }

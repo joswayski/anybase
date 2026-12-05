@@ -561,6 +561,9 @@ impl<'a> Ui<'a> {
         rect: Rect,
         f: impl FnOnce(&mut Ui) -> R,
     ) -> R {
+        if !self.ctx.a11y_enabled() {
+            return f(self);
+        }
         let mut node = Node::new(id.0, role, name, rect);
         node.parent = self.a11y_parent;
         let id = self.ctx.a11y_node(node);

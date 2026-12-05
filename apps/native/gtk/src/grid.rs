@@ -26,6 +26,7 @@ pub type Values = Rc<dyn Fn(usize, usize, &mut dyn FnMut(&Value)) -> bool>;
 pub struct Cell {
     pub root: gtk::Box,
     pub label: gtk::Label,
+    copy: HoverCopy,
     pos: Rc<StdCell<Option<(usize, usize)>>>,
     long_text: Rc<StdCell<bool>>,
     is_null: StdCell<bool>,
@@ -42,7 +43,7 @@ impl Cell {
         let long_text = Rc::new(StdCell::new(false));
         let copy_pos = pos.clone();
         let copy_values = values.clone();
-        HoverCopy::attach(
+        let copy = HoverCopy::attach(
             &root,
             || true,
             move || {
@@ -74,6 +75,7 @@ impl Cell {
         Self {
             root,
             label,
+            copy,
             pos,
             long_text,
             is_null: StdCell::new(false),
@@ -279,6 +281,10 @@ impl Parked {
         }
         glib::idle_add_local_once(move || adjustment.set_value(offset));
     }
+
+    pub fn take_model(&self) -> Option<gtk::SelectionModel> {
+        self.0.borrow_mut().take().map(|(model, _, _)| model)
+    }
 }
 
 /// The row index a list item holds.
@@ -380,7 +386,10 @@ impl ResultGrid {
         {
             return;
         }
-        self.unpark();
+        // Take the parked model directly without unparking (which would
+        // re-instantiate row widgets for the old rows right before clearing).
+        let model = self.parked.take_model().or_else(|| self.view.model());
+        self.view.set_model(None::<&gtk::SelectionModel>);
         self.version.set(None);
         self.shape.borrow_mut().clear();
         self.numeric.borrow_mut().clear();
@@ -392,6 +401,9 @@ impl ResultGrid {
             .and_downcast::<gtk::ColumnViewColumn>()
         {
             self.view.remove_column(&column);
+        }
+        if let Some(model) = model {
+            self.view.set_model(Some(&model));
         }
         crate::memory::trim_soon();
     }
@@ -437,6 +449,10 @@ impl ResultGrid {
             .collect();
         *self.shape.borrow_mut() = shape;
         *self.numeric.borrow_mut() = numeric.clone();
+        // Detach the model while replacing columns so GTK doesn't tear down
+        // and rebuild row cells once per remove_column / append_column.
+        let model = self.view.model();
+        self.view.set_model(None::<&gtk::SelectionModel>);
         while let Some(column) = self
             .view
             .columns()
@@ -486,6 +502,7 @@ impl ResultGrid {
                     .and_then(|root| cells.borrow().get(&root).cloned())
                 {
                     cell.pos.set(None);
+                    cell.copy.hide(&cell.root);
                 }
             });
             let view_column = gtk::ColumnViewColumn::new(Some(&column.name), Some(factory));
@@ -496,6 +513,9 @@ impl ResultGrid {
         }
         align_numeric_headers(&self.view, columns);
         fill(&self.store, rows.len());
+        if let Some(model) = model {
+            self.view.set_model(Some(&model));
+        }
     }
 }
 

@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use dbm_core::models::{ConnectionProfile, DatabaseEngine, SchemaNode};
+use dbm_core::models::{DatabaseEngine, SchemaNode};
 use dbm_core::sql_text::filter_schema_nodes;
 use dbm_desktop::worker::Command;
 use dbm_ui::a11y::{Node, Role};
@@ -131,10 +131,11 @@ impl Workbench {
                 ui.set_centered(true);
                 ui.label("No saved connections.", theme::ui(12.0), theme::FAINT);
             }
-            for profile in self.profiles.clone() {
+            for index in 0..self.profiles.len() {
+                let profile_id = self.profiles[index].id;
                 ui.scope(|ui| {
-                    ui.push_id(profile.id);
-                    self.connection_item(ui, &profile);
+                    ui.push_id(profile_id);
+                    self.connection_item(ui, index);
                 });
             }
         });
@@ -155,10 +156,13 @@ impl Workbench {
             ..Sense::DRAG
         };
         let r = ui.interact(edge, id, sense);
-        let mut node = Node::new(id.0, Role::Separator, "Resize sidebar", edge);
-        node.focusable = true;
-        node.value = Some(format!("{}", self.sidebar_width.round()));
-        ui.a11y(node);
+        let width_rounded = self.sidebar_width.round();
+        ui.a11y_with(|| {
+            let mut node = Node::new(id.0, Role::Separator, "Resize sidebar", edge);
+            node.focusable = true;
+            node.value = Some(format!("{width_rounded}"));
+            node
+        });
         if r.hovered || r.dragged {
             ui.ctx.set_cursor(CursorIcon::ResizeHorizontal);
         }
@@ -204,8 +208,11 @@ impl Workbench {
         }
     }
 
-    fn connection_item(&mut self, ui: &mut Ui, profile: &ConnectionProfile) {
+    fn connection_item(&mut self, ui: &mut Ui, profile_index: usize) {
+        let profile = &self.profiles[profile_index];
         let id = profile.id;
+        let engine = profile.engine;
+        let read_only = profile.read_only;
         let connected = self.workspaces.contains_key(&id);
         let active = self.active_profile == Some(id);
         let expanded = active && connected && !self.collapsed_profiles.contains(&id);
@@ -214,67 +221,76 @@ impl Workbench {
         let rect = ui.allocate_row(44.0);
         let rid = ui.make_id("connection");
         let response = ui.interact(rect, rid, Sense::CLICK);
-        let mut node = Node::new(rid.0, Role::Button, &profile.name, rect);
-        node.focusable = true;
-        node.selected = Some(active);
-        ui.a11y(node);
-        let actions_width = if connected && active { 60.0 } else { 34.0 };
-        let chip_width = if profile.read_only { 68.0 } else { 0.0 };
-        let text_left = rect.left() + 26.0;
-        let text_width = (rect.right() - actions_width - chip_width - text_left).max(40.0);
-        let target = if profile.username.is_empty() {
-            profile.host.clone()
-        } else {
-            format!("{}@{}", profile.username, profile.host)
-        };
-        let subtitle = format!("{} · {target}", engine_label(profile.engine));
-        let elided = {
-            let mut p = ui.painter();
-            // `.connection-item`: 6% wash on hover, 7% when active.
-            if active {
-                p.rect_filled(rect, 6.0, Color32::from_white_alpha(18));
-            } else if response.hovered {
-                p.rect_filled(rect, 6.0, Color32::from_white_alpha(15));
-            }
-            let dot = pos2(rect.left() + 13.0, rect.center().y);
-            if connected {
-                p.circle_filled(dot, 4.0, color);
+        {
+            let profile = &self.profiles[profile_index];
+            ui.a11y_with(|| {
+                let mut node = Node::new(rid.0, Role::Button, &profile.name, rect);
+                node.focusable = true;
+                node.selected = Some(active);
+                node
+            });
+            let actions_width = if connected && active { 60.0 } else { 34.0 };
+            let chip_width = if read_only { 68.0 } else { 0.0 };
+            let text_left = rect.left() + 26.0;
+            let text_width = (rect.right() - actions_width - chip_width - text_left).max(40.0);
+            let subtitle = if profile.username.is_empty() {
+                format!("{} · {}", engine_label(engine), profile.host)
             } else {
-                p.circle_stroke(dot, 3.5, Stroke::new(1.5, color));
-            }
-            let (name_font, sub_font) = (theme::ui(13.0), theme::ui(11.0));
-            let a = p
-                .text_truncated(
-                    text_left,
-                    rect.top() + 6.0 + name_font.line_height() / 2.0,
-                    &profile.name,
-                    name_font,
-                    theme::TEXT,
-                    text_width,
+                format!(
+                    "{} · {}@{}",
+                    engine_label(engine),
+                    profile.username,
+                    profile.host
                 )
-                .1;
-            let b = p
-                .text_truncated(
-                    text_left,
-                    rect.top() + 24.0 + sub_font.line_height() / 2.0,
-                    &subtitle,
-                    sub_font,
-                    theme::FAINT,
-                    text_width,
-                )
-                .1;
-            a || b
-        };
-        let _ = match (elided, connected) {
-            (true, true) => response
-                .clone()
-                .on_hover_text(format!("{}\n{subtitle}", profile.name)),
-            (true, false) => response
-                .clone()
-                .on_hover_text(format!("Connect to {}\n{subtitle}", profile.name)),
-            (false, true) => response.clone(),
-            (false, false) => response.clone().on_hover_text("Connect"),
-        };
+            };
+            let elided = {
+                let mut p = ui.painter();
+                // `.connection-item`: 6% wash on hover, 7% when active.
+                if active {
+                    p.rect_filled(rect, 6.0, Color32::from_white_alpha(18));
+                } else if response.hovered {
+                    p.rect_filled(rect, 6.0, Color32::from_white_alpha(15));
+                }
+                let dot = pos2(rect.left() + 13.0, rect.center().y);
+                if connected {
+                    p.circle_filled(dot, 4.0, color);
+                } else {
+                    p.circle_stroke(dot, 3.5, Stroke::new(1.5, color));
+                }
+                let (name_font, sub_font) = (theme::ui(13.0), theme::ui(11.0));
+                let a = p
+                    .text_truncated(
+                        text_left,
+                        rect.top() + 6.0 + name_font.line_height() / 2.0,
+                        &profile.name,
+                        name_font,
+                        theme::TEXT,
+                        text_width,
+                    )
+                    .1;
+                let b = p
+                    .text_truncated(
+                        text_left,
+                        rect.top() + 24.0 + sub_font.line_height() / 2.0,
+                        &subtitle,
+                        sub_font,
+                        theme::FAINT,
+                        text_width,
+                    )
+                    .1;
+                a || b
+            };
+            let _ = match (elided, connected) {
+                (true, true) => response
+                    .clone()
+                    .on_hover_text_with(|| format!("{}\n{subtitle}", profile.name)),
+                (true, false) => response
+                    .clone()
+                    .on_hover_text_with(|| format!("Connect to {}\n{subtitle}", profile.name)),
+                (false, true) => response.clone(),
+                (false, false) => response.clone().on_hover_text("Connect"),
+            };
+        }
         if response.clicked {
             self.choose_profile(id);
         }
@@ -327,7 +343,8 @@ impl Workbench {
                 self.collapsed_profiles.insert(id);
             }
         }
-        if profile.read_only {
+        let actions_width = if connected && active { 60.0 } else { 34.0 };
+        if read_only {
             let chip = Rect::from_min_size(
                 pos2(rect.right() - actions_width - 64.0, rect.top() + 4.0),
                 vec2(64.0, 20.0),
@@ -341,17 +358,16 @@ impl Workbench {
             );
         }
         if expanded {
-            self.workspace_tree(ui, profile, color);
+            self.workspace_tree(ui, id, engine, color);
             ui.add_space(6.0);
         }
     }
 
-    fn workspace_tree(&mut self, ui: &mut Ui, profile: &ConnectionProfile, color: Color32) {
-        let id = profile.id;
-        let Some(workspace) = self.workspaces.get(&id).cloned() else {
+    fn workspace_tree(&mut self, ui: &mut Ui, id: Uuid, engine: DatabaseEngine, color: Color32) {
+        if !self.workspaces.contains_key(&id) {
             return;
-        };
-        let redis = profile.engine == DatabaseEngine::Redis;
+        }
+        let redis = engine == DatabaseEngine::Redis;
         let switching = self
             .metas()
             .any(|m| m.profile == Some(id) && m.label == "Switching database");
@@ -362,22 +378,26 @@ impl Workbench {
             let mut c = ui.child(area, Dir::Down);
             c.spacing.y = 4.0;
             section_label(&mut c, if redis { "Database index" } else { "Database" });
-            let mut chosen = None;
+            let mut switch_to = None;
             let was_enabled = c.is_enabled();
             c.set_enabled(!switching);
-            let current = workspace.profile.default_database.clone();
             let w = c.available_width();
-            widgets::combo_box(&mut c, Id::new(("db", id)), &current, w, |ui| {
-                for db in workspace.databases.iter().filter(|d| d.is_connectable) {
-                    if widgets::select_item(ui, &db.name, db.name == current).clicked {
-                        chosen = Some(db.name.clone());
-                        return true;
+            if let Some(workspace) = self.workspaces.get(&id) {
+                let current = workspace.profile.default_database.as_str();
+                widgets::combo_box(&mut c, Id::new(("db", id)), current, w, |ui| {
+                    for db in workspace.databases.iter().filter(|d| d.is_connectable) {
+                        if widgets::select_item(ui, &db.name, db.name == current).clicked {
+                            if db.name != current {
+                                switch_to = Some(db.name.clone());
+                            }
+                            return true;
+                        }
                     }
-                }
-                false
-            });
+                    false
+                });
+            }
             c.replace_enabled(was_enabled);
-            if let Some(database) = chosen.filter(|d| *d != current)
+            if let Some(database) = switch_to
                 && self.profile_is_clean(id)
             {
                 self.send(
@@ -517,17 +537,21 @@ fn schema_branch(
     // column, a 15 px icon, then 12.5 px text.
     let x0 = 8.0 + depth as f32 * 14.0;
     let rect = ui.allocate_row(26.0);
-    let key = leaf.is_none().then(|| {
+    let make_key = || {
         format!(
             "{depth}/{}/{}/{}",
             node.kind,
             node.schema.as_deref().unwrap_or(""),
             node.name
         )
-    });
-    let is_open = key.as_ref().is_some_and(|key| {
-        force_open || ((depth < 1) != toggled.contains(&(profile, key.clone())))
-    });
+    };
+    let is_open = leaf.is_none()
+        && (force_open
+            || if toggled.is_empty() {
+                depth < 1
+            } else {
+                (depth < 1) != toggled.contains(&(profile, make_key()))
+            });
     // Large schemas have thousands of rows; only draw the visible ones.
     if rect.intersects(ui.clip_rect()) {
         let id = ui.make_id((
@@ -616,10 +640,11 @@ fn schema_branch(
         if response.clicked {
             if let Some((schema, table)) = leaf {
                 *open = Some((schema.clone(), table.clone()));
-            } else if let Some(key) = key
-                && !toggled.remove(&(profile, key.clone()))
-            {
-                toggled.insert((profile, key));
+            } else {
+                let key = make_key();
+                if !toggled.remove(&(profile, key.clone())) {
+                    toggled.insert((profile, key));
+                }
             }
         }
     }

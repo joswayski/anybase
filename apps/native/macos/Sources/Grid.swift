@@ -25,6 +25,43 @@ final class GridHeaderCell: NSTableHeaderCell {
     var dimmed = false
 
     static let collapseWidth: CGFloat = 24
+    private static let actionTargetFill = NSColor(hex: 0x232a36)
+    private static let dividerColor = NSColor(hex: 0x242427)
+    private static let sortHoverFill = NSColor(white: 1, alpha: 0.03)
+    private static let sortIndicatorHover = NSColor(hex: 0x5c5c62)
+    private static let sortIndicatorHoverDimmed = NSColor(hex: 0x5c5c62).withAlphaComponent(0.38)
+    private static let dataTypeColor = NSColor(hex: 0x6f6f76)
+    private static let dataTypeDimmed = NSColor(hex: 0x6f6f76).withAlphaComponent(0.38)
+    private static let textDimmed = Graphite.text.withAlphaComponent(0.38)
+    private static let textStrongDimmed = Graphite.textStrong.withAlphaComponent(0.38)
+    private static let faintDimmed = Graphite.faint.withAlphaComponent(0.38)
+    private static let modifiedDimmed = Graphite.modified.withAlphaComponent(0.38)
+    private static let accentTextDimmed = Graphite.accentText.withAlphaComponent(0.38)
+
+    private static let collapsedAttrs: [NSAttributedString.Key: Any] = [
+        .font: Graphite.ui(9.5, .medium), .foregroundColor: Graphite.faint, .paragraphStyle: Graphite.truncateCenter,
+    ]
+    private static let collapsedDimmedAttrs: [NSAttributedString.Key: Any] = [
+        .font: Graphite.ui(9.5, .medium), .foregroundColor: faintDimmed, .paragraphStyle: Graphite.truncateCenter,
+    ]
+    private static let nameAttrs: [NSAttributedString.Key: Any] = [
+        .font: Graphite.ui(12, .medium), .foregroundColor: Graphite.text,
+    ]
+    private static let nameDimmedAttrs: [NSAttributedString.Key: Any] = [
+        .font: Graphite.ui(12, .medium), .foregroundColor: textDimmed,
+    ]
+    private static let nameStrongAttrs: [NSAttributedString.Key: Any] = [
+        .font: Graphite.ui(12, .medium), .foregroundColor: Graphite.textStrong,
+    ]
+    private static let nameStrongDimmedAttrs: [NSAttributedString.Key: Any] = [
+        .font: Graphite.ui(12, .medium), .foregroundColor: textStrongDimmed,
+    ]
+    private static let typeAttrs: [NSAttributedString.Key: Any] = [
+        .font: Graphite.mono(11), .foregroundColor: dataTypeColor,
+    ]
+    private static let typeDimmedAttrs: [NSAttributedString.Key: Any] = [
+        .font: Graphite.mono(11), .foregroundColor: dataTypeDimmed,
+    ]
 
     override func copy(with zone: NSZone? = nil) -> Any {
         let cell = super.copy(with: zone) as! GridHeaderCell
@@ -39,7 +76,7 @@ final class GridHeaderCell: NSTableHeaderCell {
     }
 
     override func draw(withFrame cellFrame: NSRect, in controlView: NSView) {
-        (actionTarget ? NSColor(hex: 0x232a36) : Graphite.gridHeader).setFill()
+        (actionTarget ? Self.actionTargetFill : Graphite.gridHeader).setFill()
         cellFrame.fill()
         Graphite.border.setFill()
         NSRect(x: cellFrame.minX, y: cellFrame.maxY - 1, width: cellFrame.width, height: 1).fill()
@@ -47,37 +84,41 @@ final class GridHeaderCell: NSTableHeaderCell {
         // copy of this cell; that area stays blank.
         guard !stringValue.isEmpty else { return }
         // `.data-grid th { border-right: 1px solid #242427 }`
-        NSColor(hex: 0x242427).setFill()
+        Self.dividerColor.setFill()
         NSRect(x: cellFrame.maxX - 1, y: cellFrame.minY, width: 1, height: cellFrame.height).fill()
-        let fade: CGFloat = dimmed ? 0.38 : 1
         if collapsed {
             if hoverPart != .none {
                 Graphite.controlHover.setFill()
-                cellFrame.insetBy(dx: 0, dy: 0).fill()
+                cellFrame.fill()
             }
+            let expandColor = hoverPart != .none
+                ? (dimmed ? Self.textDimmed : Graphite.text)
+                : (dimmed ? Self.faintDimmed : Graphite.faint)
             Icon.expand.draw(in: NSRect(x: cellFrame.midX - 6, y: cellFrame.minY + 5, width: 12, height: 12),
-                             color: (hoverPart != .none ? Graphite.text : Graphite.faint).withAlphaComponent(fade))
-            NSAttributedString(string: stringValue, attributes: [
-                .font: Graphite.ui(9.5, .medium), .foregroundColor: Graphite.faint.withAlphaComponent(fade), .paragraphStyle: Graphite.truncateCenter,
-            ]).draw(with: NSRect(x: cellFrame.minX + 4, y: cellFrame.minY + 19, width: cellFrame.width - 8, height: 12),
-                    options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+                             color: expandColor)
+            (stringValue as NSString).draw(
+                with: NSRect(x: cellFrame.minX + 4, y: cellFrame.minY + 19, width: cellFrame.width - 8, height: 12),
+                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                attributes: dimmed ? Self.collapsedDimmedAttrs : Self.collapsedAttrs
+            )
             return
         }
         let midY = cellFrame.midY
         // Result tables right-align numeric headers (`th.numeric-cell`).
         if !interactive, rightAligned, dataType.isEmpty, !primaryKey, sort == nil {
-            let title = NSAttributedString(string: stringValue, attributes: [.font: Graphite.ui(12, .medium), .foregroundColor: Graphite.text])
-            let titleSize = title.size()
+            let text = stringValue as NSString
+            let titleSize = text.size(withAttributes: Self.nameAttrs)
             let width = min(titleSize.width, cellFrame.width - 20)
-            title.draw(with: NSRect(x: cellFrame.maxX - 10 - width, y: midY - titleSize.height / 2, width: width, height: titleSize.height),
-                       options: [.truncatesLastVisibleLine, .usesLineFragmentOrigin])
+            text.draw(with: NSRect(x: cellFrame.maxX - 10 - width, y: midY - titleSize.height / 2, width: width, height: titleSize.height),
+                      options: [.truncatesLastVisibleLine, .usesLineFragmentOrigin],
+                      attributes: Self.nameAttrs)
             return
         }
         let button = Self.collapseButtonRect(in: cellFrame)
         let sortRight = interactive ? button.minX - 4 : cellFrame.maxX
         let sortArea = NSRect(x: cellFrame.minX, y: cellFrame.minY, width: sortRight - cellFrame.minX, height: cellFrame.height - 1)
         if interactive, hoverPart == .sort {
-            NSColor(white: 1, alpha: 0.03).setFill()
+            Self.sortHoverFill.setFill()
             sortArea.fill()
         }
         if interactive, hoverPart != .none {
@@ -90,38 +131,43 @@ final class GridHeaderCell: NSTableHeaderCell {
         }
         // The sort indicator sits at the sort area's right edge.
         var indicator: Icon?
-        var indicatorColor = Graphite.accentText
+        var indicatorColor = dimmed ? Self.accentTextDimmed : Graphite.accentText
         if let sort {
             indicator = sort ? .arrowDown : .arrowUp
         } else if interactive, hoverPart == .sort {
             indicator = .sort
-            indicatorColor = NSColor(hex: 0x5c5c62)
+            indicatorColor = dimmed ? Self.sortIndicatorHoverDimmed : Self.sortIndicatorHover
         }
         let indicatorWidth: CGFloat = indicator == nil ? 0 : 17
         if let indicator {
             indicator.draw(in: NSRect(x: sortArea.maxX - 4 - 11, y: midY - 5.5, width: 11, height: 11),
-                           color: indicatorColor.withAlphaComponent(fade))
+                           color: indicatorColor)
         }
         var x = cellFrame.minX + 10
         if primaryKey {
-            Icon.key.draw(in: NSRect(x: x, y: midY - 5.5, width: 11, height: 11), color: Graphite.modified.withAlphaComponent(fade))
+            Icon.key.draw(in: NSRect(x: x, y: midY - 5.5, width: 11, height: 11),
+                          color: dimmed ? Self.modifiedDimmed : Graphite.modified)
             x += 16
         }
-        let name = NSAttributedString(string: stringValue, attributes: [
-            .font: Graphite.ui(12, .medium),
-            .foregroundColor: (sort == nil && !actionTarget ? Graphite.text : Graphite.textStrong).withAlphaComponent(fade),
-        ])
+        let strongName = sort != nil || actionTarget
+        let currentNameAttrs = strongName
+            ? (dimmed ? Self.nameStrongDimmedAttrs : Self.nameStrongAttrs)
+            : (dimmed ? Self.nameDimmedAttrs : Self.nameAttrs)
+        let nameText = stringValue as NSString
         let limit = sortArea.maxX - 4 - indicatorWidth
-        let nameSize = name.size()
+        let nameSize = nameText.size(withAttributes: currentNameAttrs)
         let nameWidth = max(0, min(nameSize.width, limit - x))
         let options: NSString.DrawingOptions = [.truncatesLastVisibleLine, .usesLineFragmentOrigin]
-        name.draw(with: NSRect(x: x, y: midY - nameSize.height / 2, width: nameWidth, height: nameSize.height), options: options)
+        nameText.draw(with: NSRect(x: x, y: midY - nameSize.height / 2, width: nameWidth, height: nameSize.height),
+                      options: options, attributes: currentNameAttrs)
         x += nameWidth + 5
         if !dataType.isEmpty, limit - x > 12 {
-            let type = NSAttributedString(string: dataType, attributes: [.font: Graphite.mono(11), .foregroundColor: NSColor(hex: 0x6f6f76).withAlphaComponent(fade)])
-            let typeSize = type.size()
+            let currentTypeAttrs = dimmed ? Self.typeDimmedAttrs : Self.typeAttrs
+            let typeText = dataType as NSString
+            let typeSize = typeText.size(withAttributes: currentTypeAttrs)
             let width = min(typeSize.width, limit - x)
-            type.draw(with: NSRect(x: x, y: midY - typeSize.height / 2, width: width, height: typeSize.height), options: options)
+            typeText.draw(with: NSRect(x: x, y: midY - typeSize.height / 2, width: width, height: typeSize.height),
+                          options: options, attributes: currentTypeAttrs)
         }
     }
 
@@ -265,6 +311,11 @@ final class GridRowView: NSTableRowView {
         return view
     }
 
+    private static let deletedHoverFill = NSColor(hex: 0xff6b61, alpha: 0.13)
+    private static let rowHoverFill = NSColor(white: 1, alpha: 0.025)
+    private static let selectionFill = NSColor(hex: 0x4c9aff, alpha: 0.13)
+    private static let selectionHoverFill = NSColor(hex: 0x4c9aff, alpha: 0.16)
+
     var mark = RowMark.none { didSet { needsDisplay = true } }
     /// `tbody tr:hover`: a faint wash, stronger on deleted rows.
     var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
@@ -273,7 +324,7 @@ final class GridRowView: NSTableRowView {
         Graphite.bg.setFill()
         bounds.fill()
         if mark == .deleted {
-            (hovered ? NSColor(hex: 0xff6b61, alpha: 0.13) : Graphite.dangerSoft).setFill()
+            (hovered ? Self.deletedHoverFill : Graphite.dangerSoft).setFill()
             bounds.fill()
         } else {
             if mark == .modified && !isSelected {
@@ -281,7 +332,7 @@ final class GridRowView: NSTableRowView {
                 bounds.fill()
             }
             if hovered {
-                NSColor(white: 1, alpha: 0.025).setFill()
+                Self.rowHoverFill.setFill()
                 bounds.fill()
             }
         }
@@ -297,9 +348,9 @@ final class GridRowView: NSTableRowView {
     override func drawSelection(in dirtyRect: NSRect) {
         // A staged delete keeps its red tint when selected, as in the desktop.
         if mark == .deleted {
-            (hovered ? NSColor(hex: 0xff6b61, alpha: 0.13) : Graphite.dangerSoft).setFill()
+            (hovered ? Self.deletedHoverFill : Graphite.dangerSoft).setFill()
         } else {
-            NSColor(hex: 0x4c9aff, alpha: hovered ? 0.16 : 0.13).setFill()
+            (hovered ? Self.selectionHoverFill : Self.selectionFill).setFill()
         }
         bounds.fill()
         if mark == .modified {
@@ -318,6 +369,35 @@ final class GridRowView: NSTableRowView {
 /// numeric alignment, staged-edit fill and dot, staged-delete strikethrough,
 /// and a copy button for the full value.
 final class GridCellView: NSView {
+    private static let actionTargetWash = NSColor(hex: 0x4c9aff, alpha: 0.06)
+    private static let cellAttributes: [[NSAttributedString.Key: Any]] = (0..<32).map { bits in
+        let deleted = (bits & 16) != 0
+        let isNull = (bits & 8) != 0
+        let modified = (bits & 4) != 0
+        let rightAligned = (bits & 2) != 0
+        let dimmed = (bits & 1) != 0
+        let baseColor = deleted ? Graphite.danger : isNull ? Graphite.faint : modified ? Graphite.textStrong : Graphite.text
+        var attrs: [NSAttributedString.Key: Any] = [
+            .font: isNull ? Graphite.italicMono(12) : Graphite.mono(12),
+            .foregroundColor: dimmed ? baseColor.withAlphaComponent(0.38) : baseColor,
+            .paragraphStyle: rightAligned ? Graphite.truncateRight : Graphite.truncateLeft,
+        ]
+        if deleted { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+        return attrs
+    }
+    private static let collapsedDots: [(NSAttributedString, NSSize)] = (0..<4).map { bits in
+        let deleted = (bits & 2) != 0
+        let dimmed = (bits & 1) != 0
+        let baseColor = deleted ? Graphite.danger : Graphite.faint
+        var attrs: [NSAttributedString.Key: Any] = [
+            .font: Graphite.mono(12),
+            .foregroundColor: dimmed ? baseColor.withAlphaComponent(0.38) : baseColor,
+        ]
+        if deleted { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+        let str = NSAttributedString(string: "…", attributes: attrs)
+        return (str, str.size())
+    }
+
     var value: Any = NSNull() {
         didSet {
             isNullValue = value is NSNull
@@ -371,14 +451,98 @@ final class GridCellView: NSView {
     }
 
     private static func makePreview(_ value: Any) -> String {
+        if value is NSNull { return "NULL" }
         let raw: String
         if let text = value as? String {
             raw = String(text.prefix(200))
+        } else if value is NSNumber {
+            raw = String(displayValue(value).prefix(200))
+        } else if value is [Any] || value is [String: Any] {
+            var out = ""
+            out.reserveCapacity(204)
+            var remaining = 200
+            appendJSONPreview(value, into: &out, remaining: &remaining)
+            raw = out
         } else {
-            let text = displayValue(value)
-            raw = String(text.prefix(200))
+            raw = String(displayValue(value).prefix(200))
         }
         return raw.contains("\n") ? raw.replacingOccurrences(of: "\n", with: " ") : raw
+    }
+
+    private static func append(_ chunk: String, into out: inout String, remaining: inout Int) {
+        guard remaining > 0 else { return }
+        if chunk.count <= remaining {
+            out.append(chunk)
+            remaining -= chunk.count
+        } else {
+            out.append(contentsOf: chunk.prefix(remaining))
+            remaining = 0
+        }
+    }
+
+    private static func appendJSONString(_ text: String, into out: inout String, remaining: inout Int) {
+        append("\"", into: &out, remaining: &remaining)
+        for scalar in text.unicodeScalars {
+            guard remaining > 0 else { return }
+            switch scalar {
+            case "\"": append("\\\"", into: &out, remaining: &remaining)
+            case "\\": append("\\\\", into: &out, remaining: &remaining)
+            case "\n": append("\\n", into: &out, remaining: &remaining)
+            case "\r": append("\\r", into: &out, remaining: &remaining)
+            case "\t": append("\\t", into: &out, remaining: &remaining)
+            default:
+                if scalar.value < 0x20 {
+                    append(String(format: "\\u%04x", scalar.value), into: &out, remaining: &remaining)
+                } else {
+                    out.unicodeScalars.append(scalar)
+                    remaining -= 1
+                }
+            }
+        }
+        append("\"", into: &out, remaining: &remaining)
+    }
+
+    private static func appendJSONPreview(_ value: Any, into out: inout String, remaining: inout Int) {
+        guard remaining > 0 else { return }
+        if value is NSNull {
+            append("null", into: &out, remaining: &remaining)
+        } else if let text = value as? String {
+            appendJSONString(text, into: &out, remaining: &remaining)
+        } else if let number = value as? NSNumber {
+            append(displayValue(number), into: &out, remaining: &remaining)
+        } else if let array = value as? [Any] {
+            append("[", into: &out, remaining: &remaining)
+            for (index, item) in array.enumerated() {
+                guard remaining > 0 else { return }
+                if index > 0 { append(",", into: &out, remaining: &remaining) }
+                appendJSONPreview(item, into: &out, remaining: &remaining)
+            }
+            append("]", into: &out, remaining: &remaining)
+        } else if let dict = value as? [String: Any] {
+            append("{", into: &out, remaining: &remaining)
+            if dict.count <= 128 {
+                for (index, key) in dict.keys.sorted().enumerated() {
+                    guard remaining > 0 else { return }
+                    if index > 0 { append(",", into: &out, remaining: &remaining) }
+                    appendJSONString(key, into: &out, remaining: &remaining)
+                    append(":", into: &out, remaining: &remaining)
+                    appendJSONPreview(dict[key] ?? NSNull(), into: &out, remaining: &remaining)
+                }
+            } else {
+                var first = true
+                for (key, item) in dict {
+                    guard remaining > 0 else { return }
+                    if !first { append(",", into: &out, remaining: &remaining) }
+                    first = false
+                    appendJSONString(key, into: &out, remaining: &remaining)
+                    append(":", into: &out, remaining: &remaining)
+                    appendJSONPreview(item, into: &out, remaining: &remaining)
+                }
+            }
+            append("}", into: &out, remaining: &remaining)
+        } else {
+            append(String(describing: value), into: &out, remaining: &remaining)
+        }
     }
 
     enum ColumnAction { case none, target, dimmed }
@@ -390,6 +554,13 @@ final class GridCellView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     override var isFlipped: Bool { true }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        hovering = false
+        copyButton?.isHidden = true
+        columnAction = .none
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -418,7 +589,7 @@ final class GridCellView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         if columnAction == .target {
-            NSColor(hex: 0x4c9aff, alpha: 0.06).setFill()
+            Self.actionTargetWash.setFill()
             bounds.fill()
         }
         if modified && !deleted {
@@ -427,34 +598,25 @@ final class GridCellView: NSView {
             Graphite.modified.setFill()
             NSBezierPath(ovalIn: NSRect(x: bounds.maxX - 8.5, y: 3.5, width: 5, height: 5)).fill()
         }
-        let fade: CGFloat = columnAction == .dimmed ? 0.38 : 1
+        let dimmed = columnAction == .dimmed
         if collapsed {
-            var attributes: [NSAttributedString.Key: Any] = [
-                .font: Graphite.mono(12), .foregroundColor: (deleted ? Graphite.danger : Graphite.faint).withAlphaComponent(fade),
-            ]
-            if deleted { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-            let dots = NSAttributedString(string: "…", attributes: attributes)
-            let size = dots.size()
+            let (dots, size) = Self.collapsedDots[(deleted ? 2 : 0) | (dimmed ? 1 : 0)]
             dots.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2))
             return
         }
-        let isNull = isNullValue
-        var attributes: [NSAttributedString.Key: Any] = [
-            .font: isNull ? Graphite.italicMono(12) : Graphite.mono(12),
-            .foregroundColor: (deleted ? Graphite.danger : isNull ? Graphite.faint : modified ? Graphite.textStrong : Graphite.text)
-                .withAlphaComponent(fade),
-            .paragraphStyle: rightAligned ? Graphite.truncateRight : Graphite.truncateLeft,
-        ]
-        if deleted { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+        let bits = (deleted ? 16 : 0) | (isNullValue ? 8 : 0) | (modified ? 4 : 0) | (rightAligned ? 2 : 0) | (dimmed ? 1 : 0)
         let height = Graphite.mono12LineHeight
         (previewText as NSString).draw(with: NSRect(x: 10, y: (bounds.height - height) / 2, width: bounds.width - 46, height: height),
                                        options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-                                       attributes: attributes)
+                                       attributes: Self.cellAttributes[bits])
     }
 
     override func accessibilityRole() -> NSAccessibility.Role? { .cell }
     override func accessibilityValue() -> Any? { displayValue(value) }
-    override func accessibilityChildren() -> [Any]? { copyButton.isHidden ? [] : [copyButton] }
+    override func accessibilityChildren() -> [Any]? {
+        guard let copyButton, !copyButton.isHidden else { return [] }
+        return [copyButton]
+    }
     override func isAccessibilityElement() -> Bool { true }
 }
 
@@ -604,10 +766,21 @@ final class ResultGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     /// ⌘C copies the selected result rows, or all of them, as CSV.
     private func copySelection() {
         let selected = table.selectedRowIndexes
-        let picked = selected.isEmpty ? rows : selected.map { rows[$0] }
-        let text = Helpers.csv(columns: columnNames, rows: picked)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        let picked = selected.isEmpty ? rows : selected.compactMap { rows.indices.contains($0) ? rows[$0] : nil }
+        let columns = columnNames
+        if picked.count > 200 {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let text = Helpers.csv(columns: columns, rows: picked)
+                DispatchQueue.main.async {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                }
+            }
+        } else {
+            let text = Helpers.csv(columns: columns, rows: picked)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
     }
 
     func show(columns: [[String: Any]], rows: [[Any]]) {

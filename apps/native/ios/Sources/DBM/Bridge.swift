@@ -25,6 +25,10 @@ final class Bridge: @unchecked Sendable {
         #endif
     }
 
+    deinit {
+        if let session { dbm_bridge_session_free(session) }
+    }
+
     func start(_ completion: @escaping @MainActor (Result<Void, Error>) -> Void) {
         queue.async { [self] in
             guard session == nil else { return finish(.success(()), completion) }
@@ -60,16 +64,37 @@ final class Bridge: @unchecked Sendable {
                 let pointer = data.withUnsafeBytes { bytes in
                     dbm_bridge_session_call(session, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
                 }
-                guard let pointer else { throw BridgeError.message("The database core returned no response.") }
-                defer { dbm_bridge_response_free(pointer) }
-                let response = Data(bytesNoCopy: pointer, count: strlen(pointer), deallocator: .none)
-                guard let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else {
-                    throw BridgeError.message("The database core returned an invalid response.")
-                }
-                if object["ok"] as? Bool == true { finish(.success(object["value"] ?? NSNull()), completion) }
-                else { throw BridgeError.message(object["error"] as? String ?? "Database request failed.") }
+                finish(.success(try Self.decode(pointer)), completion)
             } catch { finish(.failure(error), completion) }
         }
+    }
+
+    /// Session-free helper calls (such as `parseConnectionUrl`) that need no
+    /// open database session and do not block on the serialized session queue.
+    func helper(_ request: [String: Any], completion: @escaping @MainActor (Result<Any, Error>) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            guard let command = request["command"] as? String, Self.allowedCommands.contains(command) else {
+                return finish(.failure(BridgeError.message("This operation is unavailable in the read-only mobile app.")), completion)
+            }
+            do {
+                let data = try JSONSerialization.data(withJSONObject: request)
+                let pointer = data.withUnsafeBytes { bytes in
+                    dbm_bridge_helper_call(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+                }
+                finish(.success(try Self.decode(pointer)), completion)
+            } catch { finish(.failure(error), completion) }
+        }
+    }
+
+    private static func decode(_ pointer: UnsafeMutablePointer<CChar>?) throws -> Any {
+        guard let pointer else { throw BridgeError.message("The database core returned no response.") }
+        defer { dbm_bridge_response_free(pointer) }
+        let response = Data(bytesNoCopy: pointer, count: strlen(pointer), deallocator: .none)
+        guard let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else {
+            throw BridgeError.message("The database core returned an invalid response.")
+        }
+        if object["ok"] as? Bool == true { return object["value"] ?? NSNull() }
+        throw BridgeError.message(object["error"] as? String ?? "Database request failed.")
     }
 
     func dispose(_ completion: (@MainActor () -> Void)? = nil) {

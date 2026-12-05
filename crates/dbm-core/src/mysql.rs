@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::error::{AppError, AppResult};
@@ -6,12 +7,13 @@ use crate::models::{
     COUNTED_ROWS_LIMIT, ConnectionProfile, DatabaseEngine, DatabaseRef, FilterCondition,
     FilterOperator, MutationBatch, MutationResult, OrderSpec, QueryColumn, QueryResponse,
     RowMutation, SchemaNode, TableColumn, TableMetadata, TablePage, TablePageRequest, TlsMode,
-    escape_like, json_integer, json_unsigned, page_total, reenables_writes, sql_statement_words,
+    escape_like, is_mutating_sql, json_integer, json_unsigned, page_total,
 };
 use mysql_async::consts::ColumnType;
 use mysql_async::prelude::Queryable;
 use mysql_async::{
-    Conn, Opts, OptsBuilder, Pool, PoolConstraints, PoolOpts, Row, SslOpts, TxOpts, Value,
+    Conn, Opts, OptsBuilder, Pool, PoolConstraints, PoolOpts, Row, SslOpts, Statement, TxOpts,
+    Value,
 };
 use serde_json::Value as JsonValue;
 use tokio::sync::Mutex;
@@ -54,12 +56,26 @@ impl MysqlSession {
         // Probe the retained workbench connection, not a different pooled one.
         let mut workbench = self.workbench.lock().await;
         if let Some(conn) = workbench.as_mut() {
-            conn.ping().await.map_err(AppError::from)
+            if let Err(error) = conn.ping().await {
+                let error = AppError::from(error);
+                if error.is_connection_lost() {
+                    *workbench = None;
+                }
+                return Err(error);
+            }
+            Ok(())
         } else {
             // Opening a fresh standalone connection already proves reachability.
             *workbench = Some(Conn::new(self.opts.clone()).await.map_err(AppError::from)?);
             Ok(())
         }
+    }
+
+    /// Probes the connection pool used by table browsing and grid mutations
+    /// without opening an unused standalone workbench connection.
+    pub(crate) async fn check_pool(&self) -> AppResult<()> {
+        let mut conn = self.conn().await?;
+        conn.ping().await.map_err(AppError::from)
     }
 
     pub async fn close(&self) {
@@ -175,32 +191,55 @@ impl MysqlSession {
         page_params.extend(params.iter().cloned());
         page_params.push(Value::UInt(u64::from(limit + 1)));
         page_params.push(Value::UInt(u64::from(offset)));
-        let rows: Vec<Row> = conn.exec(sql, page_params).await?;
+        let include_total = request.include_total.unwrap_or(true);
+        let (rows, counted) = if include_total && offset > 0 {
+            let count_sql = format!(
+                "SELECT COUNT(*) FROM \
+                 (SELECT 1 FROM {table_name}{predicate} LIMIT {}) AS counted",
+                counted_limit + 1
+            );
+            let page_fut = conn.exec::<Row, _, _>(sql, page_params);
+            let count_fut = async {
+                let mut count_conn = self.conn().await.ok()?;
+                count_conn
+                    .exec_first::<Value, _, _>(count_sql, params)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(value_as_u64)
+            };
+            let (rows, counted) = futures_util::future::join(page_fut, count_fut).await;
+            (rows?, counted)
+        } else {
+            let rows: Vec<Row> = conn.exec(sql, page_params).await?;
+            let has_more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
+            let counted = if include_total {
+                if offset == 0 && !has_more {
+                    Some(rows.len() as u64)
+                } else {
+                    // Stop counting just past the limit instead of reading every row.
+                    let count_sql = format!(
+                        "SELECT COUNT(*) FROM \
+                         (SELECT 1 FROM {table_name}{predicate} LIMIT {}) AS counted",
+                        counted_limit + 1
+                    );
+                    conn.exec_first::<Value, _, _>(count_sql, params)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(value_as_u64)
+                }
+            } else {
+                None
+            };
+            (rows, counted)
+        };
         let has_more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
         let rows = rows
             .into_iter()
             .take(usize::try_from(limit).unwrap_or_default())
             .map(json_row)
             .collect::<Vec<_>>();
-        let counted = if request.include_total.unwrap_or(true) {
-            if offset == 0 && !has_more {
-                Some(rows.len() as u64)
-            } else {
-                // Stop counting just past the limit instead of reading every row.
-                let count_sql = format!(
-                    "SELECT COUNT(*) FROM \
-                     (SELECT 1 FROM {table_name}{predicate} LIMIT {}) AS counted",
-                    counted_limit + 1
-                );
-                conn.exec_first::<Value, _, _>(count_sql, params)
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(value_as_u64)
-            }
-        } else {
-            None
-        };
         // Past the limit, an unfiltered table shows the engine's row estimate.
         let estimate = if counted.is_some_and(|counted| counted > counted_limit)
             && request.filters.is_empty()
@@ -357,6 +396,7 @@ impl MysqlSession {
             .map(|mutation| mutation_predicate(&metadata, mutation))
             .collect::<AppResult<Vec<_>>>()?;
         let mut tx = conn.start_transaction(TxOpts::default()).await?;
+        let mut prepared: HashMap<String, Statement> = HashMap::new();
         let mut applied = 0;
         let mut conflicts = Vec::new();
         for (mutation, (predicate, predicate_params)) in batch.mutations.iter().zip(predicates) {
@@ -391,7 +431,21 @@ impl MysqlSession {
                     params,
                 )
             };
-            if let Err(error) = tx.exec_drop(&statement, params).await {
+            let stmt = if let Some(stmt) = prepared.get(&statement) {
+                stmt.clone()
+            } else {
+                match tx.prep(&statement).await {
+                    Ok(stmt) => {
+                        prepared.insert(statement, stmt.clone());
+                        stmt
+                    }
+                    Err(error) => {
+                        let _ = tx.rollback().await;
+                        return Err(error.into());
+                    }
+                }
+            };
+            if let Err(error) = tx.exec_drop(&stmt, params).await {
                 let _ = tx.rollback().await;
                 return Err(error.into());
             }
@@ -418,6 +472,7 @@ async fn run_statements(
     sql: &str,
     max_rows: usize,
 ) -> AppResult<StatementOutcome> {
+    let single_statement = crate::sql_text::is_single_statement(DatabaseEngine::Mysql, sql);
     let mut result = conn.query_iter(sql).await?;
     loop {
         let columns = result
@@ -426,11 +481,19 @@ async fn run_statements(
             .map(|columns| columns.to_vec());
         let affected_rows = result.affected_rows();
         let mut rows = Vec::new();
-        // Keep one extra row to detect truncation, but drain every result set so
-        // subsequent statements run and their errors belong to this query.
+        // Keep one extra row to detect truncation. For a single statement we
+        // can skip decoding discarded rows past the cap via drop_result(); for
+        // scripts we drain every set so later statements and errors still run.
         while let Some(row) = result.next().await? {
             if rows.len() <= max_rows {
                 rows.push(row);
+                if single_statement && rows.len() > max_rows {
+                    result.drop_result().await?;
+                    return Ok(match columns {
+                        Some(columns) => StatementOutcome::Rows(columns, rows),
+                        None => StatementOutcome::Affected(affected_rows),
+                    });
+                }
             }
         }
         // `next` already advanced to the next set. A pending final UPDATE has
@@ -454,7 +517,10 @@ async fn connect_pool(
     if matches!(profile.tls_mode, TlsMode::Disabled) {
         let opts = base_opts(profile, password, None);
         let pool = Pool::new(opts.clone());
-        probe_pool(&pool).await?;
+        if let Err(error) = probe_pool(&pool).await {
+            let _ = pool.disconnect().await;
+            return Err(error.into());
+        }
         return Ok((opts, pool));
     }
     let ssl_opts = Some(ssl_opts(profile)?);
@@ -653,26 +719,7 @@ fn quote_identifier(identifier: &str) -> String {
 /// and quoted text are ignored. The server-side read-only session still
 /// rejects writes this cannot recognize.
 fn is_mutating_statement(sql: &str) -> bool {
-    sql_statement_words(DatabaseEngine::Mysql, sql)
-        .iter()
-        .any(|words| {
-            reenables_writes(words)
-                || words.first().is_some_and(|word| {
-                    matches!(
-                        word.as_str(),
-                        "insert"
-                            | "update"
-                            | "delete"
-                            | "replace"
-                            | "alter"
-                            | "drop"
-                            | "truncate"
-                            | "create"
-                            | "grant"
-                            | "revoke"
-                    )
-                })
-        })
+    is_mutating_sql(DatabaseEngine::Mysql, sql)
 }
 
 fn qualified_name(schema: &str, table: &str) -> AppResult<String> {

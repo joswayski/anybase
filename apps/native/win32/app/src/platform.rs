@@ -40,20 +40,20 @@ pub fn pick_export_path(
 pub fn save_result_csv(
     file_name: String,
     columns: Vec<String>,
-    rows: Vec<Vec<serde_json::Value>>,
+    result: std::sync::Arc<dbm_core::models::QueryResponse>,
     wake: dbm_desktop::Wake,
     done: impl FnOnce(ResultExport) + Send + 'static,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("dbm-result-export".into())
         .spawn(move || {
-            let result = ask(&file_name)
+            let outcome = ask(&file_name)
                 .map(|path| {
-                    let rows = dbm_core::export::export_result_csv(&path, &columns, &rows)?;
+                    let rows = dbm_core::export::export_result_csv(&path, &columns, &result.rows)?;
                     Ok((path, rows))
                 })
                 .transpose();
-            done(result);
+            done(outcome);
             wake();
         })
         .map(drop)

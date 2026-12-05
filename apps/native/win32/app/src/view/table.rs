@@ -80,12 +80,12 @@ fn reload_or_block(state: &mut TableState) -> Action {
     }
 }
 
-fn cell_editor_id(tab_id: u64, row: usize, column: usize) -> Id {
-    Id::new(("cell-editor", tab_id, row, column))
+fn cell_editor_id(tab_id: u64, embedded: bool) -> Id {
+    Id::new(("cell-editor", tab_id, embedded))
 }
 
-fn field_editor_id(tab_id: u64, row: usize, column: usize) -> Id {
-    Id::new(("field-editor", tab_id, row, column))
+fn field_editor_id(tab_id: u64, embedded: bool, column: usize) -> Id {
+    Id::new(("field-editor", tab_id, embedded, column))
 }
 
 /// A chrome bar: fill and a hairline on the edge it shares with the grid.
@@ -243,7 +243,7 @@ fn show(ui: &mut Ui, rect: Rect, cx: &Cx<'_>, state: &mut TableState) -> Vec<Act
         data_grid(&mut c, area, cx, state, &page, &mut actions);
     }
     loading_overlay(ui, area, state);
-    commit_unfocused_drafts(ui, cx.tab_id, state);
+    commit_unfocused_drafts(ui, cx, state);
     actions
 }
 
@@ -467,9 +467,11 @@ fn toolbar(
     };
     let title_rect = Rect::from_min_size(pos2(x, left.top()), vec2(used, left.height()));
     let tid = l.make_id("table-title");
-    let mut node = Node::new(tid.0, Role::Text, &full, title_rect);
-    node.focusable = false;
-    l.a11y(node);
+    l.a11y_with(|| {
+        let mut node = Node::new(tid.0, Role::Text, &full, title_rect);
+        node.focusable = false;
+        node
+    });
     l.advance_past(title_rect);
     if let Some(counts) = counts {
         l.label(&counts, theme::ui(12.0), theme::FAINT);
@@ -622,7 +624,7 @@ fn filter_panel(
         r.min_rect().width()
     };
     if (measured - known).abs() > 0.5 {
-        c.ctx.insert_data(controls_width_id(cx), measured);
+        *c.ctx.data_mut(controls_width_id(cx), || 0.0_f32) = measured;
         c.ctx.request_rerun();
     }
     let mut remove = None;
@@ -913,9 +915,11 @@ fn limit_stepper(ui: &mut Ui, cx: &Cx<'_>, column: Rect) -> i64 {
         );
         let id = cx.id("limit-step").with(index);
         let r = ui.interact(rect, id, Sense::CLICK).on_hover_text(tip);
-        let mut node = Node::new(id.0, Role::Button, tip, rect);
-        node.focusable = true;
-        ui.a11y(node);
+        ui.a11y_with(|| {
+            let mut node = Node::new(id.0, Role::Button, tip, rect);
+            node.focusable = true;
+            node
+        });
         let mut p = ui.painter();
         if r.hovered {
             let corner = if index == 0 {
@@ -1222,9 +1226,11 @@ fn header_cell(
         let r = ui
             .interact(rect, id.with("expand"), Sense::CLICK)
             .on_hover_text(format!("Expand {name}"));
-        let mut node = Node::new(id.0, Role::Button, format!("Expand {name}"), rect);
-        node.focusable = true;
-        ui.a11y(node);
+        ui.a11y_with(|| {
+            let mut node = Node::new(id.0, Role::Button, format!("Expand {name}"), rect);
+            node.focusable = true;
+            node
+        });
         let mut p = ui.painter();
         icons::paint(
             &mut p,
@@ -1304,9 +1310,11 @@ fn header_cell(
     let sort_click = ui
         .interact(sort_rect, id.with("sort"), Sense::CLICK)
         .on_hover_text(format!("Sort by {name}"));
-    let mut node = Node::new(id.0, Role::Header, name, rect);
-    node.focusable = true;
-    ui.a11y(node);
+    ui.a11y_with(|| {
+        let mut node = Node::new(id.0, Role::Header, name, rect);
+        node.focusable = true;
+        node
+    });
     if hovered {
         let toggle = ui
             .interact(button, id.with("collapse"), Sense::CLICK)
@@ -1408,6 +1416,10 @@ fn data_grid(
             .data::<dbm_ui::scroll::ScrollState>(scroll)
             .map_or(0.0, |state| state.offset.x);
         ScrollArea::set_offset(ui, scroll, vec2(x, 0.0));
+    }
+    if state.editing != state.editing_last {
+        ui.ctx.remove_data(cell_editor_id(tab_id, cx.embedded));
+        state.editing_last = state.editing;
     }
     let mut drafts = std::mem::take(&mut state.drafts);
     let mut focus_editor = state.focus_editor;
@@ -1520,14 +1532,16 @@ fn data_grid(
                     p.circle_filled(rect.right_top() + vec2(-6.0, 6.0), 2.5, theme::MODIFIED);
                 }
                 if st.editing == Some((index, column)) {
+                    ui.set_clip(rect);
                     {
                         let mut p = ui.painter();
                         p.rect_filled(rect, 0.0, theme::EDIT_SURFACE);
                         p.rect_stroke(rect.shrink(1.75), 0.0, Stroke::new(1.5, theme::ACCENT));
                     }
-                    let current = values.get(column).map_or_else(String::new, editable_text);
-                    let draft = drafts.entry((index, column)).or_insert(current);
-                    let id = cell_editor_id(tab_id, index, column);
+                    let draft = drafts.entry((index, column)).or_insert_with(|| {
+                        values.get(column).map_or_else(String::new, editable_text)
+                    });
+                    let id = cell_editor_id(tab_id, cx.embedded);
                     let out = TextEdit::singleline(id, draft)
                         .frameless()
                         .font(theme::ui(12.0))
@@ -1594,7 +1608,7 @@ fn data_grid(
     }
     if e.next_action != action {
         match e.next_action {
-            Some(column) => ui.ctx.insert_data(action_id, column),
+            Some(column) => *ui.ctx.data_mut(action_id, || column) = column,
             None => ui.ctx.remove_data(action_id),
         }
         ui.ctx.request_rerun();
@@ -1613,6 +1627,7 @@ fn data_grid(
         }
     }
     let context_id = cx.id("grid-context");
+    let popup_id = context_id.with("context");
     if let Some((index, rect)) = e.context {
         if !state.selected.contains(&index) {
             state.selected = std::collections::BTreeSet::from([index]);
@@ -1624,8 +1639,14 @@ fn data_grid(
             secondary_clicked: true,
             ..Default::default()
         };
-        widgets::context_menu(ui, &target, 200.0, |_| false);
-    } else {
+        let selected: Vec<usize> = state.selected.iter().copied().collect();
+        let mut chosen = None;
+        widgets::context_menu(ui, &target, 200.0, |ui| {
+            chosen = selection_menu(ui, cx, state, &selected, false);
+            chosen.is_some()
+        });
+        apply_menu(chosen, state, &selected, actions);
+    } else if ui.ctx.is_popup_open(popup_id) {
         let target = dbm_ui::Response {
             id: context_id,
             rect: area,
@@ -1657,7 +1678,7 @@ fn data_grid(
         } else {
             state.editing = Some(cell);
             state.focus_editor = true;
-            ui.ctx.request_repaint();
+            ui.ctx.request_rerun();
         }
     }
     // Delete toggles staged deletion for the selection; Escape clears it.
@@ -1860,8 +1881,7 @@ fn change_preview_card(
         measured = c.min_rect().height() + 24.0;
     });
     if (measured - height).abs() > 0.5 && measured > 0.0 {
-        ui.ctx
-            .insert_data(id.with("height"), measured.min(max_height));
+        *ui.ctx.data_mut(id.with("height"), || 120.0_f32) = measured.min(max_height);
         ui.ctx.request_rerun();
     }
     (ui.rect_contains_pointer(rect), discard)
@@ -2000,15 +2020,22 @@ fn diff_lines(
 
 /// Stages drafts whose editor no longer has focus. An editor that took
 /// Escape has already dropped its draft, reverting the field.
-fn commit_unfocused_drafts(ui: &mut Ui, tab_id: u64, state: &mut TableState) {
+fn commit_unfocused_drafts(ui: &mut Ui, cx: &Cx<'_>, state: &mut TableState) {
+    if state.drafts.is_empty() {
+        return;
+    }
     let focused = ui.ctx.focused();
+    let cell_id = cell_editor_id(cx.tab_id, cx.embedded);
+    let single_selected = (state.selected.len() == 1)
+        .then(|| state.selected.first().copied())
+        .flatten();
     let keys: Vec<(usize, usize)> = state.drafts.keys().copied().collect();
     for key in keys {
-        let ids = [
-            cell_editor_id(tab_id, key.0, key.1),
-            field_editor_id(tab_id, key.0, key.1),
-        ];
-        let has_focus = focused.is_some_and(|f| ids.contains(&f));
+        let field_id = field_editor_id(cx.tab_id, cx.embedded, key.1);
+        let has_focus = focused.is_some_and(|f| {
+            (f == cell_id && state.editing == Some(key))
+                || (f == field_id && single_selected == Some(key.0))
+        });
         let opening = state.editing == Some(key) && state.focus_editor;
         if !(has_focus || opening) {
             if let Some(text) = state.drafts.remove(&key) {
@@ -2027,8 +2054,15 @@ fn inspector(ui: &mut Ui, rect: Rect, cx: &Cx<'_>, state: &mut TableState, page:
         .then(|| state.selected.first().copied())
         .flatten()
         .filter(|&i| i < page.rows.len());
-    let pending = single.and_then(|i| state.pending.get(&i).cloned());
-    let deleted = pending.as_ref().is_some_and(|p| p.deleted);
+    if state.inspector_row != single {
+        for col in 0..columns.len() {
+            ui.ctx
+                .remove_data(field_editor_id(cx.tab_id, cx.embedded, col));
+        }
+        state.inspector_row = single;
+    }
+    let has_pending = single.is_some_and(|i| state.pending.contains_key(&i));
+    let deleted = single.is_some_and(|i| state.pending.get(&i).is_some_and(|p| p.deleted));
     // Header: as tall as the grid's column headers, so their bottom edges
     // line up.
     let (header, body) = rect.split_top(theme::HEADER_HEIGHT);
@@ -2054,7 +2088,7 @@ fn inspector(ui: &mut Ui, rect: Rect, cx: &Cx<'_>, state: &mut TableState, page:
                 .join(", ");
             let chip_w = if deleted {
                 140.0
-            } else if pending.is_some() {
+            } else if has_pending {
                 60.0
             } else {
                 0.0
@@ -2067,7 +2101,7 @@ fn inspector(ui: &mut Ui, rect: Rect, cx: &Cx<'_>, state: &mut TableState, page:
         }
         if deleted {
             widgets::chip(&mut l, "Staged for deletion", theme::DANGER);
-        } else if pending.is_some() {
+        } else if has_pending {
             widgets::chip(&mut l, "Edited", theme::MODIFIED);
         }
     }
@@ -2089,9 +2123,6 @@ fn inspector(ui: &mut Ui, rect: Rect, cx: &Cx<'_>, state: &mut TableState, page:
         c.label_wrapped(&message, theme::ui(12.5), theme::FAINT, true);
         return;
     };
-    let values: &[Value] = pending
-        .as_ref()
-        .map_or(page.rows[index].as_slice(), |p| p.changes.as_slice());
     let footer = editable(cx, page);
     let (footer_rect, fields) = if footer {
         body.split_bottom(55.0)
@@ -2099,20 +2130,36 @@ fn inspector(ui: &mut Ui, rect: Rect, cx: &Cx<'_>, state: &mut TableState, page:
         (Rect::NOTHING, body)
     };
     {
+        let values: &[Value] = state
+            .pending
+            .get(&index)
+            .map_or(page.rows[index].as_slice(), |p| p.changes.as_slice());
+        let drafts = &mut state.drafts;
         let mut c = ui.child(fields, Dir::Down);
         c.set_clip(fields);
         ScrollArea::vertical(cx.id("inspector")).show(&mut c, |ui| {
             let avail = ui.available_rect();
             let mut f = ui.child(avail.inset(14.0, 14.0, 14.0, 0.0), Dir::Down);
             f.spacing.y = 5.0;
+            let clip = f.clip_rect();
+            // Normal field height: 18 px header + 5 px spacing + 26 px input.
+            const FIELD_HEIGHT: f32 = 49.0;
             for column_index in 0..columns.len() {
                 if column_index > 0 {
                     f.add_space(2.0);
                 }
+                let top = f.cursor().y;
+                let id = field_editor_id(cx.tab_id, cx.embedded, column_index);
+                if !f.ctx.has_focus(id)
+                    && (top > clip.bottom() + 80.0 || top + FIELD_HEIGHT < clip.top() - 80.0)
+                {
+                    f.allocate_row(FIELD_HEIGHT);
+                    continue;
+                }
                 inspector_field(
                     &mut f,
                     cx,
-                    state,
+                    drafts,
                     page,
                     (index, column_index),
                     values,
@@ -2151,7 +2198,7 @@ fn inspector(ui: &mut Ui, rect: Rect, cx: &Cx<'_>, state: &mut TableState, page:
 fn inspector_field(
     ui: &mut Ui,
     cx: &Cx<'_>,
-    state: &mut TableState,
+    drafts: &mut std::collections::HashMap<(usize, usize), String>,
     page: &TablePage,
     key: (usize, usize),
     values: &[Value],
@@ -2205,12 +2252,11 @@ fn inspector_field(
         return;
     }
     let read_only = !editable_column(cx, page, column_index) || deleted || is_key;
-    let mut text = state
-        .drafts
+    let mut text = drafts
         .get(&key)
         .cloned()
         .unwrap_or_else(|| editable_text(current));
-    let id = field_editor_id(cx.tab_id, index, column_index);
+    let id = field_editor_id(cx.tab_id, cx.embedded, column_index);
     let focused = ui.ctx.has_focus(id);
     let (fill, stroke) = if focused && !read_only {
         (theme::EDIT_SURFACE, theme::ACCENT)
@@ -2237,11 +2283,11 @@ fn inspector_field(
         .name(&column.name)
         .show_in(ui, rect);
     if out.response.changed && !read_only {
-        state.drafts.insert(key, text);
+        drafts.insert(key, text);
     }
     // Escape reverts the field to the row's value.
     if out.escaped {
-        state.drafts.remove(&key);
+        drafts.remove(&key);
     }
 }
 
@@ -2255,9 +2301,11 @@ fn secondary_icon_button(
 ) -> dbm_ui::Response {
     let id = ui.make_id(("secondary-icon", label));
     let r = ui.interact(rect, id, Sense::CLICK);
-    let mut node = Node::new(id.0, Role::Button, label, rect);
-    node.focusable = true;
-    ui.a11y(node);
+    ui.a11y_with(|| {
+        let mut node = Node::new(id.0, Role::Button, label, rect);
+        node.focusable = true;
+        node
+    });
     if r.hovered {
         ui.ctx.set_cursor(CursorIcon::PointingHand);
     }

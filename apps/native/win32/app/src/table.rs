@@ -137,11 +137,15 @@ pub struct TableState {
     /// loses focus or Enter is pressed and dropped on Escape.
     pub drafts: HashMap<(usize, usize), String>,
     pub editing: Option<(usize, usize)>,
+    /// Last cell that had an inline editor, so changing it resets `EditState`.
+    pub editing_last: Option<(usize, usize)>,
     pub focus_editor: bool,
     /// The grid scrolls back to its first row when it next draws: a
     /// different page, sort or filter just loaded.
     pub scroll_top: bool,
     pub inspector_open: bool,
+    /// Row currently shown in the inspector, so switching rows resets field `EditState`.
+    pub inspector_row: Option<usize>,
     pub collapsed_columns: BTreeSet<usize>,
     pub preview: Option<PreviewCard>,
 }
@@ -170,9 +174,11 @@ impl Default for TableState {
             pending: BTreeMap::new(),
             drafts: HashMap::new(),
             editing: None,
+            editing_last: None,
             focus_editor: false,
             scroll_top: false,
             inspector_open: true,
+            inspector_row: None,
             collapsed_columns: BTreeSet::new(),
             preview: None,
         }
@@ -472,32 +478,40 @@ pub fn display_prefix(value: &Value, chars: usize) -> String {
 
 /// A human-readable size for a value too large to edit in place.
 pub fn large_value_size(value: &Value) -> Option<String> {
-    struct Counting(usize);
+    struct Counting {
+        bytes: usize,
+        limit: usize,
+    }
     impl std::io::Write for Counting {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 += buf.len();
+            self.bytes += buf.len();
+            if self.bytes > self.limit {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    let len = match value {
-        Value::String(text) => text.len(),
-        Value::Null | Value::Bool(_) | Value::Number(_) => return None,
+    match value {
+        Value::String(text) => (text.len() > LARGE_VALUE_BYTES).then(|| {
+            if text.len() >= 1024 * 1024 {
+                format!("{:.1} MiB", text.len() as f64 / (1024.0 * 1024.0))
+            } else {
+                format!("{} KiB", text.len() / 1024)
+            }
+        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) => None,
         other => {
-            let mut c = Counting(0);
+            let mut c = Counting {
+                bytes: 0,
+                limit: LARGE_VALUE_BYTES,
+            };
             let _ = serde_json::to_writer(&mut c, other);
-            c.0
+            (c.bytes > LARGE_VALUE_BYTES).then(|| format!(">{} KiB", LARGE_VALUE_BYTES / 1024))
         }
-    };
-    (len > LARGE_VALUE_BYTES).then(|| {
-        if len >= 1024 * 1024 {
-            format!("{:.1} MiB", len as f64 / (1024.0 * 1024.0))
-        } else {
-            format!("{} KiB", len / 1024)
-        }
-    })
+    }
 }
 
 pub fn rows_label(count: usize, which: &str) -> String {
@@ -663,6 +677,15 @@ pub mod tests {
             large_value_size(&json!("x".repeat(2 * 1024 * 1024))).as_deref(),
             Some("2.0 MiB")
         );
+        // Large JSON arrays/objects short-circuit past LARGE_VALUE_BYTES.
+        let small_json = json!({"a": [1, 2, 3]});
+        assert!(large_value_size(&small_json).is_none());
+        let big_json = Value::Array(
+            (0..20_000)
+                .map(|i| json!({"k": i, "v": "payload"}))
+                .collect(),
+        );
+        assert_eq!(large_value_size(&big_json).as_deref(), Some(">64 KiB"));
     }
 
     #[test]

@@ -23,6 +23,14 @@ const STRING: &str = "#9fd88a";
 const NUMBER: &str = "#f0b14c";
 const COMMENT: &str = "#808087";
 const QUOTED: &str = "#7db6ff";
+/// Debounce full-buffer syntax highlighting above this size (~50 ms).
+const LARGE_BUFFER_HIGHLIGHT_BYTES: usize = 4096;
+
+type CachedTarget = (
+    u64,
+    (usize, usize),
+    Option<dbm_core::sql_text::ExecutionTarget>,
+);
 
 pub struct QueryView {
     pub root: gtk::Box,
@@ -38,10 +46,15 @@ pub struct QueryView {
     gutter: gtk::DrawingArea,
     hint: gtk::Label,
     tags: Tags,
+    line_marks: (gtk::TextMark, gtk::TextMark),
+    stmt_marks: (gtk::TextMark, gtk::TextMark),
+    has_line_tag: Cell<bool>,
+    has_stmt_tag: Cell<bool>,
     history_count: gtk::Label,
     history: gtk::ListBox,
     history_stack: gtk::Stack,
-    history_signature: RefCell<String>,
+    history_ids: RefCell<Vec<uuid::Uuid>>,
+    history_initialized: Cell<bool>,
     message: Slot,
     results: gtk::Stack,
     actions: gtk::Box,
@@ -61,6 +74,9 @@ pub struct QueryView {
     /// Coalesces highlight / active-statement / run-button updates per idle turn.
     pending_editor_sync: Cell<bool>,
     needs_highlight: Cell<bool>,
+    highlight_timer: RefCell<Option<gtk::glib::SourceId>>,
+    buffer_revision: Cell<u64>,
+    cached_target: RefCell<Option<CachedTarget>>,
     last_active_line: Cell<Option<i32>>,
     last_active_range: Cell<Option<(i32, i32)>>,
     gutter_layout: RefCell<Option<gtk::pango::Layout>>,
@@ -294,6 +310,15 @@ impl QueryView {
         completion.set_child(Some(&completion_list));
         completion.set_parent(&editor);
         ui::release_when_closed(&completion);
+        let start_iter = buffer.start_iter();
+        let line_marks = (
+            buffer.create_mark(None, &start_iter, true),
+            buffer.create_mark(None, &start_iter, false),
+        );
+        let stmt_marks = (
+            buffer.create_mark(None, &start_iter, true),
+            buffer.create_mark(None, &start_iter, false),
+        );
         let view = Rc::new(Self {
             root,
             tab_id,
@@ -312,10 +337,15 @@ impl QueryView {
                 active,
                 line,
             },
+            line_marks,
+            stmt_marks,
+            has_line_tag: Cell::new(false),
+            has_stmt_tag: Cell::new(false),
             history_count,
             history,
             history_stack,
-            history_signature: RefCell::new("unset".into()),
+            history_ids: RefCell::new(Vec::new()),
+            history_initialized: Cell::new(false),
             message,
             results,
             actions,
@@ -332,6 +362,9 @@ impl QueryView {
             writing: Cell::new(false),
             pending_editor_sync: Cell::new(false),
             needs_highlight: Cell::new(false),
+            highlight_timer: RefCell::new(None),
+            buffer_revision: Cell::new(0),
+            cached_target: RefCell::new(None),
             last_active_line: Cell::new(None),
             last_active_range: Cell::new(None),
             gutter_layout: RefCell::new(None),
@@ -403,15 +436,17 @@ impl QueryView {
             view.gutter.queue_draw();
             let (from, to) = view.selection_bytes(&text);
             let typed = !view.writing.get();
-            handle.quiet(|state| {
-                if let Some(tab) = state.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    tab.sql = text.clone();
-                    tab.selection = (from, to);
-                }
-            });
             if typed {
                 view.refine_completion(&text, from, to);
             }
+            view.buffer_revision
+                .set(view.buffer_revision.get().wrapping_add(1));
+            handle.quiet(|state| {
+                if let Some(tab) = state.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.sql = text;
+                    tab.selection = (from, to);
+                }
+            });
             view.schedule_editor_sync(&handle, true);
         });
         let handle = app.clone();
@@ -468,8 +503,9 @@ impl QueryView {
         });
         let handle = app.clone();
         self.history.connect_row_activated(move |_, row| {
-            let sql = row.widget_name().to_string();
-            let index: usize = sql.parse().unwrap_or(usize::MAX);
+            let Ok(index) = usize::try_from(row.index()) else {
+                return;
+            };
             handle.update(|state| {
                 let Some(profile) = state.tab(tab_id).map(|t| t.profile_id) else {
                     return;
@@ -513,7 +549,14 @@ impl QueryView {
         }
     }
 
+    fn cancel_highlight_timer(&self) {
+        if let Some(source) = self.highlight_timer.borrow_mut().take() {
+            source.remove();
+        }
+    }
+
     pub fn teardown(&self) {
+        self.cancel_highlight_timer();
         self.completion.unparent();
         if let Some(table) = self.table.borrow().as_ref() {
             table.teardown();
@@ -523,6 +566,10 @@ impl QueryView {
     /// Replaces the editor text (a new tab or a history pick).
     pub fn set_text(&self, text: &str) {
         self.writing.set(true);
+        self.has_line_tag.set(false);
+        self.has_stmt_tag.set(false);
+        self.last_active_line.set(None);
+        self.last_active_range.set(None);
         self.buffer.set_text(text);
         self.buffer.place_cursor(&self.buffer.end_iter());
         self.writing.set(false);
@@ -560,6 +607,24 @@ impl QueryView {
         )
     }
 
+    fn cached_target(
+        &self,
+        text: &str,
+        from: usize,
+        to: usize,
+    ) -> Option<dbm_core::sql_text::ExecutionTarget> {
+        let rev = self.buffer_revision.get();
+        if let Some((cached_rev, cached_sel, ref cached)) = *self.cached_target.borrow()
+            && cached_rev == rev
+            && cached_sel == (from, to)
+        {
+            return cached.clone();
+        }
+        let target = execution_target(self.engine, text, from, to);
+        *self.cached_target.borrow_mut() = Some((rev, (from, to), target.clone()));
+        target
+    }
+
     fn schedule_editor_sync(self: &Rc<Self>, app: &App, highlight: bool) {
         if highlight {
             self.needs_highlight.set(true);
@@ -593,7 +658,26 @@ impl QueryView {
                 && let Some(tab) = state.tab(view.tab_id)
             {
                 if do_highlight {
-                    view.highlight(&tab.sql);
+                    view.cancel_highlight_timer();
+                    if tab.sql.len() > LARGE_BUFFER_HIGHLIGHT_BYTES {
+                        let weak2 = Rc::downgrade(&view);
+                        let handle2 = handle.clone();
+                        let source = gtk::glib::timeout_add_local_once(
+                            std::time::Duration::from_millis(50),
+                            move || {
+                                let Some(view) = weak2.upgrade() else { return };
+                                view.highlight_timer.borrow_mut().take();
+                                if let Ok(state) = handle2.state.try_borrow()
+                                    && let Some(tab) = state.tab(view.tab_id)
+                                {
+                                    view.highlight(&tab.sql);
+                                }
+                            },
+                        );
+                        *view.highlight_timer.borrow_mut() = Some(source);
+                    } else {
+                        view.highlight(&tab.sql);
+                    }
                     view.last_active_line.set(None);
                     view.last_active_range.set(None);
                 }
@@ -657,8 +741,12 @@ impl QueryView {
         let insert = self.buffer.iter_at_mark(&self.buffer.get_insert());
         let line_num = insert.line();
         if self.last_active_line.get() != Some(line_num) {
-            let (start, end) = self.buffer.bounds();
-            self.buffer.remove_tag(&self.tags.line, &start, &end);
+            if self.has_line_tag.get() {
+                let prev_start = self.buffer.iter_at_mark(&self.line_marks.0);
+                let prev_end = self.buffer.iter_at_mark(&self.line_marks.1);
+                self.buffer
+                    .remove_tag(&self.tags.line, &prev_start, &prev_end);
+            }
             let mut line_start = insert;
             line_start.set_line_offset(0);
             let mut line_end = insert;
@@ -667,9 +755,12 @@ impl QueryView {
             }
             self.buffer
                 .apply_tag(&self.tags.line, &line_start, &line_end);
+            self.buffer.move_mark(&self.line_marks.0, &line_start);
+            self.buffer.move_mark(&self.line_marks.1, &line_end);
+            self.has_line_tag.set(true);
             self.last_active_line.set(Some(line_num));
         }
-        let target = execution_target(self.engine, text, from, to);
+        let target = self.cached_target(text, from, to);
         let active_range = (from == to).then_some(target.as_ref()).flatten().map(|t| {
             (
                 byte_to_char(text, t.from.min(text.len())) as i32,
@@ -677,12 +768,20 @@ impl QueryView {
             )
         });
         if self.last_active_range.get() != active_range {
-            let (start, end) = self.buffer.bounds();
-            self.buffer.remove_tag(&self.tags.active, &start, &end);
+            if self.has_stmt_tag.get() {
+                let prev_start = self.buffer.iter_at_mark(&self.stmt_marks.0);
+                let prev_end = self.buffer.iter_at_mark(&self.stmt_marks.1);
+                self.buffer
+                    .remove_tag(&self.tags.active, &prev_start, &prev_end);
+                self.has_stmt_tag.set(false);
+            }
             if let Some((a_off, b_off)) = active_range {
                 let a = self.buffer.iter_at_offset(a_off);
                 let b = self.buffer.iter_at_offset(b_off);
                 self.buffer.apply_tag(&self.tags.active, &a, &b);
+                self.buffer.move_mark(&self.stmt_marks.0, &a);
+                self.buffer.move_mark(&self.stmt_marks.1, &b);
+                self.has_stmt_tag.set(true);
             }
             self.last_active_range.set(active_range);
         }
@@ -752,9 +851,8 @@ impl QueryView {
             self.close_completion();
             return;
         }
-        let start = text[..to]
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(0, |i| i + 1);
+        let start = completion_word_start(text, to);
+        let to = text.floor_char_boundary(to.min(text.len()));
         let prefix = &text[start..to];
         let typed_letter = prefix
             .chars()
@@ -846,8 +944,10 @@ impl QueryView {
         let mut from = self.buffer.iter_at_offset(from_off);
         let mut end = self.buffer.iter_at_offset(end_off);
         self.writing.set(true);
+        self.buffer.begin_user_action();
         self.buffer.delete(&mut from, &mut end);
         self.buffer.insert(&mut from, word);
+        self.buffer.end_user_action();
         self.writing.set(false);
         self.editor.grab_focus();
     }
@@ -886,7 +986,7 @@ impl QueryView {
         let Some(tab) = state.tab(tab_id) else { return };
         let running = state.busy(RequestKind::Query, Some(tab_id));
         let exporting = state.exporting(tab_id);
-        let target = target(state, tab_id);
+        let target = self.cached_target(&tab.sql, tab.selection.0, tab.selection.1);
         let label = state.pending_label(tab_id);
         self.refresh_run_controls(state, target.as_ref());
         let refreshing = running && label == Some("Refreshing query");
@@ -949,55 +1049,48 @@ impl QueryView {
             .get(&(profile, database))
             .map_or(&[][..], Vec::as_slice);
         let entries = &entries[..entries.len().min(100)];
-        let signature = format!(
-            "{}|{:?}",
-            entries.len(),
-            entries.first().map(|e| e.executed_at)
-        );
-        if *self.history_signature.borrow() == signature {
+        let new_ids: Vec<uuid::Uuid> = entries.iter().map(|e| e.id).collect();
+        let mut prev_ids = self.history_ids.borrow_mut();
+        if *prev_ids == new_ids && self.history_initialized.get() {
             return;
         }
-        *self.history_signature.borrow_mut() = signature;
+        self.history_initialized.set(true);
         set_text(&self.history_count, &count(entries.len() as u64));
         self.history_stack
             .set_visible_child_name(if entries.is_empty() { "empty" } else { "list" });
-        ui::clear_list(&self.history);
-        for (index, entry) in entries.iter().enumerate() {
-            let row = gtk::ListBoxRow::new();
-            row.set_widget_name(&index.to_string());
-            row.add_css_class("history-row");
-            let content = ui::hbox(8);
-            let glyph = icons::image(
-                if entry.success {
-                    Icon::Check
-                } else {
-                    Icon::Alert
-                },
-                12,
-            );
-            glyph.add_css_class(if entry.success {
-                "success-text"
-            } else {
-                "danger-text"
-            });
-            glyph.set_valign(gtk::Align::Start);
-            glyph.set_margin_top(4);
-            let text = ui::vbox(4);
-            text.set_hexpand(true);
-            let one_line = one_line_preview(&entry.sql, 200);
-            text.append(&ui::ellipsized(&one_line, &["size-11-5", "secondary"]));
-            let time = entry
-                .executed_at
-                .with_timezone(&chrono::Local)
-                .format("%-I:%M:%S %p")
-                .to_string();
-            text.append(&ui::label(&time, &["size-11", "faint"]));
-            content.append(&glyph);
-            content.append(&text);
-            row.set_child(Some(&content));
-            let tip_sql: String = entry.sql.chars().take(2000).collect();
-            row.set_tooltip_text(Some(&format!("{} ms\n\n{}", entry.duration_ms, tip_sql)));
-            self.history.append(&row);
+        // Fast path: k new entries prepended onto the existing list (the usual
+        // case after running a query) without rebuilding up to 100 unchanged rows.
+        let prepended = if !prev_ids.is_empty() && !new_ids.is_empty() {
+            new_ids
+                .iter()
+                .position(|id| *id == prev_ids[0])
+                .filter(|&k| {
+                    let overlap = new_ids.len() - k;
+                    overlap <= prev_ids.len() && new_ids[k..] == prev_ids[..overlap]
+                })
+        } else {
+            None
+        };
+        if let Some(k) = prepended {
+            for entry in entries[..k].iter().rev() {
+                self.history.prepend(&build_history_row(entry));
+            }
+            while let Some(extra) = self.history.row_at_index(entries.len() as i32) {
+                self.history.remove(&extra);
+            }
+        } else {
+            ui::clear_list(&self.history);
+            for entry in entries {
+                self.history.append(&build_history_row(entry));
+            }
+        }
+        *prev_ids = new_ids;
+    }
+
+    fn clear_table(&self) {
+        if let Some(table) = self.table.borrow_mut().take() {
+            table.teardown();
+            self.results.remove(&table.root);
         }
     }
 
@@ -1006,6 +1099,7 @@ impl QueryView {
         let Some(tab) = state.tab(tab_id) else { return };
         let Some(result) = state.query_results.get(&tab_id) else {
             self.grid.clear();
+            self.clear_table();
             self.show_page("placeholder");
             return;
         };
@@ -1024,20 +1118,23 @@ impl QueryView {
             self.show_page("table");
             return;
         }
-        if let Some(table) = self.table.borrow_mut().take() {
-            table.teardown();
-            self.results.remove(&table.root);
-        }
+        self.clear_table();
         if result.columns.is_empty() {
             self.grid.clear();
             self.show_page("empty");
             return;
         }
         let enabled = !running && !exporting;
+        let copying = state.copying_results.contains(&tab_id);
         self.actions.set_sensitive(enabled);
+        self.copy.set_sensitive(enabled && !copying);
         ui::set_button_text(
             &self.copy,
-            &format!("Copy results ({})", count(result.rows.len() as u64)),
+            &if copying {
+                "Copying…".to_owned()
+            } else {
+                format!("Copy results ({})", count(result.rows.len() as u64))
+            },
         );
         ui::set_button_text(&self.save, if exporting { "Saving…" } else { "Save CSV" });
         self.truncated.set_visible(result.truncated);
@@ -1068,6 +1165,61 @@ impl QueryView {
             self.results.set_visible_child_name(name);
         }
     }
+}
+
+impl Drop for QueryView {
+    fn drop(&mut self) {
+        self.cancel_highlight_timer();
+    }
+}
+
+fn build_history_row(entry: &dbm_core::models::QueryHistoryEntry) -> gtk::ListBoxRow {
+    let row = gtk::ListBoxRow::new();
+    row.add_css_class("history-row");
+    let content = ui::hbox(8);
+    let glyph = icons::image(
+        if entry.success {
+            Icon::Check
+        } else {
+            Icon::Alert
+        },
+        12,
+    );
+    glyph.add_css_class(if entry.success {
+        "success-text"
+    } else {
+        "danger-text"
+    });
+    glyph.set_valign(gtk::Align::Start);
+    glyph.set_margin_top(4);
+    let text = ui::vbox(4);
+    text.set_hexpand(true);
+    let one_line = one_line_preview(&entry.sql, 200);
+    text.append(&ui::ellipsized(&one_line, &["size-11-5", "secondary"]));
+    let time = entry
+        .executed_at
+        .with_timezone(&chrono::Local)
+        .format("%-I:%M:%S %p")
+        .to_string();
+    text.append(&ui::label(&time, &["size-11", "faint"]));
+    content.append(&glyph);
+    content.append(&text);
+    row.set_child(Some(&content));
+    let tip_sql: String = entry.sql.chars().take(2000).collect();
+    row.set_tooltip_text(Some(&format!("{} ms\n\n{}", entry.duration_ms, tip_sql)));
+    row
+}
+
+/// Byte offset where the ASCII identifier immediately preceding `to` begins.
+/// Uses UTF-8 character lengths so multibyte characters before the cursor
+/// never split a UTF-8 sequence.
+fn completion_word_start(text: &str, to: usize) -> usize {
+    let to = text.floor_char_boundary(to.min(text.len()));
+    text[..to]
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map_or(0, |(i, c)| i + c.len_utf8())
 }
 
 fn one_line_preview(s: &str, max_chars: usize) -> String {
@@ -1147,5 +1299,23 @@ mod tests {
         assert_eq!(super::char_to_byte(text, 2), 3);
         assert_eq!(super::char_to_byte(text, 3), 4);
         assert_eq!(super::char_to_byte(text, 4), 5);
+    }
+
+    #[test]
+    fn completion_word_start_handles_multibyte_utf8() {
+        let cases = [
+            ("", 0, ""),
+            ("SELECT foo", "SELECT foo".len(), "foo"),
+            ("café", "café".len(), ""),
+            ("café_sel", "café_sel".len(), "_sel"),
+            ("SELECT '中文'sel", "SELECT '中文'sel".len(), "sel"),
+            ("中文sel", "中文sel".len(), "sel"),
+            ("😀", "😀".len(), ""),
+            ("😀abc", "😀abc".len(), "abc"),
+        ];
+        for (text, to, expected) in cases {
+            let start = super::completion_word_start(text, to);
+            assert_eq!(&text[start..to], expected, "text={text:?}");
+        }
     }
 }

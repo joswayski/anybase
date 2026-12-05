@@ -99,9 +99,11 @@ impl Workbench {
         let rect = ui.allocate(vec2(w, 26.0));
         let id = ui.make_id("help-menu");
         let r = ui.interact(rect, id, Sense::CLICK);
-        let mut node = Node::new(id.0, Role::MenuButton, "Help", rect);
-        node.focusable = true;
-        ui.a11y(node);
+        ui.a11y_with(|| {
+            let mut node = Node::new(id.0, Role::MenuButton, "Help", rect);
+            node.focusable = true;
+            node
+        });
         {
             let open = ui.ctx.is_popup_open(id.with("menu"));
             let mut p = ui.painter();
@@ -278,14 +280,14 @@ impl Workbench {
     /// Scrolls a newly selected tab into view, once.
     fn tab_scroll_target(&mut self, ui: &mut Ui) -> Option<f32> {
         let active = self.active_tab?;
-        if ui.ctx.data::<u64>(Id::new("tab-in-view")) == Some(active) {
+        if ui.ctx.data_ref::<u64>(Id::new("tab-in-view")) == Some(&active) {
             return None;
         }
-        let rect: Rect = ui.ctx.data(Id::new(("tab-rect", active)))?;
+        let rect: Rect = ui.ctx.data_ref(Id::new(("tab-rect", active))).copied()?;
         let state = ScrollArea::state(ui, Id::new("tab-strip"));
         let left = rect.left() - ui.max_rect().left() + state.offset.x;
         let view = ui.max_rect().width();
-        ui.ctx.insert_data(Id::new("tab-in-view"), active);
+        *ui.ctx.data_mut(Id::new("tab-in-view"), || active) = active;
         if left < state.offset.x {
             Some(left)
         } else if left + rect.width() > state.offset.x + view {
@@ -304,16 +306,18 @@ impl Workbench {
             let rect = ui.allocate(vec2(64.0, 31.0));
             let response = ui
                 .interact(rect, tid, Sense::CLICK)
-                .on_hover_text(format!("Expand {}", tab.title));
-            let mut node = Node::new(tid.0, Role::TabItem, &tab.title, rect);
-            node.focusable = true;
-            node.selected = Some(active);
-            ui.a11y(node);
+                .on_hover_text_with(|| format!("Expand {}", tab.title));
+            ui.a11y_with(|| {
+                let mut node = Node::new(tid.0, Role::TabItem, &tab.title, rect);
+                node.focusable = true;
+                node.selected = Some(active);
+                node
+            });
             let close =
                 Rect::from_center_size(rect.right_center() - vec2(10.0, 0.0), Vec2::splat(16.0));
             let cr = ui
                 .interact(close, tid.with("close"), Sense::CLICK)
-                .on_hover_text(format!("Close {}", tab.title));
+                .on_hover_text_with(|| format!("Close {}", tab.title));
             let mut p = ui.painter();
             if response.hovered {
                 p.rect_filled(rect, TAB_TOP, Color32::from_white_alpha(10));
@@ -371,15 +375,20 @@ impl Workbench {
             + 28.0
             + 4.0;
         let rect = ui.allocate(vec2(width, 31.0));
-        ui.ctx.insert_data(Id::new(("tab-rect", tab.id)), rect);
+        let rect_id = Id::new(("tab-rect", tab.id));
+        if ui.ctx.data_ref::<Rect>(rect_id) != Some(&rect) {
+            *ui.ctx.data_mut(rect_id, || rect) = rect;
+        }
         // The whole tab is the click target (select, middle click closes,
         // double click renames); its buttons sit on top.
         let whole = ui.interact(rect, tid, Sense::CLICK);
         let hovered = ui.rect_contains_pointer(rect);
-        let mut node = Node::new(tid.0, Role::TabItem, &tab.title, rect);
-        node.focusable = true;
-        node.selected = Some(active);
-        ui.a11y(node);
+        ui.a11y_with(|| {
+            let mut node = Node::new(tid.0, Role::TabItem, &tab.title, rect);
+            node.focusable = true;
+            node.selected = Some(active);
+            node
+        });
         if whole.middle_clicked {
             self.close_tab(tab.id);
             return None;
@@ -388,9 +397,11 @@ impl Workbench {
             self.select_tab(tab.id);
         }
         let input_id = Id::new(("tab-title-input", tab.id));
-        if whole.double_clicked && query {
+        let started_renaming = whole.double_clicked && query;
+        if started_renaming {
             self.renaming = Some((tab.id, tab.title.clone()));
             ui.ctx.request_focus(input_id);
+            ui.ctx.request_rerun();
         }
         {
             let mut p = ui.painter();
@@ -437,10 +448,11 @@ impl Workbench {
                 .background(theme::EDIT_SURFACE)
                 .name("Tab name")
                 .show_in(ui, field);
-            if out.response.lost_focus
-                || out.response.clicked_elsewhere
-                || out.submitted
-                || out.escaped
+            if !started_renaming
+                && (out.response.lost_focus
+                    || out.response.clicked_elsewhere
+                    || out.submitted
+                    || out.escaped)
             {
                 let title = draft.trim().to_owned();
                 if !out.escaped

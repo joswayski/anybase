@@ -29,6 +29,7 @@ final class Updater {
     private static let acknowledgedKey = "DBMWhatsNewAcknowledgedBuild"
     let currentBuild: Int?
     private var timer: Timer?
+    private var checkInFlight = false
 
     init() {
         if case .success(let value) = Bridge.helper(["command": "updateCurrent"]), let build = value as? NSNumber {
@@ -110,16 +111,20 @@ final class Updater {
     /// A quiet check only surfaces a found update; a manual one also reports
     /// "Up to date" and errors.
     func check(quiet: Bool = false) {
+        guard !checkInFlight else { return }
         switch state {
         case .checking, .installing: return
         default: break
         }
+        checkInFlight = true
         let previous = state
         if !quiet { state = .checking }
         DispatchQueue.global(qos: .utility).async {
             let reply = Bridge.helper(["command": "updateCheck"])
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.checkInFlight = false
+                if case .installing = self.state { return }
                 switch reply {
                 case .success(let value):
                     if let update = value as? [String: Any] {
@@ -137,6 +142,7 @@ final class Updater {
     }
 
     func install(_ update: [String: Any]) {
+        if case .installing = state { return }
         let current = Bundle.main.bundleURL
         guard FileManager.default.isWritableFile(atPath: current.deletingLastPathComponent().path) else {
             let message = "Move Anybase into a folder you can write to, such as Applications, to update it."
@@ -218,6 +224,7 @@ final class Updater {
             try scheduleSwap(archive: archive, in: directory, current: current)
             return nil
         } catch {
+            try? FileManager.default.removeItem(at: directory)
             return error
         }
     }
@@ -260,6 +267,7 @@ final class Updater {
         if mv "$DBM_CURRENT" "$DBM_OLD"; then
           if mv "$DBM_NEW" "$DBM_CURRENT"; then rm -rf "$DBM_OLD"; else mv "$DBM_OLD" "$DBM_CURRENT"; fi
         fi
+        rm -rf "$DBM_STAGE"
         /usr/bin/open -n "$DBM_CURRENT"
         """
         let swap = Process()
@@ -270,6 +278,7 @@ final class Updater {
             "DBM_CURRENT": current.path,
             "DBM_NEW": app.path,
             "DBM_OLD": current.path + ".previous",
+            "DBM_STAGE": directory.path,
             "PATH": "/usr/bin:/bin",
         ]
         try swap.run()

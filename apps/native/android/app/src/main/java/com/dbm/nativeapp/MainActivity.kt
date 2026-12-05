@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -52,10 +53,6 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : ComponentActivity() {
@@ -79,7 +76,7 @@ private val Border = Color(0xff2a2a2d); private val BorderStrong = Color(0xff353
 private val TextStrong = Color(0xfff5f5f7); private val Text = Color(0xffe8e8ea)
 private val Secondary = Color(0xffc7c7cc); private val Muted = Color(0xffa0a0a6); private val Faint = Color(0xff808087)
 private val Accent = Color(0xff4c9aff); private val AccentStrong = Color(0xff3b78c7)
-private val Success = Color(0xff5ad394); private val Danger = Color(0xffff8a80)
+private val Success = Color(0xff5ad394); private val Warning = Color(0xfff0b14c); private val Danger = Color(0xffff8a80)
 private val Palette = listOf("#4c9aff", "#ff9f43", "#3dd6c6", "#b48cff", "#ff6b8a", "#7ed957", "#f0b14c", "#8e8e93")
 private val Shape0 = RoundedCornerShape(0.dp)
 private val Shape5 = RoundedCornerShape(5.dp)
@@ -182,6 +179,7 @@ private fun engineTitle(value: String) = when(value) { "postgres" -> "PostgreSQL
 @Composable private fun Form(vm: DbmViewModel) {
     val d = vm.draft
     val urlFocus = remember { FocusRequester() }
+    BackHandler { if (!vm.state.busy) vm.cancelForm() }
     // The lazy item attaches during the first layout, so wait a frame before focusing it.
     LaunchedEffect(d.focusUrl) { if (d.focusUrl) { withFrameNanos {}; runCatching { urlFocus.requestFocus() }; vm.editDraft { it.copy(focusUrl = false) } } }
     LazyColumn(Modifier.fillMaxSize().background(Color(0xff262629)).padding(horizontal = 18.dp).testTag("profile-form"), verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(vertical = 18.dp)) {
@@ -200,7 +198,7 @@ private fun engineTitle(value: String) = when(value) { "postgres" -> "PostgreSQL
         item { Label("Database engine"); Row(Modifier.fillMaxWidth().background(Control, Shape7).padding(2.dp)) { listOf("postgres", "mysql", "redis").forEach { e -> Segment(engineTitle(e), d.engine == e, Modifier.weight(1f)) { vm.editDraft { it.copy(engine = e, port = when(e) { "postgres" -> "5432"; "mysql" -> "3306"; else -> "6379" }, database = if (e == "redis") "0" else "") } } } } }
         item { GField("Name", d.name) { vm.editDraft { x -> x.copy(name = it) } } }
         item { Label("Connection color"); Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) { Palette.forEach { hex -> val selected = d.color.equals(hex, true); Box(Modifier.size(30.dp).clip(Shape15).then(if(selected) Modifier.border(2.dp, Text, Shape15) else Modifier).clickable { vm.editDraft { it.copy(color = hex) } }.testTag("color-$hex"), contentAlignment = Alignment.Center) { Dot(profileColor(hex), true) } }; GField("Custom", d.color, Modifier.width(112.dp)) { vm.editDraft { x -> x.copy(color = it) } } } }
-        item { Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) { GField("Host", d.host, Modifier.weight(2f)) { vm.editDraft { x -> x.copy(host = it) } }; GField("Port", d.port, Modifier.weight(1f)) { vm.editDraft { x -> x.copy(port = it) } } } }
+        item { Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) { GField("Host", d.host, Modifier.weight(2f)) { vm.editDraft { x -> x.copy(host = it) } }; GField("Port", d.port, Modifier.weight(1f), keyboardType = KeyboardType.Number) { vm.editDraft { x -> x.copy(port = it) } } } }
         item { Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) { GField(if(d.engine == "redis") "Username (optional)" else "User", d.username, Modifier.weight(1f)) { vm.editDraft { x -> x.copy(username = it) } }; GField(if(d.engine == "redis") "Database index" else "Database", d.database, Modifier.weight(1f)) { vm.editDraft { x -> x.copy(database = it) } } } }
         item { GField("Password", d.password, password = true, tag = "password") { vm.editDraft { x -> x.copy(password = it) } }; Text("Session only — cleared when Anybase leaves the foreground.", color = Faint, fontSize = 11.sp, modifier = Modifier.padding(top = 5.dp)) }
         item { Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) { Column(Modifier.weight(1f)) { Label("TLS"); ReadOnlyValue("Required") }; Column(Modifier.weight(1f)) { Label("Access"); ReadOnlyValue("Read-only") } } }
@@ -213,43 +211,41 @@ private fun engineTitle(value: String) = when(value) { "postgres" -> "PostgreSQL
 @Composable private fun Workbench(vm: DbmViewModel) = BoxWithConstraints(Modifier.fillMaxSize()) {
     val wide = maxWidth >= 700.dp
     val drawer = rememberDrawerState(DrawerValue.Closed); val scope = rememberCoroutineScope()
+    val s = vm.state
+    // Hoisted above the drawer visibility check so portrait drawer close/reopen keeps filter and fold state.
+    var schemaFilter by remember(s.active?.id, s.database) { mutableStateOf("") }
+    var collapsedSchema by remember(s.active?.id, s.database) { mutableStateOf(emptySet<String>()) }
+    val toggleCollapsed: (String) -> Unit = { key ->
+        collapsedSchema = if (key in collapsedSchema) collapsedSchema - key else collapsedSchema + key
+    }
+    BackHandler(enabled = s.screen == Screen.Browse) { vm.backToQuery() }
+    BackHandler(enabled = !wide && drawer.isOpen) { scope.launch { drawer.close() } }
     val content: @Composable () -> Unit = { WorkbenchMain(vm, if (wide) null else {{ scope.launch { drawer.open() }; Unit }}) }
-    if (wide) Row { SourceList(vm, Modifier.width(250.dp)); Box(Modifier.weight(1f)) { content() } }
-    else ModalNavigationDrawer(drawerState = drawer, drawerContent = {
+    if (wide) Row {
+        SourceList(vm, schemaFilter, { schemaFilter = it }, collapsedSchema, toggleCollapsed, Modifier.width(250.dp))
+        Box(Modifier.weight(1f)) { content() }
+    } else ModalNavigationDrawer(drawerState = drawer, drawerContent = {
         ModalDrawerSheet(drawerContainerColor = Sidebar, modifier = Modifier.width(286.dp)) {
             if (drawer.isOpen || drawer.isAnimationRunning) {
-                SourceList(vm, onNavigate = { scope.launch { drawer.close() } })
+                SourceList(vm, schemaFilter, { schemaFilter = it }, collapsedSchema, toggleCollapsed, onNavigate = { scope.launch { drawer.close() } })
             }
         }
     }, content = content)
 }
 
-private data class VisibleSchemaRow(val key: String, val node: SchemaNode, val depth: Int, val expanded: Boolean)
-
-private fun matches(node: SchemaNode, filter: String): Boolean = node.name.contains(filter, true) || node.children.any { matches(it, filter) }
-
-private fun flattenSchema(nodes: List<SchemaNode>, filter: String, collapsed: Set<String>, depth: Int, parentPath: String, out: MutableList<VisibleSchemaRow>) {
-    val filtering = filter.isNotBlank()
-    for (node in nodes) {
-        if (filtering && !matches(node, filter)) continue
-        val path = "$parentPath/${node.kind}:${node.schema ?: ""}:${node.table ?: ""}:${node.name}"
-        val isExpanded = node.table == null && (filtering || path !in collapsed)
-        out.add(VisibleSchemaRow(path, node, depth, isExpanded))
-        if (isExpanded) {
-            val childFilter = if (filtering && node.name.contains(filter, true)) "" else filter
-            flattenSchema(node.children, childFilter, collapsed, depth + 1, path, out)
-        }
-    }
-}
-
-@Composable private fun SourceList(vm: DbmViewModel, modifier: Modifier = Modifier, onNavigate: () -> Unit = {}) {
-    var filter by remember { mutableStateOf("") }; var databaseMenu by remember { mutableStateOf(false) }; val s = vm.state
-    var collapsed by remember(s.active?.id, s.database) { mutableStateOf(emptySet<String>()) }
+@Composable private fun SourceList(
+    vm: DbmViewModel,
+    filter: String,
+    onFilterChange: (String) -> Unit,
+    collapsed: Set<String>,
+    onToggleCollapsed: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    onNavigate: () -> Unit = {},
+) {
+    var databaseMenu by remember { mutableStateOf(false) }; val s = vm.state
     val activeId = s.active?.id
     val orderedProfiles = remember(s.profiles, activeId) { s.profiles.sortedBy { it.id != activeId } }
-    val visibleSchema = remember(s.tree, filter, collapsed) {
-        ArrayList<VisibleSchemaRow>().also { flattenSchema(s.tree, filter, collapsed, 0, "", it) }
-    }
+    val visibleSchema = remember(s.tree, filter, collapsed) { flattenSchema(s.tree, filter, collapsed) }
     Column(modifier.fillMaxHeight().background(Sidebar).border(0.5.dp, Border)) {
         Row(Modifier.height(48.dp).fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) { DbIcon(Icon.Database, Accent); Spacer(Modifier.width(8.dp)); Text("Anybase", color = TextStrong, fontWeight = FontWeight.SemiBold) }
         LazyColumn(Modifier.weight(1f).testTag("schema")) {
@@ -268,7 +264,7 @@ private fun flattenSchema(nodes: List<SchemaNode>, filter: String, collapsed: Se
                                 SecondaryButton(s.database, modifier = Modifier.fillMaxWidth().testTag("database-picker"), enabled = !s.busy, trailingIcon = Icon.ChevronDown) { databaseMenu = true }
                                 DropdownMenu(databaseMenu, { databaseMenu = false }) { s.databases.filter { it.isConnectable }.forEach { db -> DropdownMenuItem(text = { Text(db.name) }, onClick = { databaseMenu = false; vm.selectDatabase(db.name) }) } }
                             }
-                            GField("Filter schema", filter, Modifier.padding(8.dp), tag = "tree-filter") { filter = it }
+                            GField("Filter schema", filter, Modifier.padding(8.dp), tag = "tree-filter", changed = onFilterChange)
                             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) { Text("Schema", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f)); SmallButton("Refresh", icon = Icon.Refresh, enabled = !s.busy, action = vm::refreshSchema) }
                         }
                     }
@@ -277,7 +273,7 @@ private fun flattenSchema(nodes: List<SchemaNode>, filter: String, collapsed: Se
                         Row(Modifier.padding(start = (entry.depth * 14).dp)) {
                             SourceRow(node.name, if(node.table != null) Icon.Table else if(entry.expanded) Icon.ChevronDown else Icon.ChevronRight, s.table == (node.schema to node.table) && s.screen == Screen.Browse, profileColor(s.active?.color), enabled = !s.busy) {
                                 if(node.table != null) { vm.browse(node.schema ?: "", node.table); onNavigate() }
-                                else { collapsed = if (entry.key in collapsed) collapsed - entry.key else collapsed + entry.key }
+                                else { onToggleCollapsed(entry.key) }
                             }
                         }
                     }
@@ -300,42 +296,48 @@ private fun flattenSchema(nodes: List<SchemaNode>, filter: String, collapsed: Se
     }
 }
 
+@Composable private fun QueryEditorSection(vm: DbmViewModel, engine: String?, busy: Boolean, canRefresh: Boolean) {
+    val sql = vm.sql
+    Row(Modifier.fillMaxWidth().height(42.dp).background(Chrome).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(if(engine == "redis") "Command" else "SQL editor", color = Secondary, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        SecondaryButton("Refresh", Icon.Refresh, Modifier.testTag("refresh-query"), !busy && canRefresh, action = vm::refreshQuery)
+        Spacer(Modifier.width(6.dp))
+        PrimaryButton("Run", Icon.Play, Modifier.testTag("run"), !busy && sql.isNotBlank(), vm::query)
+    }
+    GEditor(sql, vm::updateSql, Modifier.fillMaxWidth().height(150.dp).testTag("editor"))
+}
+
 @Composable private fun QueryPane(vm: DbmViewModel) { val s = vm.state
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().height(42.dp).background(Chrome).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) { Text(if(s.active?.engine == "redis") "Command" else "SQL editor", color = Secondary, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis); SecondaryButton("Refresh", Icon.Refresh, Modifier.testTag("refresh-query"), !s.busy && s.lastExecuted != null, action = vm::refreshQuery); Spacer(Modifier.width(6.dp)); PrimaryButton("Run", Icon.Play, Modifier.testTag("run"), !s.busy && vm.sql.isNotBlank(), vm::query) }
-        GEditor(vm.sql, vm::updateSql, Modifier.fillMaxWidth().height(150.dp).testTag("editor"))
-        Divider(); DataGrid(s.queryColumns, s.queryRows, resetKey = s.lastExecuted, modifier = Modifier.weight(1f))
-        StatusFooter(if(s.queryColumns.isEmpty()) "Ready" else "${s.queryRows.size} rows", s.message)
+        QueryEditorSection(vm, s.active?.engine, s.busy, s.lastExecuted != null)
+        Divider(); DataGrid(s.queryGrid, resetKey = s.lastExecuted, modifier = Modifier.weight(1f))
+        StatusFooter(if(s.queryGrid.columns.isEmpty()) "Ready" else "${s.queryGrid.rows.size} rows", s.queryStatus, highlight = s.queryTruncated)
     }
 }
 
 @Composable private fun TablePane(vm: DbmViewModel) { val s = vm.state
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().height(44.dp).background(Chrome).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) { DbIcon(Icon.Table, profileColor(s.active?.color)); Spacer(Modifier.width(7.dp)); Text(s.table?.let { "${it.first}.${it.second}" } ?: "Table", color = TextStrong, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f)); SecondaryButton("Refresh", Icon.Refresh, modifier = Modifier.testTag("refresh-table"), enabled = !s.busy) { s.table?.let { vm.browse(it.first, it.second, s.offset) } } }
-        DataGrid(s.columns, s.rows, resetKey = Triple(s.table, s.offset, s.columns), modifier = Modifier.weight(1f))
-        Row(Modifier.fillMaxWidth().heightIn(min = 36.dp).background(Chrome).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) { Text(if(s.rows.isEmpty()) "0 rows" else "Rows ${s.offset + 1}–${s.offset + s.rows.size}", color = Muted, fontSize = 11.sp, modifier = Modifier.weight(1f)); SmallButton("Previous", enabled = s.offset > 0 && !s.busy) { s.table?.let { vm.browse(it.first, it.second, (s.offset - TABLE_PAGE_SIZE).coerceAtLeast(0)) } }; Spacer(Modifier.width(5.dp)); SmallButton("Next", enabled = s.hasMore && !s.busy, modifier = Modifier.testTag("next")) { s.table?.let { vm.browse(it.first, it.second, s.offset + TABLE_PAGE_SIZE) } } }
+        DataGrid(s.tableGrid, resetKey = s.table?.let { "${it.first}.${it.second}:${s.offset}" }, modifier = Modifier.weight(1f))
+        Row(Modifier.fillMaxWidth().heightIn(min = 36.dp).background(Chrome).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) { Text(if(s.tableGrid.rows.isEmpty()) "0 rows" else "Rows ${s.offset + 1}–${s.offset + s.tableGrid.rows.size}", color = Muted, fontSize = 11.sp, modifier = Modifier.weight(1f)); SmallButton("Previous", enabled = s.offset > 0 && !s.busy) { s.table?.let { vm.browse(it.first, it.second, (s.offset - TABLE_PAGE_SIZE).coerceAtLeast(0)) } }; Spacer(Modifier.width(5.dp)); SmallButton("Next", enabled = s.hasMore && !s.busy, modifier = Modifier.testTag("next")) { s.table?.let { vm.browse(it.first, it.second, s.offset + TABLE_PAGE_SIZE) } } }
     }
 }
 
-private fun cellText(value: JsonElement?): String {
-    val raw = if (value == null || value is JsonNull) "NULL" else (value as? JsonPrimitive)?.contentOrNull ?: value.toString()
-    val preview = if (raw.length > 200) raw.take(200) else raw
-    return if ('\n' in preview) preview.replace('\n', ' ') else preview
-}
-
-@Composable private fun DataGrid(columns: List<String>, rows: List<List<JsonElement>>, resetKey: Any?, modifier: Modifier = Modifier) {
-    if(columns.isEmpty()) { Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Text("No results", color = Faint, fontSize = 12.sp) }; return }
+@Composable private fun DataGrid(grid: GridData, resetKey: String?, modifier: Modifier = Modifier) {
+    if(grid.columns.isEmpty()) { Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Text("No results", color = Faint, fontSize = 12.sp) }; return }
     val listState = rememberLazyListState()
-    LaunchedEffect(resetKey, rows) { listState.scrollToItem(0) }
-    val rowWidth = 160.dp * columns.size
-    Column(modifier.horizontalScroll(rememberScrollState()).testTag("results")) {
+    val horizontalScroll = rememberScrollState()
+    LaunchedEffect(resetKey, grid) { listState.scrollToItem(0) }
+    LaunchedEffect(resetKey, grid.columns) { horizontalScroll.scrollTo(0) }
+    val rowWidth = 160.dp * grid.columns.size
+    Column(modifier.horizontalScroll(horizontalScroll).testTag("results")) {
         Row(Modifier.width(rowWidth).background(GridHeader).drawBehind { drawLine(Border, Offset(0f, size.height), Offset(size.width, size.height), .5.dp.toPx()) }.testTag("results-header")) {
-            columns.forEach { Cell(it, true) }
+            grid.columns.forEach { Cell(it, true) }
         }
         LazyColumn(Modifier.width(rowWidth).weight(1f).testTag("results-rows"), state = listState) {
-            itemsIndexed(rows, key = { index, _ -> index }) { _, row ->
+            itemsIndexed(grid.rows, key = { index, _ -> index }) { _, row ->
                 Row(Modifier.width(rowWidth).drawBehind { drawLine(GridRowBorder, Offset(0f, size.height), Offset(size.width, size.height), .5.dp.toPx()) }) {
-                    columns.indices.forEach { index -> Cell(cellText(row.getOrNull(index)), false) }
+                    grid.columns.indices.forEach { index -> Cell(row.getOrElse(index) { "" }, false) }
                 }
             }
         }
@@ -354,7 +356,7 @@ private fun cellText(value: JsonElement?): String {
 @Composable private fun Segment(text: String, selected: Boolean, modifier: Modifier, action: () -> Unit) { Box(modifier.height(34.dp).clip(Shape5).background(if(selected) ControlActive else Color.Transparent).clickable(onClick = action), contentAlignment = Alignment.Center) { Text(text, color = if(selected) TextStrong else Muted, fontSize = 12.sp, fontWeight = if(selected) FontWeight.Medium else FontWeight.Normal) } }
 @Composable private fun Tab(text: String, icon: Icon, selected: Boolean, color: Color, action: () -> Unit) { Box(Modifier.widthIn(min = 132.dp).fillMaxHeight().testTag("tab-$text").clickable(onClick = action).background(if(selected) Bg else Chrome)) { Row(Modifier.fillMaxHeight().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) { DbIcon(icon, if(selected) color else Faint); Spacer(Modifier.width(7.dp)); Text(text, color = if(selected) TextStrong else Muted, fontSize = 12.sp, maxLines = 1) }; if(selected) Box(Modifier.matchParentSize().padding(bottom = 36.dp).background(color)) } }
 @Composable private fun SourceRow(text: String, icon: Icon, selected: Boolean, color: Color, enabled: Boolean = true, action: () -> Unit) { Row(Modifier.fillMaxWidth().heightIn(min = 38.dp).padding(horizontal = 7.dp).clip(Shape6).background(if(selected) color.copy(alpha = .18f) else Color.Transparent).clickable(enabled, onClick = action).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) { DbIcon(icon, if(selected) color else Faint); Spacer(Modifier.width(8.dp)); Text(text, color = if(selected) TextStrong else Secondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) } }
-@Composable private fun StatusFooter(left: String, right: String?) { Row(Modifier.fillMaxWidth().height(28.dp).background(Chrome).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) { Text(left, color = Faint, fontSize = 11.sp); Spacer(Modifier.weight(1f)); right?.let { Text(it, color = Muted, fontSize = 11.sp) } } }
+@Composable private fun StatusFooter(left: String, right: String?, highlight: Boolean = false) { Row(Modifier.fillMaxWidth().height(28.dp).background(Chrome).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) { Text(left, color = Faint, fontSize = 11.sp); Spacer(Modifier.weight(1f)); right?.let { Text(it, color = if(highlight) Warning else Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) } } }
 
 @Composable private fun PrimaryButton(text: String, icon: Icon? = null, modifier: Modifier = Modifier, enabled: Boolean = true, action: () -> Unit) { Button(action, modifier.heightIn(min = 40.dp), enabled, shape = Shape6, colors = ButtonDefaults.buttonColors(AccentStrong, Color.White, Control, Faint), contentPadding = PrimaryButtonPadding) { if(icon != null) { DbIcon(icon, Color.White); Spacer(Modifier.width(6.dp)) }; Text(text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) } }
 @Composable private fun SecondaryButton(text: String, icon: Icon? = null, modifier: Modifier = Modifier, enabled: Boolean = true, trailingIcon: Icon? = null, action: () -> Unit) { Button(action, modifier.heightIn(min = 40.dp), enabled, shape = Shape6, colors = ButtonDefaults.buttonColors(Control, Text, Control, Faint), border = SecondaryBorder, contentPadding = SecondaryButtonPadding) { if(icon != null) { DbIcon(icon, if(enabled) Secondary else Faint); Spacer(Modifier.width(6.dp)) }; Text(text, fontSize = 12.sp); if(trailingIcon != null) { Spacer(Modifier.width(6.dp)); DbIcon(trailingIcon, if(enabled) Secondary else Faint) } } }

@@ -388,6 +388,14 @@ impl Context {
             match event {
                 Event::PointerMoved(p) => self.pointer = Some(p),
                 Event::PointerGone => self.pointer = None,
+                Event::CaptureLost => {
+                    self.pointer = None;
+                    self.button_down = [false; 3];
+                    self.active = None;
+                    self.active_secondary = None;
+                    self.active_middle = None;
+                    self.drag_started = false;
+                }
                 Event::PointerButton {
                     pos,
                     button,
@@ -409,6 +417,9 @@ impl Context {
                 Event::FocusLost => {
                     self.button_down = [false; 3];
                     self.active = None;
+                    self.active_secondary = None;
+                    self.active_middle = None;
+                    self.drag_started = false;
                     self.window_focused = false;
                 }
                 Event::FocusGained => self.window_focused = true,
@@ -597,16 +608,32 @@ impl Context {
         }
         let (hovered, top) = self.hit_test(&self.hits);
         let rerun = self.unstable || hovered != self.hovered || top != self.top_layer;
-        let focus = self.focus.map(|f| f.0);
+        let a11y = if rerun || !self.a11y_enabled {
+            Tree::default()
+        } else {
+            let focus = self.focus.map(|f| f.0);
+            Tree::new(std::mem::take(&mut self.a11y), focus)
+        };
         FrameOutput {
             list: std::mem::take(&mut self.list),
             cursor: self.cursor,
             repaint_after: self.repaint_after,
             rerun,
-            a11y: Tree::new(std::mem::take(&mut self.a11y), focus),
+            a11y,
             ime_rect: self.ime_rect,
             close: !self.close_cancelled,
         }
+    }
+
+    /// Builds the accessibility tree from the last completed frame if `end_frame`
+    /// skipped it on a rerun pass.
+    pub fn take_a11y_tree(&mut self) -> Tree {
+        if !self.a11y_enabled {
+            self.a11y.clear();
+            return Tree::default();
+        }
+        let focus = self.focus.map(|f| f.0);
+        Tree::new(std::mem::take(&mut self.a11y), focus)
     }
 
     fn paint_tooltip(&mut self, anchor: Rect, text: &str) {
@@ -656,7 +683,9 @@ impl Context {
                 Color32::from_rgb(0xe8, 0xe8, 0xea),
             );
         }
-        self.a11y_node(Node::new(Id::new("tooltip").0, Role::ToolTip, text, rect));
+        if self.a11y_enabled {
+            self.a11y_node(Node::new(Id::new("tooltip").0, Role::ToolTip, text, rect));
+        }
     }
 
     // ---- queries ----------------------------------------------------------

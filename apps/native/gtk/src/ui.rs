@@ -138,6 +138,17 @@ pub fn dot(color: &str, filled: bool, size: i32) -> gtk::Box {
     dot
 }
 
+/// A round dot in a semantic state color (`success`, `danger`, `modified`, `accent`).
+pub fn semantic_dot(class: &str, size: i32) -> gtk::Box {
+    let dot = hbox(0);
+    dot.set_size_request(size, size);
+    dot.set_valign(gtk::Align::Center);
+    dot.set_halign(gtk::Align::Center);
+    dot.add_css_class("dot");
+    dot.add_css_class(class);
+    dot
+}
+
 /// The CSS class `connection_css` defines for a connection color.
 pub fn color_class(color: &str) -> String {
     format!("c-{}", color.trim_start_matches('#').to_ascii_lowercase())

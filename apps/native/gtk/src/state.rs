@@ -468,11 +468,13 @@ pub struct TableState {
     pub inspector_open: bool,
     /// Column indexes collapsed to a narrow strip.
     pub collapsed_columns: BTreeSet<usize>,
-    /// Bumped whenever rows, staged edits, or the selection change, so the
-    /// grid knows to redraw.
+    /// Bumped whenever rows or staged edits change, so the grid knows to redraw.
     pub version: u64,
-    /// Monotonic identifier bumped whenever `page` is replaced, avoiding
-    /// pointer-reuse ABA collisions.
+    /// Per-row version bumped when that row's pending state changes, so cells
+    /// can skip re-formatting unchanged rows.
+    pub row_versions: HashMap<usize, u64>,
+    /// Globally monotonic identifier assigned from `State::next_id` whenever
+    /// `page` is replaced, avoiding collisions across replaced `TableState`s.
     pub page_id: u64,
 }
 
@@ -499,12 +501,17 @@ impl Default for TableState {
             inspector_open: true,
             collapsed_columns: BTreeSet::new(),
             version: 0,
+            row_versions: HashMap::new(),
             page_id: 0,
         }
     }
 }
 
 impl TableState {
+    pub fn row_pending_version(&self, row: usize) -> u64 {
+        self.row_versions.get(&row).copied().unwrap_or(0)
+    }
+
     pub fn request(&self, profile_id: Uuid, schema: &str, table: &str) -> TablePageRequest {
         TablePageRequest {
             profile_id,
@@ -519,7 +526,7 @@ impl TableState {
     }
 
     /// A page arrived for `request`.
-    pub fn loaded(&mut self, page: TablePage, request: TablePageRequest) {
+    pub fn loaded(&mut self, page: TablePage, request: TablePageRequest, page_id: u64) {
         self.loading = false;
         self.page_index = page.offset / page.limit.max(1);
         if self.filters.is_empty()
@@ -545,8 +552,9 @@ impl TableState {
         self.loaded = Some(request);
         self.selected.clear();
         self.editing = None;
+        self.row_versions.clear();
         self.page = Some(Arc::new(page));
-        self.page_id += 1;
+        self.page_id = page_id;
         self.version += 1;
     }
 
@@ -689,6 +697,7 @@ impl TableState {
             }
         }
         self.version += 1;
+        self.row_versions.insert(row, self.version);
     }
 }
 
@@ -740,6 +749,7 @@ pub fn stage_cell(state: &mut TableState, row: usize, column: usize, text: &str)
         state.pending.remove(&row);
     }
     state.version += 1;
+    state.row_versions.insert(row, state.version);
 }
 
 /// Stages (or, when every row is already staged, undoes) deletion of `rows`.
@@ -769,6 +779,9 @@ pub fn stage_delete(state: &mut TableState, rows: &[usize], deleted: bool) {
         }
     }
     state.version += 1;
+    for &row in rows {
+        state.row_versions.insert(row, state.version);
+    }
 }
 
 pub fn editable(read_only: bool, page: &TablePage) -> bool {
@@ -793,28 +806,33 @@ pub fn large_value_size(value: &Value) -> Option<String> {
     impl std::io::Write for Counting {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             self.0 += buf.len();
+            if self.0 > LARGE_VALUE_BYTES {
+                return Err(std::io::Error::other("large"));
+            }
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    let len = match value {
-        Value::String(text) => text.len(),
-        Value::Null | Value::Bool(_) | Value::Number(_) => return None,
+    match value {
+        Value::String(text) => {
+            let len = text.len();
+            (len > LARGE_VALUE_BYTES).then(|| {
+                if len >= 1024 * 1024 {
+                    format!("{:.1} MiB", len as f64 / (1024.0 * 1024.0))
+                } else {
+                    format!("{} KiB", len / 1024)
+                }
+            })
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => None,
         other => {
             let mut counter = Counting(0);
             let _ = serde_json::to_writer(&mut counter, other);
-            counter.0
+            (counter.0 > LARGE_VALUE_BYTES).then(|| format!(">{} KiB", LARGE_VALUE_BYTES / 1024))
         }
-    };
-    (len > LARGE_VALUE_BYTES).then(|| {
-        if len >= 1024 * 1024 {
-            format!("{:.1} MiB", len as f64 / (1024.0 * 1024.0))
-        } else {
-            format!("{} KiB", len / 1024)
-        }
-    })
+    }
 }
 
 /// The first `chars` characters of a value's display text, without copying
@@ -902,6 +920,12 @@ pub struct ConfirmQuery {
 /// Work the widgets do on the state's behalf after an update.
 pub enum Effect {
     Copy(String),
+    /// Format query results as CSV on a worker thread, then write to clipboard.
+    CopyResult {
+        tab: u64,
+        columns: Vec<String>,
+        result: Arc<QueryResponse>,
+    },
     /// Ask where to export a table tab's rows.
     PickExport {
         tab: u64,
@@ -928,8 +952,9 @@ pub struct State {
     pub schema_filters: HashMap<Uuid, String>,
     pub collapsed_profiles: HashSet<Uuid>,
     /// Schema tree folders the user closed (default open) or opened (default
-    /// closed), by profile and path.
-    pub toggled_nodes: HashSet<(Uuid, String)>,
+    /// closed), by profile and path. Deterministic ordering keeps sidebar
+    /// signatures stable.
+    pub toggled_nodes: BTreeSet<(Uuid, String)>,
     pub tabs: Vec<Tab>,
     pub active_tab: Option<u64>,
     /// The query tab whose editor takes the keyboard at the next render: a
@@ -940,6 +965,8 @@ pub struct State {
     pub query_results: HashMap<u64, Arc<QueryResponse>>,
     pub query_result_versions: HashMap<u64, u64>,
     pub histories: HashMap<(Uuid, String), Vec<QueryHistoryEntry>>,
+    /// History loads currently in flight, so failed or canceled loads retry.
+    pub loading_histories: HashSet<(Uuid, String)>,
     pub tables: HashMap<u64, TableState>,
     pub next_id: u64,
     pub pending_requests: HashMap<RequestId, RequestMeta>,
@@ -957,6 +984,8 @@ pub struct State {
     pub choosing_export: HashMap<u64, (TablePageRequest, Vec<String>)>,
     /// Query results being saved as CSV, by tab.
     pub saving_results: HashSet<u64>,
+    /// Query results being formatted as CSV for clipboard copy, by tab.
+    pub copying_results: HashSet<u64>,
     pub updates: updates::Updates,
     /// An update awaiting the user's go-ahead.
     pub confirm_update: Option<dbm_update::Available>,
@@ -991,7 +1020,7 @@ impl State {
             schema_revision: 0,
             schema_filters: HashMap::new(),
             collapsed_profiles: HashSet::new(),
-            toggled_nodes: HashSet::new(),
+            toggled_nodes: BTreeSet::new(),
             tabs: vec![],
             active_tab: None,
             focus_editor: None,
@@ -999,6 +1028,7 @@ impl State {
             query_results: HashMap::new(),
             query_result_versions: HashMap::new(),
             histories: HashMap::new(),
+            loading_histories: HashSet::new(),
             tables: HashMap::new(),
             next_id: 1,
             pending_requests: HashMap::new(),
@@ -1012,6 +1042,7 @@ impl State {
             confirm_export: None,
             choosing_export: HashMap::new(),
             saving_results: HashSet::new(),
+            copying_results: HashSet::new(),
             updates,
             confirm_update: None,
             session_path: None,
@@ -1134,7 +1165,6 @@ impl State {
         match meta.kind {
             RequestKind::Form => {
                 if let Some(form) = &mut self.profile_form {
-                    form.revision += 1;
                     if meta.label == PASSWORD_LOAD {
                         if form.id == meta.profile && !form.password_edited {
                             form.password_load_failed = true;
@@ -1187,7 +1217,13 @@ impl State {
                     return;
                 }
             }
-            RequestKind::Other => {}
+            RequestKind::Other => {
+                if meta.label == "Loading history"
+                    && let Some(profile) = meta.profile
+                {
+                    self.loading_histories.retain(|(p, _)| *p != profile);
+                }
+            }
         }
         self.show_error(error);
     }
@@ -1262,7 +1298,6 @@ impl State {
                             form.feedback = Some((FeedbackKind::Error, error));
                         }
                     }
-                    form.revision += 1;
                 }
             }
             Payload::Profiles(profiles) => {
@@ -1293,7 +1328,6 @@ impl State {
                 let Some(form) = &mut self.profile_form else {
                     return;
                 };
-                form.revision += 1;
                 if form.saving {
                     form.feedback = Some((
                         FeedbackKind::Success,
@@ -1338,55 +1372,45 @@ impl State {
             }
             Payload::Query(result) => self.query_finished(target, result),
             Payload::History(id, database, entries) => {
+                self.loading_histories.remove(&(id, database.clone()));
                 self.histories.insert((id, database), entries);
             }
             Payload::Table(page) => {
-                let embedded = target.is_some_and(|tab| {
-                    self.tabs
-                        .iter()
-                        .any(|item| item.id == tab && item.embedded.is_some())
-                });
-                if let Some(state) = target.and_then(|tab| self.tables.get_mut(&tab)) {
-                    state.in_flight = state.in_flight.saturating_sub(1);
-                    // Only the newest load's page matches the controls.
-                    let latest = state.in_flight == 0;
-                    if let Some(request) = state.requested.take_if(|_| latest) {
-                        state.loaded(page, request);
-                        if let Some(edits) =
-                            target.and_then(|tab| self.restoring_edits.remove(&tab))
-                            && let Some(page) = state.page.clone()
-                        {
-                            let (matched, missing) = session::match_rows(&page, edits);
-                            for (row, edit) in matched {
-                                state.pending.insert(
-                                    row,
-                                    PendingRow {
-                                        original: edit.original,
-                                        changes: edit.changes,
-                                        primary_key: edit.primary_key,
-                                        xmin: edit.xmin,
-                                        deleted: edit.deleted,
-                                    },
-                                );
-                            }
-                            state.version += 1;
-                            if missing > 0 {
-                                state.message = Some(Message::error(
-                                    session::missing_rows_message(missing),
-                                    self.now,
-                                ));
-                            }
+                let Some(tab) = target else { return };
+                let Some(state) = self.tables.get_mut(&tab) else {
+                    return;
+                };
+                state.in_flight = state.in_flight.saturating_sub(1);
+                // Only the newest load's page matches the controls.
+                let latest = state.in_flight == 0;
+                if let Some(request) = state.requested.take_if(|_| latest) {
+                    let page_id = self.next_id;
+                    self.next_id += 1;
+                    state.loaded(page, request, page_id);
+                    if let Some(edits) = self.restoring_edits.remove(&tab)
+                        && let Some(page) = state.page.clone()
+                    {
+                        let (matched, missing) = session::match_rows(&page, edits);
+                        state.version += 1;
+                        let version = state.version;
+                        for (row, edit) in matched {
+                            state.pending.insert(
+                                row,
+                                PendingRow {
+                                    original: edit.original,
+                                    changes: edit.changes,
+                                    primary_key: edit.primary_key,
+                                    xmin: edit.xmin,
+                                    deleted: edit.deleted,
+                                },
+                            );
+                            state.row_versions.insert(row, version);
                         }
-                        // The paged table now owns the displayed rows; keep the
-                        // query's metadata for its completion label only.
-                        if embedded
-                            && let Some(tab) = target
-                            && let Some(result) = self.query_results.get_mut(&tab)
-                        {
-                            Arc::make_mut(result).rows = Vec::new();
-                            let version = self.next_id;
-                            self.next_id += 1;
-                            self.query_result_versions.insert(tab, version);
+                        if missing > 0 {
+                            state.message = Some(Message::error(
+                                session::missing_rows_message(missing),
+                                self.now,
+                            ));
                         }
                     }
                 }
@@ -1397,6 +1421,7 @@ impl State {
                 // show their current values.
                 if let Some(state) = self.tables.get_mut(&tab) {
                     state.pending.clear();
+                    state.row_versions.clear();
                     state.editing = None;
                     state.version += 1;
                 }
@@ -1496,7 +1521,7 @@ impl State {
         );
     }
 
-    fn query_finished(&mut self, target: Option<u64>, result: QueryResponse) {
+    fn query_finished(&mut self, target: Option<u64>, mut result: QueryResponse) {
         let Some(tab_id) = target else { return };
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
             return;
@@ -1510,10 +1535,29 @@ impl State {
             .as_deref()
             .and_then(|sql| resolve_full_table_select(sql, tree));
         let embedded = tab.embedded.is_some();
+        if embedded {
+            // The paged table loads its own rows; drop the raw query rows now
+            // so up to 10k rows aren't retained if the embedded load fails.
+            result.rows = Vec::new();
+        }
         self.query_results.insert(tab_id, Arc::new(result));
         let version = self.next_id;
         self.next_id += 1;
         self.query_result_versions.insert(tab_id, version);
+        // Any prior embedded table work for this tab is now obsolete.
+        let is_old_table_work = |meta: &RequestMeta| {
+            meta.tab == Some(tab_id)
+                && matches!(
+                    meta.kind,
+                    RequestKind::Table | RequestKind::Mutation | RequestKind::Export
+                )
+        };
+        for meta in self.pending_requests.values_mut() {
+            if is_old_table_work(meta) {
+                meta.stale = true;
+            }
+        }
+        self.queued.retain(|q| !is_old_table_work(&q.meta));
         self.tables.remove(&tab_id);
         if embedded {
             let table = match self.restoring_pages.remove(&tab_id) {
@@ -1535,6 +1579,7 @@ impl State {
         };
         if let Some(workspace) = self.workspaces.get(&profile) {
             let database = workspace.profile.default_database.clone();
+            self.loading_histories.insert((profile, database.clone()));
             self.dispatch(
                 Command::History(profile, database),
                 "Loading history",
@@ -1555,14 +1600,10 @@ impl State {
             return;
         };
         let key = (profile, database.clone());
-        if self.histories.contains_key(&key)
-            || self
-                .requests()
-                .any(|m| m.profile == Some(profile) && m.label == "Loading history")
-        {
+        if self.histories.contains_key(&key) || self.loading_histories.contains(&key) {
             return;
         }
-        self.histories.insert(key, Vec::new());
+        self.loading_histories.insert(key);
         self.send(
             Command::History(profile, database),
             "Loading history",
@@ -1809,6 +1850,7 @@ impl State {
         self.restoring_pages.remove(&tab_id);
         self.restoring_edits.remove(&tab_id);
         self.saving_results.remove(&tab_id);
+        self.copying_results.remove(&tab_id);
         if self.renaming == Some(tab_id) {
             self.renaming = None;
         }
@@ -1851,6 +1893,7 @@ impl State {
             self.restoring_pages.remove(tab);
             self.restoring_edits.remove(tab);
             self.saving_results.remove(tab);
+            self.copying_results.remove(tab);
             if self.renaming == Some(*tab) {
                 self.renaming = None;
             }
@@ -1871,18 +1914,36 @@ impl State {
         }
         self.queued
             .retain(|q| q.meta.tab.is_none_or(|tab| !removed.contains(&tab)));
+        let mut cleared_embedded = Vec::new();
         for tab in self.tabs.iter_mut().filter(|t| t.profile_id == profile) {
             if tab.embedded.take().is_some() {
+                cleared_embedded.push(tab.id);
                 self.tables.remove(&tab.id);
                 self.query_results.remove(&tab.id);
                 self.query_result_versions.remove(&tab.id);
                 self.choosing_export.remove(&tab.id);
                 self.restoring_pages.remove(&tab.id);
                 self.restoring_edits.remove(&tab.id);
+                self.copying_results.remove(&tab.id);
                 if self.confirm_export == Some(tab.id) {
                     self.confirm_export = None;
                 }
             }
+        }
+        if !cleared_embedded.is_empty() {
+            let is_embedded_table_work = |meta: &RequestMeta| {
+                meta.tab.is_some_and(|tab| cleared_embedded.contains(&tab))
+                    && matches!(
+                        meta.kind,
+                        RequestKind::Table | RequestKind::Mutation | RequestKind::Export
+                    )
+            };
+            for meta in self.pending_requests.values_mut() {
+                if is_embedded_table_work(meta) {
+                    meta.stale = true;
+                }
+            }
+            self.queued.retain(|q| !is_embedded_table_work(&q.meta));
         }
         if self.active_tab.is_some_and(|id| removed.contains(&id)) {
             self.active_tab = None;
@@ -1896,6 +1957,7 @@ impl State {
             }
         }
         self.queued.retain(|q| q.meta.profile != Some(profile));
+        self.loading_histories.retain(|(p, _)| *p != profile);
         // Tables kept open would otherwise wait forever for dropped loads.
         for tab in self.tabs.iter().filter(|tab| tab.profile_id == profile) {
             if let Some(state) = self.tables.get_mut(&tab.id)
@@ -1924,6 +1986,7 @@ impl State {
             self.restoring_pages.remove(&tab);
             self.restoring_edits.remove(&tab);
             self.saving_results.remove(&tab);
+            self.copying_results.remove(&tab);
             if self.renaming == Some(tab) {
                 self.renaming = None;
             }
@@ -1941,6 +2004,7 @@ impl State {
         self.schema_filters.remove(&id);
         self.toggled_nodes.retain(|(profile, _)| *profile != id);
         self.histories.retain(|(profile, _), _| *profile != id);
+        self.loading_histories.retain(|(profile, _)| *profile != id);
         self.collapsed_profiles.remove(&id);
         self.tabs.retain(|t| t.profile_id != id);
         self.mark_stale(id);
@@ -2035,7 +2099,6 @@ impl State {
         };
         form.feedback = None;
         form.saving = false;
-        form.revision += 1;
         let input = form.input();
         self.dispatch(
             Command::TestProfile(input),
@@ -2065,7 +2128,6 @@ impl State {
             FeedbackKind::Info,
             "Testing connection before saving…".into(),
         ));
-        form.revision += 1;
         let input = form.input();
         self.dispatch(
             Command::TestProfile(input),
@@ -2081,7 +2143,6 @@ impl State {
             return;
         };
         form.saving = false;
-        form.revision += 1;
         if form.password_loaded && !form.password_load_failed {
             match dbm_core::connection_url::format_connection_url(
                 &form.input(),
@@ -2313,6 +2374,7 @@ impl State {
     pub fn discard_changes(&mut self, tab_id: u64) {
         if let Some(state) = self.tables.get_mut(&tab_id) {
             state.pending.clear();
+            state.row_versions.clear();
             state.editing = None;
             state.version += 1;
         }
@@ -2414,20 +2476,34 @@ impl State {
     }
 
     pub fn copy_result(&mut self, tab_id: u64) {
+        if self.copying_results.contains(&tab_id) {
+            return;
+        }
         let Some(result) = self.query_results.get(&tab_id) else {
             return;
         };
-        let columns: Vec<_> = result.columns.iter().map(|c| c.name.clone()).collect();
-        let text = csv_document(&columns, &result.rows);
-        let rows = result.rows.len() as u64;
-        self.effects.push(Effect::Copy(text));
-        self.query_errors.insert(
-            tab_id,
-            Message::notice(
+        let effect = Effect::CopyResult {
+            tab: tab_id,
+            columns: result.columns.iter().map(|c| c.name.clone()).collect(),
+            result: Arc::clone(result),
+        };
+        self.copying_results.insert(tab_id);
+        self.effects.push(effect);
+    }
+
+    pub fn result_copied(&mut self, tab_id: u64, outcome: Result<u64, String>) {
+        self.copying_results.remove(&tab_id);
+        if self.tab(tab_id).is_none() {
+            return;
+        }
+        let message = match outcome {
+            Ok(rows) => Message::notice(
                 format!("Copied {} result rows as CSV.", count(rows)),
                 self.now,
             ),
-        );
+            Err(error) => Message::error(error, self.now),
+        };
+        self.query_errors.insert(tab_id, message);
     }
 
     pub fn save_result(&mut self, tab_id: u64) {
@@ -2718,6 +2794,7 @@ pub mod tests {
     #[test]
     fn totals_mark_estimates_and_uncounted_tables_warn_before_export() {
         let mut state = TableState::default();
+        let mut next_page_id = 1u64;
         // Nothing loaded: nothing to warn about.
         assert!(!state.large_export());
         let mut load = |total_rows, total_is_estimate| {
@@ -2727,7 +2804,9 @@ pub mod tests {
                 total_is_estimate,
                 ..page()
             };
-            state.loaded(page, request);
+            let page_id = next_page_id;
+            next_page_id += 1;
+            state.loaded(page, request, page_id);
             (state.total_text(), state.large_export())
         };
         assert_eq!(load(Some(100_000), false), (Some("100,000".into()), false));
@@ -2882,12 +2961,12 @@ pub mod tests {
     fn a_new_page_or_sort_starts_at_the_top_and_a_refresh_keeps_its_place() {
         let mut table = TableState::default();
         let first = table.request(Uuid::nil(), "public", "customers");
-        table.loaded(page(), first.clone());
-        table.loaded(page(), first);
+        table.loaded(page(), first.clone(), 1);
+        table.loaded(page(), first, 2);
         assert_eq!(table.scroll_top, 0, "the first load, then Refresh");
         table.page_index = 1;
         let next = table.request(Uuid::nil(), "public", "customers");
-        table.loaded(page(), next);
+        table.loaded(page(), next, 3);
         assert_eq!(table.scroll_top, 1, "Next page");
         table.order = Some(OrderSpec {
             column: "email".into(),
@@ -2895,7 +2974,7 @@ pub mod tests {
         });
         table.page_index = 0;
         let sorted = table.request(Uuid::nil(), "public", "customers");
-        table.loaded(page(), sorted);
+        table.loaded(page(), sorted, 4);
         assert_eq!(table.scroll_top, 2, "Sort");
     }
 
@@ -2994,7 +3073,7 @@ pub mod tests {
         let tab = app.active_tab.unwrap();
         app.tabs[0].last_executed = Some("select * from customers;".into());
         app.apply(
-            Payload::Query(response(vec![vec![json!("kept until the table loads")]])),
+            Payload::Query(response(vec![vec![json!("dropped immediately")]])),
             &meta(Some(tab), RequestKind::Query),
         );
         assert_eq!(
@@ -3002,11 +3081,27 @@ pub mod tests {
             Some(("public".into(), "customers".into()))
         );
         assert!(app.tables[&tab].loading);
-        assert_eq!(app.query_results[&tab].rows.len(), 1);
-        app.apply(Payload::Table(page()), &meta(Some(tab), RequestKind::Table));
-        assert!(app.query_results[&tab].rows.is_empty());
+        assert!(
+            app.query_results[&tab].rows.is_empty(),
+            "raw query rows are cleared as soon as embedded table mode is chosen"
+        );
         assert_eq!(app.query_results[&tab].row_count, 1);
+        app.apply(Payload::Table(page()), &meta(Some(tab), RequestKind::Table));
+        let first_page_id = app.tables[&tab].page_id;
+        assert!(first_page_id > 0);
+        // Re-running the same SELECT * replaces TableState; the new page_id
+        // must still be strictly larger so cached TableView keys never collide.
+        app.apply(
+            Payload::Query(response(vec![vec![json!("second run")]])),
+            &meta(Some(tab), RequestKind::Query),
+        );
+        app.apply(Payload::Table(page()), &meta(Some(tab), RequestKind::Table));
+        assert!(app.tables[&tab].page_id > first_page_id);
+        // In-flight table work on the cleared embedded tab must be marked stale.
+        app.pending_requests
+            .insert(RequestId(777), meta(Some(tab), RequestKind::Table));
         app.close_table_tabs(id);
+        assert!(app.pending_requests[&RequestId(777)].stale);
         assert!(!app.query_results.contains_key(&tab));
         assert!(app.tabs[0].embedded.is_none());
     }
@@ -3062,7 +3157,7 @@ pub mod tests {
         let tab = app.active_tab.unwrap();
         let page = page();
         let table = app.tables.get_mut(&tab).unwrap();
-        table.loaded(page.clone(), table.request(id, "public", "customers"));
+        table.loaded(page.clone(), table.request(id, "public", "customers"), 1);
         stage_cell(table, 0, 1, "Renamed");
         let staged = table.pending[&0].clone();
         let path = std::env::temp_dir().join(format!("dbm-session-{}.json", Uuid::new_v4()));
@@ -3275,5 +3370,47 @@ pub mod tests {
         assert_eq!(count(0u32), "0");
         assert_eq!(count(1_000u32), "1,000");
         assert_eq!(count(1_234_567u64), "1,234,567");
+    }
+
+    #[test]
+    fn failed_or_canceled_history_loads_retry() {
+        let mut app = app();
+        let profile = DemoStore::new().profiles().remove(0);
+        let id = profile.id;
+        app.workspaces.insert(
+            id,
+            WorkspaceInfo {
+                profile,
+                databases: vec![],
+            },
+        );
+        app.ensure_history(id);
+        assert_eq!(app.pending_requests.len(), 1);
+        assert!(!app.histories.contains_key(&(id, "postgres".into())));
+        // Calling again while in flight is a no-op.
+        app.ensure_history(id);
+        assert_eq!(app.pending_requests.len(), 1);
+        // If the load fails, a subsequent ensure_history retries.
+        let req = app.pending_requests.drain().next().unwrap().1;
+        app.fail("db locked".into(), &req);
+        app.ensure_history(id);
+        assert_eq!(app.pending_requests.len(), 1);
+        // Canceling via mark_stale also allows a retry.
+        app.mark_stale(id);
+        app.pending_requests.clear();
+        app.ensure_history(id);
+        assert_eq!(app.pending_requests.len(), 1);
+    }
+
+    #[test]
+    fn large_value_size_short_circuits_large_json() {
+        assert_eq!(large_value_size(&json!(null)), None);
+        assert_eq!(large_value_size(&json!("small")), None);
+        assert_eq!(
+            large_value_size(&Value::String("a".repeat(LARGE_VALUE_BYTES + 1024))),
+            Some("65 KiB".into())
+        );
+        let big_array = Value::Array(vec![json!("0123456789abcdef"); 8192]);
+        assert_eq!(large_value_size(&big_array), Some(">64 KiB".into()));
     }
 }

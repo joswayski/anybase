@@ -90,6 +90,8 @@ pub enum Event {
         double: bool,
     },
     PointerGone,
+    /// Mouse capture was lost while a button was held.
+    CaptureLost,
     /// Scroll distance in DIPs; positive y scrolls content down (wheel up).
     Wheel(Vec2),
     Key {

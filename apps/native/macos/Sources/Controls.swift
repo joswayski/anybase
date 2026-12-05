@@ -140,10 +140,24 @@ final class GButton: NSButton {
             }
         }
         let color = foreground
+        let attrs: [NSAttributedString.Key: Any] = [.font: labelFont, .foregroundColor: color]
         let padding: CGFloat = style == .icon ? 7 : (style == .link ? 6 : 12)
         let text = title as NSString
-        let textSize = title.isEmpty ? .zero : text.size(withAttributes: textAttributes)
-        let hintWidth = shortcut.map { ($0 as NSString).size(withAttributes: [.font: Graphite.ui(11, .medium)]).width + 18 } ?? 0
+        let textSize = title.isEmpty ? .zero : text.size(withAttributes: attrs)
+        let shortcutAttrs: [NSAttributedString.Key: Any]?
+        let shortcutSize: NSSize
+        let hintWidth: CGFloat
+        if let shortcut {
+            let attrs: [NSAttributedString.Key: Any] = [.font: Graphite.ui(11, .medium), .foregroundColor: color.withAlphaComponent(0.9)]
+            let size = (shortcut as NSString).size(withAttributes: attrs)
+            shortcutAttrs = attrs
+            shortcutSize = size
+            hintWidth = size.width + 18
+        } else {
+            shortcutAttrs = nil
+            shortcutSize = .zero
+            hintWidth = 0
+        }
         let content = (icon == nil ? 0 : 14) + (icon != nil && !title.isEmpty ? 6 : 0) + textSize.width + hintWidth
         var x = style == .icon ? (bounds.width - 14) / 2 : max(padding, (bounds.width - content) / 2)
         if let icon, !iconTrailing {
@@ -151,20 +165,18 @@ final class GButton: NSButton {
             x += 14 + (title.isEmpty ? 0 : 6)
         }
         if !title.isEmpty {
-            text.draw(at: NSPoint(x: x, y: (bounds.height - textSize.height) / 2), withAttributes: textAttributes)
+            text.draw(at: NSPoint(x: x, y: (bounds.height - textSize.height) / 2), withAttributes: attrs)
             x += textSize.width
         }
         if let icon, iconTrailing {
             icon.draw(in: NSRect(x: x + 6, y: (bounds.height - 12) / 2, width: 12, height: 12), color: color)
             x += 18
         }
-        if let shortcut {
-            let attributes: [NSAttributedString.Key: Any] = [.font: Graphite.ui(11, .medium), .foregroundColor: color.withAlphaComponent(0.9)]
-            let size = (shortcut as NSString).size(withAttributes: attributes)
-            let chip = NSRect(x: x + 10, y: (bounds.height - 18) / 2, width: size.width + 8, height: 18)
+        if let shortcut, let shortcutAttrs {
+            let chip = NSRect(x: x + 10, y: (bounds.height - 18) / 2, width: shortcutSize.width + 8, height: 18)
             NSColor(white: 1, alpha: 0.18).setFill()
             NSBezierPath(roundedRect: chip, xRadius: 4, yRadius: 4).fill()
-            (shortcut as NSString).draw(at: NSPoint(x: chip.minX + 4, y: chip.midY - size.height / 2), withAttributes: attributes)
+            (shortcut as NSString).draw(at: NSPoint(x: chip.minX + 4, y: chip.midY - shortcutSize.height / 2), withAttributes: shortcutAttrs)
         }
     }
 }

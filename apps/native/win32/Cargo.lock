@@ -662,6 +662,7 @@ version = "0.1.0"
 dependencies = [
  "dbm-core",
  "dbm-update",
+ "directories",
  "serde",
  "serde_json",
  "tokio",

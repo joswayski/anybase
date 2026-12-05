@@ -28,6 +28,15 @@ use crate::ui;
 
 const COLLAPSED_COLUMN_WIDTH: i32 = 76;
 
+const CLASS_ROW_DELETED: u16 = 1 << 0;
+const CLASS_ROW_MODIFIED: u16 = 1 << 1;
+const CLASS_CELL_CHANGED: u16 = 1 << 2;
+const CLASS_EDGE_DANGER: u16 = 1 << 3;
+const CLASS_EDGE_MODIFIED: u16 = 1 << 4;
+const CLASS_EDGE_ACCENT: u16 = 1 << 5;
+const CLASS_COLLAPSED: u16 = 1 << 6;
+const CLASS_EDITING: u16 = 1 << 7;
+
 /// One grid cell, reused by GTK for whichever row scrolls into view.
 struct TableCell {
     root: gtk::Box,
@@ -39,11 +48,29 @@ struct TableCell {
     copy: HoverCopy,
     /// The (row, column) it shows while bound.
     pos: Rc<Cell<Option<(usize, usize)>>>,
+    /// Last rendered `(row, column, page_id, row_pending_version)` so unchanged
+    /// cells skip re-formatting and JSON serialization.
+    rendered: Cell<Option<(usize, usize, u64, u64)>>,
     editing: Cell<bool>,
     classes: Cell<u16>,
     is_null: Cell<bool>,
     is_numeric: Cell<bool>,
     long_text: Rc<Cell<bool>>,
+}
+
+struct InspectorField {
+    column: usize,
+    entry: gtk::Entry,
+    /// True when the column is structurally editable (not PK, not read-only,
+    /// not staged for deletion).
+    editable: bool,
+    was_label: Option<gtk::Label>,
+}
+
+struct InspectorWidgets {
+    edited_chip: Option<gtk::Label>,
+    fields: Vec<InspectorField>,
+    delete_button: Option<gtk::Button>,
 }
 
 pub struct TableView {
@@ -71,6 +98,7 @@ pub struct TableView {
     /// Set by Add filter: the row it adds takes the keyboard.
     focus_new_filter: Cell<bool>,
     limit: gtk::SpinButton,
+    limit_timer: RefCell<Option<glib::SourceId>>,
     sort: gtk::DropDown,
     sort_names: RefCell<Vec<String>>,
     direction_group: gtk::Box,
@@ -85,6 +113,7 @@ pub struct TableView {
     selection: gtk::MultiSelection,
     columns: RefCell<Vec<gtk::ColumnViewColumn>>,
     column_numeric: RefCell<Vec<bool>>,
+    default_widths: RefCell<Vec<i32>>,
     column_key: RefCell<String>,
     headers_key: RefCell<String>,
     page_key: Cell<u64>,
@@ -92,15 +121,17 @@ pub struct TableView {
     scroll_top: Cell<u64>,
     parked: Parked,
     cells: Cells<TableCell>,
+    col0_cells: Cells<TableCell>,
     style_key: RefCell<String>,
+    styled_selected: RefCell<BTreeSet<usize>>,
     has_pending: Cell<bool>,
     refreshing: gtk::Box,
     // inspector
     inspector: gtk::Box,
     inspector_body: gtk::Box,
     inspector_key: RefCell<String>,
-    inspector_version: Cell<u64>,
-    inspector_entries: RefCell<Vec<(usize, gtk::Entry)>>,
+    inspector_state_key: Cell<(u64, bool)>,
+    inspector_widgets: RefCell<Option<InspectorWidgets>>,
     // bars
     pending_bar: gtk::Box,
     pending_count: gtk::Label,
@@ -363,7 +394,7 @@ impl TableView {
         // Bars.
         let pending_bar = ui::hbox(8);
         pending_bar.add_css_class("pending-bar");
-        let pending_dot = ui::dot("#f0b14c", true, 8);
+        let pending_dot = ui::semantic_dot("modified", 8);
         let pending_count = ui::label("", &["bold", "strong"]);
         let pending_chips = ui::hbox(6);
         pending_chips.set_hexpand(true);
@@ -426,6 +457,7 @@ impl TableView {
             filter_signature: RefCell::new("unset".into()),
             focus_new_filter: Cell::new(false),
             limit,
+            limit_timer: RefCell::new(None),
             sort,
             sort_names: RefCell::new(Vec::new()),
             direction_group,
@@ -439,20 +471,23 @@ impl TableView {
             selection,
             columns: RefCell::new(Vec::new()),
             column_numeric: RefCell::new(Vec::new()),
+            default_widths: RefCell::new(Vec::new()),
             column_key: RefCell::new(String::new()),
             headers_key: RefCell::new(String::new()),
             page_key: Cell::new(0),
             scroll_top: Cell::new(0),
             parked: Parked::default(),
             cells: Rc::default(),
+            col0_cells: Rc::default(),
             style_key: RefCell::new(String::new()),
+            styled_selected: RefCell::new(BTreeSet::new()),
             has_pending: Cell::new(false),
             refreshing: dim,
             inspector,
             inspector_body,
             inspector_key: RefCell::new("unset".into()),
-            inspector_version: Cell::new(0),
-            inspector_entries: RefCell::new(Vec::new()),
+            inspector_state_key: Cell::new((0, true)),
+            inspector_widgets: RefCell::new(None),
             pending_bar,
             pending_count,
             pending_chips,
@@ -476,6 +511,20 @@ impl TableView {
         table
     }
 
+    /// Whether `focused` is (or sits inside) an editable entry belonging to
+    /// either the grid or the row inspector.
+    pub fn has_focused_editor(&self, focused: &gtk::Widget) -> bool {
+        let entry = focused.clone().downcast::<gtk::Entry>().ok().or_else(|| {
+            focused
+                .ancestor(gtk::Entry::static_type())
+                .and_downcast::<gtk::Entry>()
+        });
+        entry.is_some_and(|entry| {
+            entry.is_editable()
+                && (entry.is_ancestor(&self.view) || entry.is_ancestor(&self.inspector))
+        })
+    }
+
     /// Drops the row widgets while the table's tab is in the background.
     pub fn park(&self) {
         self.parked.park(&self.view);
@@ -486,6 +535,9 @@ impl TableView {
     }
 
     pub fn teardown(&self) {
+        if let Some(source) = self.limit_timer.borrow_mut().take() {
+            source.remove();
+        }
         if let Some(source) = self.preview_close.borrow_mut().take() {
             source.remove();
         }
@@ -575,20 +627,37 @@ impl TableView {
             });
         });
         let handle = app.clone();
+        let weak = Rc::downgrade(self);
         self.limit.connect_value_changed(move |spin| {
+            if handle.is_rendering() {
+                return;
+            }
+            let Some(view) = weak.upgrade() else { return };
             let limit = spin.value_as_int().clamp(1, MAX_PREVIEW_ROWS as i32) as u32;
-            handle.update(|state| {
-                if state.tables.get(&tab).is_none_or(|t| t.limit == limit)
-                    || blocked_by_pending(state, tab)
-                {
-                    return;
-                }
-                if let Some(table) = state.tables.get_mut(&tab) {
-                    table.limit = limit;
-                    table.page_index = 0;
-                }
-                state.load_table(tab);
-            });
+            if let Some(timer) = view.limit_timer.borrow_mut().take() {
+                timer.remove();
+            }
+            let handle2 = handle.clone();
+            let weak2 = weak.clone();
+            let source =
+                glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+                    if let Some(view) = weak2.upgrade() {
+                        view.limit_timer.borrow_mut().take();
+                    }
+                    handle2.update(|state| {
+                        if state.tables.get(&tab).is_none_or(|t| t.limit == limit)
+                            || blocked_by_pending(state, tab)
+                        {
+                            return;
+                        }
+                        if let Some(table) = state.tables.get_mut(&tab) {
+                            table.limit = limit;
+                            table.page_index = 0;
+                        }
+                        state.load_table(tab);
+                    });
+                });
+            *view.limit_timer.borrow_mut() = Some(source);
         });
         let handle = app.clone();
         let weak = Rc::downgrade(self);
@@ -642,23 +711,13 @@ impl TableView {
             .connect_clicked(move |_| handle.update(|state| state.discard_changes(tab)));
         let handle = app.clone();
         self.previous.connect_clicked(move |_| {
-            handle.update(|state| {
-                if let Some(table) = state.tables.get_mut(&tab) {
-                    table.page_index = table.page_index.saturating_sub(1);
-                }
-                state.reload_table(tab);
-            });
+            handle.update(|state| step_page(state, tab, -1));
         });
         let handle = app.clone();
         self.next.connect_clicked(move |_| {
-            handle.update(|state| {
-                if let Some(table) = state.tables.get_mut(&tab) {
-                    table.page_index += 1;
-                }
-                state.reload_table(tab);
-            });
+            handle.update(|state| step_page(state, tab, 1));
         });
-        // Selection follows the grid.
+        // Selection follows the grid without bumping data `version`.
         let handle = app.clone();
         self.selection
             .connect_selection_changed(move |model, _, _| {
@@ -668,7 +727,6 @@ impl TableView {
                         && table.selected != selected
                     {
                         table.selected = selected;
-                        table.version += 1;
                     }
                 });
             });
@@ -725,7 +783,6 @@ impl TableView {
                     }
                 } else if key == gtk::gdk::Key::Escape && !table.selected.is_empty() {
                     table.selected.clear();
-                    table.version += 1;
                     handled = true;
                 }
             });
@@ -821,7 +878,6 @@ impl TableView {
                     handle.update(|state| {
                         if let Some(table) = state.tables.get_mut(&tab) {
                             table.selected.clear();
-                            table.version += 1;
                         }
                     });
                 }),
@@ -831,13 +887,13 @@ impl TableView {
     }
 
     fn reset_widths(&self) {
-        let state = self.app.state.borrow();
-        let Some(page) = state.tables.get(&self.tab_id).and_then(|t| t.page.clone()) else {
-            return;
-        };
-        drop(state);
-        for (column, meta) in self.columns.borrow().iter().zip(&page.metadata.columns) {
-            column.set_fixed_width(default_column_width(&meta.data_type));
+        for (column, &width) in self
+            .columns
+            .borrow()
+            .iter()
+            .zip(self.default_widths.borrow().iter())
+        {
+            column.set_fixed_width(width);
         }
         self.reset_columns.set_visible(false);
     }
@@ -1069,7 +1125,7 @@ impl TableView {
             .map(|c| c.name.clone())
             .collect();
         // Preview limit, sort, direction.
-        if self.limit.value_as_int() != table.limit as i32 {
+        if self.limit_timer.borrow().is_none() && self.limit.value_as_int() != table.limit as i32 {
             self.limit.set_value(f64::from(table.limit));
         }
         if *self.sort_names.borrow() != columns {
@@ -1105,11 +1161,10 @@ impl TableView {
             .columns
             .borrow()
             .iter()
-            .zip(&page.metadata.columns)
+            .zip(self.default_widths.borrow().iter())
             .enumerate()
-            .any(|(i, (column, meta))| {
-                !table.collapsed_columns.contains(&i)
-                    && column.fixed_width() != default_column_width(&meta.data_type)
+            .any(|(i, (column, &default_width))| {
+                !table.collapsed_columns.contains(&i) && column.fixed_width() != default_width
             });
         self.reset_columns
             .set_visible(resized || !table.collapsed_columns.is_empty());
@@ -1257,12 +1312,30 @@ impl TableView {
             .collect::<Vec<_>>()
             .join(",")
             + &format!("|{:?}", page.metadata.primary_key);
+        let page_key = table.page_id;
+        let style_key = format!(
+            "{}|{}|{:?}|{:?}|{read_only}",
+            page_key, table.version, table.editing, table.collapsed_columns
+        );
         if *self.column_key.borrow() != column_key {
             *self.column_key.borrow_mut() = column_key;
+            // Detach the model while replacing columns and sizing the store so
+            // GTK builds row widgets once instead of once per column change.
+            let model = self.view.model();
+            self.view.set_model(None::<&gtk::SelectionModel>);
             self.build_columns(app, page);
-        }
-        let page_key = table.page_id;
-        if self.page_key.get() != page_key {
+            if self.page_key.get() != page_key {
+                self.page_key.set(page_key);
+                fill(&self.store, page.rows.len());
+            }
+            if let Some(model) = model {
+                self.view.set_model(Some(&model));
+            }
+            // Cells bound for the rebuilt columns already reflect the current
+            // `table` state; sync style_key now to avoid styling twice.
+            *self.style_key.borrow_mut() = style_key.clone();
+            *self.styled_selected.borrow_mut() = table.selected.clone();
+        } else if self.page_key.get() != page_key {
             self.page_key.set(page_key);
             fill(&self.store, page.rows.len());
         }
@@ -1291,6 +1364,7 @@ impl TableView {
         );
         if *self.headers_key.borrow() != headers_key {
             *self.headers_key.borrow_mut() = headers_key;
+            let default_widths = self.default_widths.borrow();
             let mut headers = Vec::with_capacity(page.metadata.columns.len());
             for (index, (column, meta)) in self
                 .columns
@@ -1313,7 +1387,7 @@ impl TableView {
                 if collapsed && column.fixed_width() != COLLAPSED_COLUMN_WIDTH {
                     column.set_fixed_width(COLLAPSED_COLUMN_WIDTH);
                 } else if !collapsed && column.fixed_width() == COLLAPSED_COLUMN_WIDTH {
-                    column.set_fixed_width(default_column_width(&meta.data_type));
+                    column.set_fixed_width(default_widths.get(index).copied().unwrap_or(160));
                 }
                 column.set_resizable(!collapsed);
             }
@@ -1363,12 +1437,9 @@ impl TableView {
             let mask = gtk::Bitset::new_range(0, self.store.n_items());
             self.selection.set_selection(&chosen, &mask);
         }
-        let style_key = format!(
-            "{}|{}|{:?}|{:?}|{read_only}",
-            page_key, table.version, table.editing, table.collapsed_columns
-        );
         if *self.style_key.borrow() != style_key {
             *self.style_key.borrow_mut() = style_key;
+            *self.styled_selected.borrow_mut() = table.selected.clone();
             let numeric = self.column_numeric.borrow();
             for cell in self.cells.borrow().values() {
                 let is_numeric = cell
@@ -1377,6 +1448,22 @@ impl TableView {
                     .and_then(|(_, c)| numeric.get(c).copied())
                     .unwrap_or(false);
                 style_cell(cell, table, is_numeric);
+            }
+        } else {
+            let mut prev_selected = self.styled_selected.borrow_mut();
+            if *prev_selected != table.selected {
+                let changed: BTreeSet<usize> = prev_selected
+                    .symmetric_difference(&table.selected)
+                    .copied()
+                    .collect();
+                for cell in self.col0_cells.borrow().values() {
+                    if let Some((row, 0)) = cell.pos.get()
+                        && changed.contains(&row)
+                    {
+                        update_selection_edge(cell, table);
+                    }
+                }
+                *prev_selected = table.selected.clone();
             }
         }
     }
@@ -1388,16 +1475,14 @@ impl TableView {
         let Some(table) = state.tables.get(&self.tab_id) else {
             return;
         };
-        let Some(page) = &table.page else { return };
         let resized = self
             .columns
             .borrow()
             .iter()
-            .zip(&page.metadata.columns)
+            .zip(self.default_widths.borrow().iter())
             .enumerate()
-            .any(|(i, (column, meta))| {
-                !table.collapsed_columns.contains(&i)
-                    && column.fixed_width() != default_column_width(&meta.data_type)
+            .any(|(i, (column, &default_width))| {
+                !table.collapsed_columns.contains(&i) && column.fixed_width() != default_width
             });
         let visible = resized || !table.collapsed_columns.is_empty();
         if self.reset_columns.is_visible() != visible {
@@ -1416,7 +1501,14 @@ impl TableView {
             .iter()
             .map(|c| numeric_column(&c.data_type))
             .collect();
+        let default_widths: Vec<i32> = page
+            .metadata
+            .columns
+            .iter()
+            .map(|c| default_column_width(&c.data_type))
+            .collect();
         *self.column_numeric.borrow_mut() = numeric.clone();
+        *self.default_widths.borrow_mut() = default_widths.clone();
         let mut columns = Vec::new();
         for (index, meta) in page.metadata.columns.iter().enumerate() {
             let is_numeric = numeric[index];
@@ -1428,15 +1520,23 @@ impl TableView {
                 let item = item.downcast_ref::<gtk::ListItem>().expect("list item");
                 let cell = Rc::new(view.new_cell(&handle));
                 item.set_child(Some(&cell.root));
-                view.cells
-                    .borrow_mut()
-                    .insert(cell.root.clone().upcast(), cell);
+                let key: gtk::Widget = cell.root.clone().upcast();
+                if index == 0 {
+                    view.col0_cells
+                        .borrow_mut()
+                        .insert(key.clone(), cell.clone());
+                }
+                view.cells.borrow_mut().insert(key, cell);
             });
             let cells = self.cells.clone();
+            let col0_cells = (index == 0).then(|| self.col0_cells.clone());
             factory.connect_teardown(move |_, item| {
                 let item = item.downcast_ref::<gtk::ListItem>().expect("list item");
                 if let Some(root) = item.child() {
                     cells.borrow_mut().remove(&root);
+                    if let Some(col0) = &col0_cells {
+                        col0.borrow_mut().remove(&root);
+                    }
                 }
             });
             let cells = self.cells.clone();
@@ -1486,6 +1586,8 @@ impl TableView {
                     .and_then(|root| cells.borrow().get(&root).cloned())
                 {
                     let prev_pos = cell.pos.replace(None);
+                    cell.rendered.set(None);
+                    cell.copy.hide(&cell.root);
                     if cell.editing.replace(false)
                         && let Some(entry) = cell.entry.borrow_mut().take()
                     {
@@ -1509,7 +1611,7 @@ impl TableView {
             });
             let column = gtk::ColumnViewColumn::new(Some(&meta.name), Some(factory));
             column.set_resizable(true);
-            column.set_fixed_width(default_column_width(&meta.data_type));
+            column.set_fixed_width(default_widths[index]);
             // Sorting happens on the server; the sorter only drives headers.
             column.set_sorter(Some(&gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal)));
             let menu = gtk::gio::Menu::new();
@@ -1615,6 +1717,7 @@ impl TableView {
             new_entry: Box::new(move || new_editor(&handle, tab, at.clone())),
             copy,
             pos,
+            rendered: Cell::new(None),
             editing: Cell::new(false),
             classes: Cell::new(0),
             is_null: Cell::new(false),
@@ -1670,7 +1773,6 @@ impl TableView {
                 && !table.selected.contains(&row)
             {
                 table.selected = BTreeSet::from([row]);
-                table.version += 1;
             }
         });
         if let Some(previous) = self.context_popover.borrow_mut().take() {
@@ -1717,20 +1819,21 @@ impl TableView {
         let deleted = single.is_some_and(|i| table.pending.get(&i).is_some_and(|p| p.deleted));
         let edited = single.is_some_and(|i| table.pending.contains_key(&i));
         let key = format!(
-            "{}|{single:?}|{deleted}|{edited}|{read_only}|{}|{interactive}",
+            "{}|{single:?}|{deleted}|{read_only}|{}",
             table.page_id,
             table.selected.len()
         );
         if *self.inspector_key.borrow() == key {
-            if self.inspector_version.replace(table.version) != table.version {
-                self.update_inspector_values(table, page, single);
+            let state_key = (table.version, interactive);
+            if self.inspector_state_key.replace(state_key) != state_key {
+                self.update_inspector_values(table, page, single, deleted, edited, interactive);
             }
             return;
         }
         *self.inspector_key.borrow_mut() = key;
-        self.inspector_version.set(table.version);
+        self.inspector_state_key.set((table.version, interactive));
         ui::clear(&self.inspector_body);
-        self.inspector_entries.borrow_mut().clear();
+        *self.inspector_widgets.borrow_mut() = None;
         let tab = self.tab_id;
         let header = ui::hbox(8);
         header.add_css_class("inspector-header");
@@ -1751,11 +1854,17 @@ impl TableView {
                 header.append(&ui::ellipsized(&summary, &["size-12", "muted"]));
             }
         }
-        if deleted {
+        let edited_chip = if deleted {
             header.append(&ui::chip("Staged for deletion", "danger"));
-        } else if edited {
-            header.append(&ui::chip("Edited", "modified"));
-        }
+            None
+        } else if single.is_some() {
+            let chip = ui::chip("Edited", "modified");
+            chip.set_visible(edited);
+            header.append(&chip);
+            Some(chip)
+        } else {
+            None
+        };
         header.append(&ui::spacer());
         let close = ui::button(
             "toolbar-button",
@@ -1799,6 +1908,7 @@ impl TableView {
         fields.set_margin_top(14);
         fields.set_margin_bottom(14);
         let values = table.values(index).unwrap_or(&[]);
+        let mut inspector_fields = Vec::new();
         for (column_index, column) in page.metadata.columns.iter().enumerate() {
             let field = ui::vbox(5);
             field.add_css_class("inspector-field");
@@ -1814,16 +1924,21 @@ impl TableView {
             line.append(&ui::label(&column.name, &["name"]));
             line.append(&ui::label(&column.data_type, &["type"]));
             line.append(&ui::spacer());
-            if is_key {
+            let was_label = if is_key {
                 line.append(&ui::label("Primary key", &["size-11", "faint"]));
-            } else if changed {
-                let note = ui::ellipsized(
-                    &format!("was {}", display_prefix(original, 200)),
-                    &["size-11", "modified-text"],
-                );
+                None
+            } else {
+                let note = ui::ellipsized("", &["size-11", "modified-text"]);
                 note.set_max_width_chars(18);
+                if changed {
+                    note.set_text(&format!("was {}", display_prefix(original, 200)));
+                    note.set_visible(true);
+                } else {
+                    note.set_visible(false);
+                }
                 line.append(&note);
-            }
+                Some(note)
+            };
             field.append(&line);
             if let Some(size) = large_value_size(current) {
                 let preview = ui::ellipsized(
@@ -1840,26 +1955,31 @@ impl TableView {
                 fields.append(&field);
                 continue;
             }
-            let read_only_field = !editable_column(read_only, page, column_index)
-                || deleted
-                || is_key
-                || !interactive;
+            let structurally_editable =
+                editable_column(read_only, page, column_index) && !deleted && !is_key;
+            let editable_now = structurally_editable && interactive;
             let entry = gtk::Entry::new();
             entry.set_text(&editable_text(current));
-            if current.is_null() {
-                entry.set_placeholder_text(Some("NULL"));
-            }
-            entry.set_editable(!read_only_field);
-            entry.set_can_focus(!read_only_field);
-            if read_only_field {
+            entry.set_placeholder_text(if current.is_null() {
+                Some("NULL")
+            } else {
+                None
+            });
+            entry.set_editable(editable_now);
+            entry.set_can_focus(editable_now);
+            entry.set_sensitive(interactive || !structurally_editable);
+            if !editable_now {
                 entry.add_css_class("readonly");
             } else if changed {
                 entry.add_css_class("changed");
             }
             entry.update_property(&[gtk::accessible::Property::Label(&column.name)]);
-            if !read_only_field {
+            if structurally_editable {
                 let handle = self.app.clone();
                 entry.connect_activate(move |entry| {
+                    if !entry.is_editable() {
+                        return;
+                    }
                     let text = entry.text().to_string();
                     handle.update(|state| stage_field(state, tab, index, column_index, &text));
                 });
@@ -1867,7 +1987,9 @@ impl TableView {
                 let handle = self.app.clone();
                 let weak = entry.downgrade();
                 focus.connect_leave(move |_| {
-                    if let Some(entry) = weak.upgrade() {
+                    if let Some(entry) = weak.upgrade()
+                        && entry.is_editable()
+                    {
                         let text = entry.text().to_string();
                         handle.update(|state| stage_field(state, tab, index, column_index, &text));
                     }
@@ -1880,7 +2002,9 @@ impl TableView {
                     if key != gtk::gdk::Key::Escape {
                         return glib::Propagation::Proceed;
                     }
-                    if let Some(entry) = weak.upgrade() {
+                    if let Some(entry) = weak.upgrade()
+                        && entry.is_editable()
+                    {
                         let state = handle.state.borrow();
                         let text = state
                             .tables
@@ -1895,9 +2019,12 @@ impl TableView {
                 });
                 entry.add_controller(keys);
             }
-            self.inspector_entries
-                .borrow_mut()
-                .push((column_index, entry.clone()));
+            inspector_fields.push(InspectorField {
+                column: column_index,
+                entry: entry.clone(),
+                editable: structurally_editable,
+                was_label,
+            });
             field.append(&entry);
             fields.append(&field);
         }
@@ -1906,7 +2033,7 @@ impl TableView {
         scroller.set_vexpand(true);
         scroller.set_child(Some(&fields));
         self.inspector_body.append(&scroller);
-        if editable(read_only, page) {
+        let delete_button = editable(read_only, page).then(|| {
             let footer = ui::vbox(0);
             footer.add_css_class("inspector-footer");
             let (icon, label) = if deleted {
@@ -1929,35 +2056,81 @@ impl TableView {
             });
             footer.append(&button);
             self.inspector_body.append(&footer);
-        }
+            button
+        });
+        *self.inspector_widgets.borrow_mut() = Some(InspectorWidgets {
+            edited_chip,
+            fields: inspector_fields,
+            delete_button,
+        });
     }
 
-    /// Keeps the same fields and updates their values and states in place,
-    /// so moving between fields keeps focus.
-    fn update_inspector_values(&self, table: &TableState, page: &TablePage, single: Option<usize>) {
+    /// Keeps the same fields and updates their values, chips, labels,
+    /// placeholders, and sensitivity in place so editing and tabbing across
+    /// fields preserves focus and scroll position.
+    fn update_inspector_values(
+        &self,
+        table: &TableState,
+        page: &TablePage,
+        single: Option<usize>,
+        deleted: bool,
+        edited: bool,
+        interactive: bool,
+    ) {
         let Some(index) = single else { return };
         let Some(values) = table.values(index) else {
             return;
         };
-        for (column, entry) in self.inspector_entries.borrow().iter() {
-            let current = values.get(*column).unwrap_or(&Value::Null);
+        let widgets = self.inspector_widgets.borrow();
+        let Some(widgets) = widgets.as_ref() else {
+            return;
+        };
+        if let Some(chip) = &widgets.edited_chip {
+            chip.set_visible(!deleted && edited);
+        }
+        if let Some(button) = &widgets.delete_button {
+            button.set_sensitive(interactive);
+        }
+        for field in &widgets.fields {
+            let current = values.get(field.column).unwrap_or(&Value::Null);
             let original = page
                 .rows
                 .get(index)
-                .and_then(|row| row.get(*column))
+                .and_then(|row| row.get(field.column))
                 .unwrap_or(&Value::Null);
-            let changed = current != original;
-            if !entry.has_focus() {
-                let text = editable_text(current);
-                if entry.text() != text {
-                    entry.set_text(&text);
+            let changed = !deleted && current != original;
+            if let Some(was) = &field.was_label {
+                if changed {
+                    set_text(was, &format!("was {}", display_prefix(original, 200)));
+                    was.set_visible(true);
+                } else {
+                    was.set_visible(false);
                 }
             }
-            if !entry.has_css_class("readonly") {
+            let editable_now = field.editable && interactive;
+            if !field.entry.has_focus() {
+                let text = editable_text(current);
+                if field.entry.text() != text {
+                    field.entry.set_text(&text);
+                }
+            }
+            field.entry.set_placeholder_text(if current.is_null() {
+                Some("NULL")
+            } else {
+                None
+            });
+            field.entry.set_editable(editable_now);
+            field.entry.set_can_focus(editable_now);
+            field.entry.set_sensitive(interactive || !field.editable);
+            if !editable_now {
+                field.entry.add_css_class("readonly");
+                field.entry.remove_css_class("changed");
+            } else {
+                field.entry.remove_css_class("readonly");
                 if changed {
-                    entry.add_css_class("changed");
+                    field.entry.add_css_class("changed");
                 } else {
-                    entry.remove_css_class("changed");
+                    field.entry.remove_css_class("changed");
                 }
             }
         }
@@ -2150,13 +2323,12 @@ impl TableView {
             let content = ui::vbox(10);
             content.set_size_request(380, -1);
             let header = ui::hbox(8);
-            header.append(&ui::dot(
+            header.append(&ui::semantic_dot(
                 if pending.deleted {
-                    "#ff8a80"
+                    "danger"
                 } else {
-                    "#f0b14c"
+                    "modified"
                 },
-                true,
                 7,
             ));
             let title = ui::label(
@@ -2221,6 +2393,17 @@ impl TableView {
         }
         if !self.preview.is_visible() {
             self.preview.popup();
+        }
+    }
+}
+
+impl Drop for TableView {
+    fn drop(&mut self) {
+        if let Some(source) = self.limit_timer.borrow_mut().take() {
+            source.remove();
+        }
+        if let Some(source) = self.preview_close.borrow_mut().take() {
+            source.remove();
         }
     }
 }
@@ -2323,6 +2506,29 @@ fn cell_pos(cell: &TableCell) -> impl Fn() -> Option<(usize, usize)> + 'static {
     move || pos.get()
 }
 
+/// Updates only the selection accent edge on a column-0 cell, avoiding full
+/// cell re-styling and JSON re-serialization on row clicks.
+fn update_selection_edge(cell: &TableCell, table: &TableState) {
+    let Some((row, 0)) = cell.pos.get() else {
+        return;
+    };
+    let on = table.selected.contains(&row) && !table.pending.contains_key(&row);
+    let old = cell.classes.get();
+    let next = if on {
+        old | CLASS_EDGE_ACCENT
+    } else {
+        old & !CLASS_EDGE_ACCENT
+    };
+    if next != old {
+        cell.classes.set(next);
+        if on {
+            cell.root.add_css_class("edge-accent");
+        } else {
+            cell.root.remove_css_class("edge-accent");
+        }
+    }
+}
+
 /// Paints one cell for its row and column: value, staged and selected
 /// states, and the in-grid editor.
 fn style_cell(cell: &TableCell, table: &TableState, numeric: bool) {
@@ -2337,8 +2543,7 @@ fn style_cell(cell: &TableCell, table: &TableState, numeric: bool) {
     let selected = table.selected.contains(&row);
     let collapsed = table.collapsed_columns.contains(&column);
     let editing = table.editing == Some((row, column));
-    const CLASS_NAMES: [&str; 9] = [
-        "selected-row",
+    const CLASS_NAMES: [&str; 8] = [
         "row-deleted",
         "row-modified",
         "cell-changed",
@@ -2348,15 +2553,26 @@ fn style_cell(cell: &TableCell, table: &TableState, numeric: bool) {
         "collapsed",
         "editing",
     ];
-    let bits: u16 = u16::from(selected)
-        | (u16::from(deleted) << 1)
-        | (u16::from(modified) << 2)
-        | (u16::from(changed) << 3)
-        | (u16::from(column == 0 && deleted) << 4)
-        | (u16::from(column == 0 && modified) << 5)
-        | (u16::from(column == 0 && selected && pending.is_none()) << 6)
-        | (u16::from(collapsed) << 7)
-        | (u16::from(editing) << 8);
+    let bits: u16 = (if deleted { CLASS_ROW_DELETED } else { 0 })
+        | (if modified { CLASS_ROW_MODIFIED } else { 0 })
+        | (if changed { CLASS_CELL_CHANGED } else { 0 })
+        | (if column == 0 && deleted {
+            CLASS_EDGE_DANGER
+        } else {
+            0
+        })
+        | (if column == 0 && modified {
+            CLASS_EDGE_MODIFIED
+        } else {
+            0
+        })
+        | (if column == 0 && selected && pending.is_none() {
+            CLASS_EDGE_ACCENT
+        } else {
+            0
+        })
+        | (if collapsed { CLASS_COLLAPSED } else { 0 })
+        | (if editing { CLASS_EDITING } else { 0 });
     let diff = cell.classes.replace(bits) ^ bits;
     if diff != 0 {
         for (i, class) in CLASS_NAMES.iter().enumerate() {
@@ -2369,12 +2585,13 @@ fn style_cell(cell: &TableCell, table: &TableState, numeric: bool) {
             }
         }
     }
-    let value = table
-        .values(row)
-        .and_then(|v| v.get(column))
-        .unwrap_or(&Value::Null);
     if editing {
+        cell.rendered.set(None);
         if !cell.editing.replace(true) {
+            let value = table
+                .values(row)
+                .and_then(|v| v.get(column))
+                .unwrap_or(&Value::Null);
             let entry = (cell.new_entry)();
             entry.set_text(&editable_text(value));
             cell.copy.hide(&cell.root);
@@ -2408,6 +2625,14 @@ fn style_cell(cell: &TableCell, table: &TableState, numeric: bool) {
     if collapsed {
         cell.copy.hide(&cell.root);
     }
+    let render_key = (row, column, table.page_id, table.row_pending_version(row));
+    if cell.rendered.get() == Some(render_key) && cell.is_numeric.get() == numeric {
+        return;
+    }
+    let value = table
+        .values(row)
+        .and_then(|v| v.get(column))
+        .unwrap_or(&Value::Null);
     let raw = display_prefix(value, 200);
     let text = if raw.contains('\n') {
         std::borrow::Cow::Owned(raw.replace('\n', " "))
@@ -2432,6 +2657,7 @@ fn style_cell(cell: &TableCell, table: &TableState, numeric: bool) {
     // unless the row is staged (its preview card shows instead).
     cell.long_text
         .set(pending.is_none() && text.chars().nth(24).is_some());
+    cell.rendered.set(Some(render_key));
 }
 
 fn selected_rows(model: &gtk::MultiSelection) -> BTreeSet<usize> {
@@ -2450,6 +2676,32 @@ fn selection_matches(model: &gtk::MultiSelection, expected: &BTreeSet<usize>) ->
         .iter()
         .enumerate()
         .all(|(i, &row)| bitset.nth(i as u32) as usize == row)
+}
+
+fn step_page(state: &mut State, tab: u64, delta: i32) {
+    if blocked_by_pending(state, tab) {
+        return;
+    }
+    let Some(table) = state.tables.get_mut(&tab) else {
+        return;
+    };
+    if table.loading {
+        return;
+    }
+    if delta < 0 {
+        if table.page_index == 0 {
+            return;
+        }
+        table.page_index = table.page_index.saturating_sub(1);
+    } else if delta > 0 {
+        if !table.page.as_ref().is_some_and(|p| p.has_more) {
+            return;
+        }
+        table.page_index += 1;
+    } else {
+        return;
+    }
+    state.load_table(tab);
 }
 
 fn apply_filters(state: &mut State, tab: u64) {
@@ -2662,5 +2914,41 @@ mod tests {
         commit_edit(&mut state, tab, 0, 1, "new@example.com");
         assert_eq!(state.tables[&tab].pending.len(), 1);
         assert!(state.tables[&tab].editing.is_none());
+    }
+
+    #[test]
+    fn pagination_does_not_mutate_page_index_when_blocked_or_loading() {
+        let mut state = app();
+        let id = uuid::Uuid::from_u128(1);
+        state.open_table(id, "public".into(), "customers".into());
+        let tab = state.active_tab.unwrap();
+        let mut paged = page();
+        paged.has_more = true;
+        {
+            let table = state.tables.get_mut(&tab).unwrap();
+            table.page = Some(Arc::new(paged));
+            table.page_index = 2;
+            table.loading = true;
+        }
+        state.pending_requests.clear();
+        step_page(&mut state, tab, 1);
+        assert_eq!(state.tables[&tab].page_index, 2);
+        assert!(state.pending_requests.is_empty());
+
+        state.tables.get_mut(&tab).unwrap().loading = false;
+        stage_cell(
+            state.tables.get_mut(&tab).unwrap(),
+            0,
+            1,
+            "dirty@example.com",
+        );
+        step_page(&mut state, tab, -1);
+        assert_eq!(state.tables[&tab].page_index, 2);
+        assert!(state.pending_requests.is_empty());
+
+        state.discard_changes(tab);
+        step_page(&mut state, tab, -1);
+        assert_eq!(state.tables[&tab].page_index, 1);
+        assert_eq!(state.pending_requests.len(), 1);
     }
 }

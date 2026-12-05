@@ -32,11 +32,13 @@ enum Session {
     static func reapply(_ edits: [[String: Any]], to state: TableState) -> Int {
         guard let page = state.page else { return edits.count }
         let keyColumns = page.primaryKey.compactMap { key in page.columns.firstIndex { $0.name == key } }
+        let validKeys = !keyColumns.isEmpty && keyColumns.count == page.primaryKey.count
         var missing = 0
         for edit in edits {
             let key = edit["primaryKey"] as? [Any] ?? []
-            let row = keyColumns.isEmpty || key.count != keyColumns.count ? nil : page.rows.firstIndex { row in
-                jsonEqual(keyColumns.map { row[$0] }, key)
+            let row = !validKeys || key.count != keyColumns.count ? nil : page.rows.firstIndex { row in
+                guard keyColumns.allSatisfy({ row.indices.contains($0) }) else { return false }
+                return jsonEqual(keyColumns.map { row[$0] }, key)
             }
             guard let row, state.pending[row] == nil else { missing += 1; continue }
             state.pending[row] = PendingRow(json: edit)

@@ -234,11 +234,14 @@ pub fn apply(
                         "the installed {base} is not the build this patch expects"
                     )));
                 }
-                let bytes = bspatch(&old, slice(data, *offset, *length)?, *size)?;
-                if bytes.len() as u64 != *size || hex(&Sha256::digest(&bytes)) != *sha256 {
-                    return Err(error(format!("{path} does not match the release")));
-                }
-                fs::File::create_new(&target)?.write_all(&bytes)?;
+                bspatch_to_file(
+                    &old,
+                    slice(data, *offset, *length)?,
+                    &target,
+                    *size,
+                    sha256,
+                    path,
+                )?;
             }
             Source::Full { offset, length } => {
                 let mut reader = lzma_rust2::XzReader::new(slice(data, *offset, *length)?, false);
@@ -259,7 +262,10 @@ pub fn apply(
         }
     }
     let expected_tree = nodes(&header.entries);
-    verify_tree(&root, &expected_tree)?;
+    // AppImage immediately verifies every file hash inside the rebuilt squashfs
+    // via `verify_appimage`; avoid hashing every file a redundant extra time on disk.
+    let hash_staged_files = !matches!(header.layout, Layout::AppImage);
+    verify_tree(&root, &expected_tree, hash_staged_files)?;
     Ok(match header.layout {
         Layout::File => join(&root, header.entries[0].path()),
         Layout::Bundle => root,
@@ -500,8 +506,9 @@ fn nodes(entries: &[Entry]) -> BTreeMap<String, Node> {
 }
 
 /// `root` must hold exactly `expected`, plus folders implied by its paths: no
-/// extra or missing entries, and every file reread from disk and hashed.
-fn verify_tree(root: &Path, expected: &BTreeMap<String, Node>) -> io::Result<()> {
+/// extra or missing entries, and when `hash_files` is true every file is reread
+/// from disk and hashed.
+fn verify_tree(root: &Path, expected: &BTreeMap<String, Node>, hash_files: bool) -> io::Result<()> {
     let mut wanted = expected.clone();
     for path in expected.keys() {
         let mut parent = path.as_str();
@@ -512,7 +519,7 @@ fn verify_tree(root: &Path, expected: &BTreeMap<String, Node>) -> io::Result<()>
             parent = folder;
         }
     }
-    let found = walk(root)?;
+    let found = walk_tree(root, hash_files)?;
     if found.len() != wanted.len() {
         return Err(error("the rebuilt app has missing or extra files"));
     }
@@ -527,7 +534,9 @@ fn verify_tree(root: &Path, expected: &BTreeMap<String, Node>) -> io::Result<()>
                     sha256: actual_sha256,
                 }),
             ) => {
-                mode_matches(*mode, *actual_mode) && size == actual_size && sha256 == actual_sha256
+                mode_matches(*mode, *actual_mode)
+                    && size == actual_size
+                    && (!hash_files || sha256 == actual_sha256)
             }
             (Node::Symlink { target }, Some(Node::Symlink { target: actual })) => target == actual,
             _ => false,
@@ -546,6 +555,7 @@ fn mode_matches(expected: Option<u32>, actual: Option<u32>) -> bool {
 }
 
 /// Every folder, file (hashed) and link under `root`, by `/`-separated path.
+#[cfg(any(test, feature = "generate"))]
 fn walk(root: &Path) -> io::Result<BTreeMap<String, Node>> {
     walk_tree(root, true)
 }
@@ -560,6 +570,7 @@ fn walk_tree(root: &Path, hash_files: bool) -> io::Result<BTreeMap<String, Node>
         folder: &Path,
         prefix: &str,
         hash_files: bool,
+        buf: &mut [u8],
         found: &mut BTreeMap<String, Node>,
     ) -> io::Result<()> {
         for item in fs::read_dir(folder)? {
@@ -583,13 +594,22 @@ fn walk_tree(root: &Path, hash_files: bool) -> io::Result<BTreeMap<String, Node>
                         .to_owned(),
                 }
             } else if metadata.is_dir() {
-                visit(&item.path(), &path, hash_files, found)?;
+                visit(&item.path(), &path, hash_files, buf, found)?;
                 Node::Dir {
                     mode: unix_mode(&metadata),
                 }
             } else if hash_files {
+                let mut file = fs::File::open(item.path())?;
                 let mut hasher = Sha256::new();
-                let size = io::copy(&mut fs::File::open(item.path())?, &mut hasher)?;
+                let mut size = 0u64;
+                loop {
+                    let count = file.read(buf)?;
+                    if count == 0 {
+                        break;
+                    }
+                    size = size.saturating_add(count as u64);
+                    hasher.update(&buf[..count]);
+                }
                 Node::File {
                     mode: unix_mode(&metadata),
                     size,
@@ -607,7 +627,12 @@ fn walk_tree(root: &Path, hash_files: bool) -> io::Result<BTreeMap<String, Node>
         Ok(())
     }
     let mut found = BTreeMap::new();
-    visit(root, "", hash_files, &mut found)?;
+    let mut buf = if hash_files {
+        vec![0u8; 64 * 1024]
+    } else {
+        Vec::new()
+    };
+    visit(root, "", hash_files, &mut buf, &mut found)?;
     Ok(found)
 }
 
@@ -822,24 +847,31 @@ impl<'a> DiffCursor<'a> {
         Ok(true)
     }
 
-    fn apply_add(&mut self, mut old: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    fn apply_add(
+        &mut self,
+        mut old: &[u8],
+        out: &mut impl Write,
+        scratch: &mut [u8],
+    ) -> io::Result<()> {
         let invalid = || error("the file patch does not fit the installed file");
         while !old.is_empty() {
             if !self.literal.is_empty() {
-                let take = self.literal.len().min(old.len());
-                out.extend(
-                    old[..take]
-                        .iter()
-                        .zip(&self.literal[..take])
-                        .map(|(o, d)| o.wrapping_add(*d)),
-                );
+                let take = self.literal.len().min(old.len()).min(scratch.len());
+                for ((dst, o), d) in scratch[..take]
+                    .iter_mut()
+                    .zip(&old[..take])
+                    .zip(&self.literal[..take])
+                {
+                    *dst = o.wrapping_add(*d);
+                }
+                out.write_all(&scratch[..take])?;
                 self.literal = &self.literal[take..];
                 old = &old[take..];
             } else if self.zeros > 0 {
                 let take = usize::try_from(self.zeros)
                     .unwrap_or(usize::MAX)
                     .min(old.len());
-                out.extend_from_slice(&old[..take]);
+                out.write_all(&old[..take])?;
                 self.zeros -= take as u64;
                 old = &old[take..];
             } else if !self.refill()? {
@@ -885,8 +917,58 @@ fn take_varint(input: &mut &[u8]) -> Option<u64> {
     None
 }
 
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+    written: u64,
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let count = self.inner.write(buf)?;
+        self.hasher.update(&buf[..count]);
+        self.written = self.written.saturating_add(count as u64);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Applies a [`bsdiff`] patch to `old`, streaming directly to `target` while
+/// verifying its exact size and SHA-256 without buffering the output in RAM.
+fn bspatch_to_file(
+    old: &[u8],
+    patch: &[u8],
+    target: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    label: &str,
+) -> io::Result<()> {
+    let file = io::BufWriter::with_capacity(64 * 1024, fs::File::create_new(target)?);
+    let mut writer = HashingWriter {
+        inner: file,
+        hasher: Sha256::new(),
+        written: 0,
+    };
+    bspatch_to_writer(old, patch, expected_size, &mut writer)?;
+    writer.flush()?;
+    if writer.written != expected_size || hex(&writer.hasher.finalize()) != expected_sha256 {
+        return Err(error(format!("{label} does not match the release")));
+    }
+    Ok(())
+}
+
 /// Applies a [`bsdiff`] patch to `old`, producing at most `size` bytes.
+#[cfg(test)]
 fn bspatch(old: &[u8], patch: &[u8], size: u64) -> io::Result<Vec<u8>> {
+    let mut new = Vec::with_capacity(usize::try_from(size).unwrap_or(0).min(1024 * 1024));
+    bspatch_to_writer(old, patch, size, &mut new)?;
+    Ok(new)
+}
+
+fn bspatch_to_writer(old: &[u8], patch: &[u8], size: u64, out: &mut impl Write) -> io::Result<()> {
     let invalid = || error("the file patch does not fit the installed file");
     // The control stream holds a triple per step; the encoded diff stream is
     // at most about twice the file.
@@ -918,21 +1000,23 @@ fn bspatch(old: &[u8], patch: &[u8], size: u64) -> io::Result<Vec<u8>> {
             magnitude
         }
     };
-    let mut new = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-    let (mut old_at, mut extra_at) = (0i64, 0usize);
+    let mut scratch = [0u8; 8 * 1024];
+    let (mut old_at, mut extra_at, mut written) = (0i64, 0usize, 0u64);
     for triple in control.chunks_exact(24) {
         let add = usize::try_from(number(&triple[..8])).map_err(|_| invalid())?;
         let copy = usize::try_from(number(&triple[8..16])).map_err(|_| invalid())?;
         let seek = number(&triple[16..]);
-        if (new.len() as u64).saturating_add((add as u64).saturating_add(copy as u64)) > size {
+        let step = (add as u64).saturating_add(copy as u64);
+        if written.saturating_add(step) > size {
             return Err(invalid());
         }
         let start = usize::try_from(old_at).map_err(|_| invalid())?;
         let old_bytes = old
             .get(start..start.saturating_add(add))
             .ok_or_else(invalid)?;
-        diff.apply_add(old_bytes, &mut new)?;
-        new.extend_from_slice(extra.get(extra_at..extra_at + copy).ok_or_else(invalid)?);
+        diff.apply_add(old_bytes, out, &mut scratch)?;
+        out.write_all(extra.get(extra_at..extra_at + copy).ok_or_else(invalid)?)?;
+        written = written.saturating_add(step);
         extra_at += copy;
         old_at = old_at
             .checked_add(add as i64)
@@ -940,7 +1024,7 @@ fn bspatch(old: &[u8], patch: &[u8], size: u64) -> io::Result<Vec<u8>> {
             .ok_or_else(invalid)?;
     }
     diff.validate_tail()?;
-    Ok(new)
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

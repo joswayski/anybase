@@ -114,6 +114,23 @@ fn set_export_progress(path: &str, rows: Option<u64>) {
     }
 }
 
+struct ExportProgressGuard<'a> {
+    path: &'a str,
+}
+
+impl<'a> ExportProgressGuard<'a> {
+    fn start(path: &'a str) -> Self {
+        set_export_progress(path, Some(0));
+        Self { path }
+    }
+}
+
+impl Drop for ExportProgressGuard<'_> {
+    fn drop(&mut self) {
+        set_export_progress(self.path, None);
+    }
+}
+
 /// Runs the shared exporter while recording progress for `path`.
 async fn export_with_progress<F, Fut, E>(
     path: &str,
@@ -126,14 +143,13 @@ where
     Fut: std::future::Future<Output = Result<dbm_core::models::TablePage, E>>,
     E: std::fmt::Display,
 {
-    set_export_progress(path, Some(0));
+    let _guard = ExportProgressGuard::start(path);
     // Each page request starts at the number of rows already written.
     let result = export_csv(std::path::Path::new(path), columns, request, |page| {
         set_export_progress(path, Some(u64::from(page.offset)));
         load(page)
     })
     .await;
-    set_export_progress(path, None);
     ok_json(ExportedRows { rows: result? })
 }
 
@@ -275,13 +291,58 @@ struct CommandTag<'a> {
     command: Cow<'a, str>,
 }
 
+/// Fast O(1) peek when `"command"` is the first key in the JSON object,
+/// avoiding a full second scan over multi-megabyte request payloads.
+/// Falls back to `serde_json` if `"command"` is escaped or appears later.
+fn peek_first_command(bytes: &[u8]) -> Option<&str> {
+    let skip_ws = |mut i: usize| {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        i
+    };
+    let mut i = skip_ws(0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_ws(i + 1);
+    const KEY: &[u8] = b"\"command\"";
+    if !bytes.get(i..)?.starts_with(KEY) {
+        return None;
+    }
+    i = skip_ws(i + KEY.len());
+    if bytes.get(i) != Some(&b':') {
+        return None;
+    }
+    i = skip_ws(i + 1);
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    let start = i + 1;
+    let mut end = start;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b == b'"' {
+            return std::str::from_utf8(&bytes[start..end]).ok();
+        }
+        if b == b'\\' || b < 0x20 {
+            return None;
+        }
+        end += 1;
+    }
+    None
+}
+
 /// Deserializes a bridge request without buffering large payloads (`csv`,
 /// `highlight`, `executionTarget`, `resolveFullTableSelect`,
 /// `describeSchemaRefresh`, `applyTableMutations`, `query`) into an
 /// intermediate `serde::Content` tree.
 fn parse_request(bytes: &[u8]) -> Result<Request, serde_json::Error> {
-    let tag: CommandTag<'_> = serde_json::from_slice(bytes)?;
-    match tag.command.as_ref() {
+    let command: Cow<'_, str> = match peek_first_command(bytes) {
+        Some(cmd) => Cow::Borrowed(cmd),
+        None => serde_json::from_slice::<CommandTag<'_>>(bytes)?.command,
+    };
+    match command.as_ref() {
         "highlight" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -517,6 +578,7 @@ async fn dispatch(state: &AppState, request: Request) -> Result<Vec<u8>, String>
                 .delete_password(profile_id)
                 .map_err(message)?;
             state.store.delete_profile(profile_id).map_err(message)?;
+            state.prune_lifecycle(profile_id);
             ok_json(Value::Null)
         }
         Request::Connect { profile_id } => {
@@ -595,7 +657,7 @@ async fn dispatch(state: &AppState, request: Request) -> Result<Vec<u8>, String>
             columns,
             path,
         } => {
-            set_export_progress(&path, Some(0));
+            let _guard = ExportProgressGuard::start(&path);
             let progress = |rows: u64| set_export_progress(&path, Some(rows));
             let result = export_table(
                 state,
@@ -605,7 +667,6 @@ async fn dispatch(state: &AppState, request: Request) -> Result<Vec<u8>, String>
                 &progress,
             )
             .await;
-            set_export_progress(&path, None);
             ok_json(ExportedRows { rows: result? })
         }
         helper => helper_value(helper),

@@ -44,8 +44,6 @@ export function Home({ latestChanges, builtAt }: HomeProps) {
   // undefined until the browser has been checked; null for phones and unknown systems.
   const [platform, setPlatform] = useState<DownloadId | null | undefined>(undefined);
   const [mobile, setMobile] = useState<MobileId | null>(null);
-  const [viewing, setViewing] = useState<number | null>(null);
-  const closeViewer = useCallback(() => setViewing(null), []);
 
   useEffect(() => {
     const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
@@ -57,8 +55,6 @@ export function Home({ latestChanges, builtAt }: HomeProps) {
     setMobile(detectMobile(hints));
     setPlatform(detectDownload(hints));
   }, []);
-
-  const [hero, ...gallery] = SCREENSHOTS;
 
   return (
     <main className="mx-auto w-full max-w-2xl px-6 py-16 sm:py-24">
@@ -91,47 +87,7 @@ export function Home({ latestChanges, builtAt }: HomeProps) {
         <FeedbackList />
       </header>
 
-      <section aria-label="Screenshots" className="mt-12">
-        <button
-          type="button"
-          className="screenshot w-full"
-          aria-label={`View screenshot: ${hero.caption}`}
-          onClick={() => setViewing(0)}
-        >
-          <img
-            src={hero.src}
-            alt={hero.alt}
-            width={1600}
-            height={1000}
-            fetchPriority="high"
-            className="block h-auto w-full"
-          />
-        </button>
-        <ul className="mt-3 grid grid-cols-2 gap-3">
-          {gallery.map((shot, index) => (
-            <li key={shot.src}>
-              <button
-                type="button"
-                className="screenshot w-full"
-                aria-label={`View screenshot: ${shot.caption}`}
-                onClick={() => setViewing(index + 1)}
-              >
-                <img
-                  src={shot.src}
-                  alt={shot.alt}
-                  width={1600}
-                  height={1000}
-                  loading="lazy"
-                  decoding="async"
-                  className="block h-auto w-full"
-                />
-              </button>
-              <p className="mt-2 text-xs text-ink-faint">{shot.caption}</p>
-            </li>
-          ))}
-        </ul>
-        <ScreenshotViewer shots={SCREENSHOTS} index={viewing} onIndexChange={setViewing} onClose={closeViewer} />
-      </section>
+      <ScreenshotGallery />
 
       <section aria-labelledby="features-heading" className="mt-14 border-t border-border pt-10">
         <h2 id="features-heading" className="section-label">
@@ -149,6 +105,56 @@ export function Home({ latestChanges, builtAt }: HomeProps) {
 
       <LatestChanges latestChanges={latestChanges} builtAt={builtAt} />
     </main>
+  );
+}
+
+function ScreenshotGallery() {
+  const [viewing, setViewing] = useState<number | null>(null);
+  const closeViewer = useCallback(() => setViewing(null), []);
+  const [hero, ...gallery] = SCREENSHOTS;
+
+  return (
+    <section aria-label="Screenshots" className="mt-12">
+      <button
+        type="button"
+        className="screenshot w-full"
+        aria-label={`View screenshot: ${hero.caption}`}
+        onClick={() => setViewing(0)}
+      >
+        <img
+          src={hero.src}
+          alt={hero.alt}
+          width={1600}
+          height={1000}
+          fetchPriority="high"
+          className="block h-auto w-full"
+        />
+      </button>
+      <ul className="mt-3 grid grid-cols-2 gap-3">
+        {gallery.map((shot, index) => (
+          <li key={shot.src}>
+            <button
+              type="button"
+              className="screenshot w-full"
+              aria-label={`View screenshot: ${shot.caption}`}
+              onClick={() => setViewing(index + 1)}
+            >
+              <img
+                src={shot.src}
+                alt={shot.alt}
+                width={1600}
+                height={1000}
+                loading="lazy"
+                decoding="async"
+                className="block h-auto w-full"
+              />
+            </button>
+            <p className="mt-2 text-xs text-ink-faint">{shot.caption}</p>
+          </li>
+        ))}
+      </ul>
+      <ScreenshotViewer shots={SCREENSHOTS} index={viewing} onIndexChange={setViewing} onClose={closeViewer} />
+    </section>
   );
 }
 
@@ -357,9 +363,12 @@ function FeedbackList() {
 function CopyEmailRow({ email }: { email: string }) {
   const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
   const resetTimer = useRef<number | null>(null);
+  const mounted = useRef(true);
 
   useEffect(() => {
+    mounted.current = true;
     return () => {
+      mounted.current = false;
       if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
     };
   }, []);
@@ -367,12 +376,17 @@ function CopyEmailRow({ email }: { email: string }) {
   async function handleCopy() {
     try {
       await navigator.clipboard.writeText(email);
+      if (!mounted.current) return;
       setStatus("copied");
     } catch {
+      if (!mounted.current) return;
       setStatus("failed");
     }
     if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
-    resetTimer.current = window.setTimeout(() => setStatus("idle"), 2_500);
+    resetTimer.current = window.setTimeout(() => {
+      resetTimer.current = null;
+      if (mounted.current) setStatus("idle");
+    }, 2_500);
   }
 
   return (

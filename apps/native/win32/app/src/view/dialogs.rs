@@ -81,9 +81,11 @@ fn link(ui: &mut Ui, text: &str, url: &str, font: dbm_ui::Font) {
     let r = ui.allocate(vec2(w, font.line_height()));
     let id = ui.make_id(("link", url));
     let resp = ui.interact(r, id, Sense::CLICK).on_hover_text(url);
-    let mut node = dbm_ui::a11y::Node::new(id.0, dbm_ui::a11y::Role::Link, text, r);
-    node.focusable = true;
-    ui.a11y(node);
+    ui.a11y_with(|| {
+        let mut node = dbm_ui::a11y::Node::new(id.0, dbm_ui::a11y::Role::Link, text, r);
+        node.focusable = true;
+        node
+    });
     let color = if resp.hovered || resp.has_focus {
         theme::TEXT_STRONG
     } else {
@@ -490,15 +492,17 @@ impl Workbench {
                 let id = Id::new(("engine", i));
                 let resp = ui.interact(r, id, Sense::CLICK);
                 let selected = form.engine == engine;
-                let mut node = dbm_ui::a11y::Node::new(
-                    id.0,
-                    dbm_ui::a11y::Role::Button,
-                    engine_label(engine),
-                    r,
-                );
-                node.focusable = true;
-                node.selected = Some(selected);
-                ui.a11y(node);
+                ui.a11y_with(|| {
+                    let mut node = dbm_ui::a11y::Node::new(
+                        id.0,
+                        dbm_ui::a11y::Role::Button,
+                        engine_label(engine),
+                        r,
+                    );
+                    node.focusable = true;
+                    node.selected = Some(selected);
+                    node
+                });
                 let mut p = ui.painter();
                 if selected {
                     p.rect_filled(r, 5.0, theme::CONTROL_ACTIVE);
@@ -595,9 +599,7 @@ impl Workbench {
             // The form opens with Name selected, ready to be typed over.
             if !std::mem::replace(&mut form.opened, true) {
                 let id = Id::new("profile-name");
-                let mut st = EditState::load(ui, id).unwrap_or_default();
-                st.select_all(form.name.len());
-                st.store(ui, id);
+                EditState::with_mut(ui, id, |st| st.select_all(form.name.len()));
                 ui.ctx.request_focus(id);
             }
             field_enter |= field(
@@ -617,18 +619,21 @@ impl Workbench {
                     let resp = ui
                         .interact(r, id, Sense::CLICK)
                         .on_hover_text(format!("Use connection color {color}"));
-                    let mut node = dbm_ui::a11y::Node::new(
-                        id.0,
-                        dbm_ui::a11y::Role::Button,
-                        format!("Connection color {color}"),
-                        r,
-                    );
-                    node.focusable = true;
-                    node.selected = Some(form.color.eq_ignore_ascii_case(color));
-                    ui.a11y(node);
+                    let selected = form.color.eq_ignore_ascii_case(color);
+                    ui.a11y_with(|| {
+                        let mut node = dbm_ui::a11y::Node::new(
+                            id.0,
+                            dbm_ui::a11y::Role::Button,
+                            format!("Connection color {color}"),
+                            r,
+                        );
+                        node.focusable = true;
+                        node.selected = Some(selected);
+                        node
+                    });
                     let mut p = ui.painter();
                     p.circle_filled(r.center(), 9.0, theme::parse_color(color));
-                    if form.color.eq_ignore_ascii_case(color) {
+                    if selected {
                         p.circle_stroke(r.center(), 11.0, Stroke::new(2.0, theme::TEXT_STRONG));
                     }
                     if resp.clicked {
@@ -641,14 +646,16 @@ impl Workbench {
                 let resp = ui
                     .interact(r, id, Sense::CLICK)
                     .on_hover_text("Choose a custom color");
-                let mut node = dbm_ui::a11y::Node::new(
-                    id.0,
-                    dbm_ui::a11y::Role::Button,
-                    "Choose a custom color",
-                    r,
-                );
-                node.focusable = true;
-                ui.a11y(node);
+                ui.a11y_with(|| {
+                    let mut node = dbm_ui::a11y::Node::new(
+                        id.0,
+                        dbm_ui::a11y::Role::Button,
+                        "Choose a custom color",
+                        r,
+                    );
+                    node.focusable = true;
+                    node
+                });
                 ui.painter().rect(
                     r,
                     5.0,

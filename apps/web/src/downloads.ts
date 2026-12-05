@@ -56,7 +56,7 @@ export function detectDownload({ userAgent, platform, maxTouchPoints = 0 }: Plat
 /** The phone beta that matches the visitor, or null on desktops and unknown systems. */
 export function detectMobile({ userAgent, platform, maxTouchPoints = 0 }: PlatformHints): MobileId | null {
   const hint = `${platform ?? ""} ${userAgent}`;
-  if (/iphone|ipad|ipod/i.test(hint) || (/mac/i.test(hint) && maxTouchPoints > 1)) return "ios";
   if (/android/i.test(hint)) return "android";
+  if (/iphone|ipad|ipod/i.test(hint) || (/mac/i.test(hint) && maxTouchPoints > 1)) return "ios";
   return null;
 }

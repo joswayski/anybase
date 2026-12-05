@@ -29,6 +29,7 @@ final class WorkspaceViewController: UIViewController, UITextViewDelegate {
     private var shownActive: String?, shownShowingTable = false, wide = false
     private var shownTabs: TabsSignature?
     private var shownTableBar: TableBarSignature?
+    private let explorerState = ExplorerState()
 
     init(model: AppModel) { self.model = model; super.init(nibName: nil, bundle: nil) }
     required init?(coder: NSCoder) { fatalError() }
@@ -112,7 +113,7 @@ final class WorkspaceViewController: UIViewController, UITextViewDelegate {
         wide = isWide; explorerButton.isHidden = isWide
         if isWide {
             if sidebar == nil {
-                let list = SourceListView(model: model, close: nil)
+                let list = SourceListView(model: model, state: explorerState, close: nil)
                 list.size(250, nil)
                 rootRow.insertArrangedSubview(list, at: 0)
                 sidebar = list
@@ -136,6 +137,7 @@ final class WorkspaceViewController: UIViewController, UITextViewDelegate {
     }
 
     private func render() {
+        explorerState.sync(profileID: model.active?.id, database: model.database)
         let colorHex = model.active?.color ?? "#4c9aff"
         let color = UIColor(hex: colorHex)
         let redis = model.active?.engine == .redis
@@ -196,7 +198,7 @@ final class WorkspaceViewController: UIViewController, UITextViewDelegate {
 
     private func showExplorer() {
         let sheet = UIViewController()
-        let list = SourceListView(model: model) { [weak sheet] in sheet?.dismiss(animated: true) }
+        let list = SourceListView(model: model, state: explorerState) { [weak sheet] in sheet?.dismiss(animated: true) }
         sheet.view.backgroundColor = Graphite.sidebar
         sheet.view.addSubview(list); list.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -209,10 +211,32 @@ final class WorkspaceViewController: UIViewController, UITextViewDelegate {
     }
 }
 
+/// Preserves expanded schema folders and filter text across Explorer sheet
+/// open/close and layout switches; resets when the active profile or database changes.
+@MainActor
+final class ExplorerState {
+    private struct Scope: Equatable {
+        let profileID: String?
+        let database: String
+    }
+    var expanded: Set<SchemaItem.ID> = []
+    var filter = ""
+    private var scope: Scope?
+
+    func sync(profileID: String?, database: String) {
+        let next = Scope(profileID: profileID, database: database)
+        guard scope != next else { return }
+        scope = next
+        expanded.removeAll()
+        filter = ""
+    }
+}
+
 /// Connections, the active connection's database, and its schema tree.
 @MainActor
 final class SourceListView: UIView {
     let model: AppModel
+    private let state: ExplorerState
     private let close: (() -> Void)?
     private var renderer: ModelRenderer?
     private let activeRow = vstack([]), otherRows = vstack([])
@@ -234,7 +258,10 @@ final class SourceListView: UIView {
         let activeColor: String?
         let activeEngine: Engine?
     }
-    private var expanded: Set<SchemaItem.ID> = []
+    private struct FilteredNode {
+        let item: SchemaItem
+        let children: [FilteredNode]
+    }
     private var needsRender = false
     private var shownProfiles: ProfilesSignature?
     private var shownDatabases: DatabasesSignature?
@@ -251,8 +278,8 @@ final class SourceListView: UIView {
         if window != nil && !isHidden && needsRender { render() }
     }
 
-    init(model: AppModel, close: (() -> Void)?) {
-        self.model = model; self.close = close
+    init(model: AppModel, state: ExplorerState, close: (() -> Void)?) {
+        self.model = model; self.state = state; self.close = close
         super.init(frame: .zero)
         backgroundColor = Graphite.sidebar
         var header: [UIView] = [symbol("cylinder", color: Graphite.accent), label("Anybase", size: 14, bold: true), spacer()]
@@ -267,7 +294,12 @@ final class SourceListView: UIView {
         databasePicker.size(nil, 36)
         refreshSchema = button(nil, image: "arrow.clockwise") { [weak self] in self?.model.loadSchema() }
         refreshSchema.accessibilityLabel = "Refresh schema"; refreshSchema.size(44, 44)
-        filter.addAction(UIAction { [weak self] _ in self?.renderTree() }, for: .editingChanged)
+        filter.text = state.filter
+        filter.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.state.filter = self.filter.text ?? ""
+            self.renderTree()
+        }, for: .editingChanged)
         filter.returnKeyType = .done
         filter.addAction(UIAction { [weak self] _ in self?.filter.resignFirstResponder() }, for: .editingDidEndOnExit)
         let divider = UIView(); divider.backgroundColor = Graphite.border; divider.size(nil, 0.5)
@@ -305,6 +337,8 @@ final class SourceListView: UIView {
             return
         }
         needsRender = false
+        state.sync(profileID: model.active?.id, database: model.database)
+        if filter.text != state.filter { filter.text = state.filter }
         let active = model.active
         let profilesKey = ProfilesSignature(profiles: model.profiles, activeID: active?.id)
         if profilesKey != shownProfiles {
@@ -351,11 +385,11 @@ final class SourceListView: UIView {
     }
 
     private func renderTree() {
-        let filterText = filter.text ?? ""
+        let filterText = state.filter
         let key = TreeSignature(
             schemaRevision: model.schemaRevision,
             filter: filterText,
-            expanded: expanded,
+            expanded: state.expanded,
             selectedSchema: model.selectedTable?.schema,
             selectedTable: model.selectedTable?.table,
             showingTable: model.showingTable,
@@ -365,48 +399,76 @@ final class SourceListView: UIView {
         guard key != shownTree else { return }
         shownTree = key
         tree.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        add(model.schema, depth: 0, filter: filterText)
-    }
-
-    private func matches(_ node: SchemaItem, filter: String) -> Bool {
-        if node.name.localizedCaseInsensitiveContains(filter) { return true }
-        return node.children?.contains(where: { matches($0, filter: filter) }) ?? false
-    }
-
-    private func add(_ items: [SchemaItem], depth: Int, filter: String) {
         let redis = model.active?.engine == .redis
         let color = UIColor(hex: model.active?.color ?? "#4c9aff")
-        for node in items where filter.isEmpty || matches(node, filter: filter) {
-            let indent = CGFloat(depth) * 14
-            let item: UIButton
-            if let schema = node.schema, let table = node.table {
-                item = button(node.name, image: redis ? "key" : "tablecells", size: 12.5) { [weak self] in
-                    self?.model.browse(schema: schema, table: table); self?.close?()
-                }
-                var config = item.configuration; config?.contentInsets = .init(top: 0, leading: 22 + indent, bottom: 0, trailing: 8); item.configuration = config
-                let selected = model.showingTable && model.selectedTable?.schema == schema && model.selectedTable?.table == table
-                item.backgroundColor = selected ? color.withAlphaComponent(0.18) : .clear
-            } else {
-                let open = expanded.contains(node.id)
-                item = button(node.name, image: "folder", size: 12.5) { [weak self] in
-                    guard let self else { return }
-                    if expanded.contains(node.id) { expanded.remove(node.id) } else { expanded.insert(node.id) }
-                    renderTree()
-                }
-                var config = item.configuration; config?.contentInsets = .init(top: 0, leading: 26 + indent, bottom: 0, trailing: 10); item.configuration = config
-                let chevron = symbol(open ? "chevron.down" : "chevron.right", size: 9, color: Graphite.faint)
-                item.addSubview(chevron); chevron.translatesAutoresizingMaskIntoConstraints = false
-                chevron.leadingAnchor.constraint(equalTo: item.leadingAnchor, constant: 10 + indent).isActive = true
-                chevron.centerYAnchor.constraint(equalTo: item.centerYAnchor).isActive = true
-                item.accessibilityValue = open ? "Expanded" : "Collapsed"
+        if filterText.isEmpty {
+            addUnfiltered(model.schema, depth: 0, redis: redis, color: color)
+        } else {
+            let filtered = Self.filterNodes(model.schema, query: filterText)
+            addFiltered(filtered, depth: 0, redis: redis, color: color)
+        }
+    }
+
+    private static func wrapUnfiltered(_ node: SchemaItem) -> FilteredNode {
+        FilteredNode(item: node, children: (node.children ?? []).map(wrapUnfiltered))
+    }
+
+    /// Single bottom-up O(N) pass that retains matching nodes and their ancestor branches.
+    private static func filterNodes(_ items: [SchemaItem], query: String) -> [FilteredNode] {
+        items.compactMap { node in
+            if node.name.localizedCaseInsensitiveContains(query) {
+                return FilteredNode(item: node, children: (node.children ?? []).map(wrapUnfiltered))
             }
-            item.contentHorizontalAlignment = .leading
-            item.accessibilityLabel = node.name; item.accessibilityIdentifier = "schema-item-\(node.name)"
-            item.isEnabled = !model.loading; item.size(nil, 36)
-            tree.addArrangedSubview(item)
-            if node.table == nil, expanded.contains(node.id) || !filter.isEmpty {
-                let childFilter = !filter.isEmpty && node.name.localizedCaseInsensitiveContains(filter) ? "" : filter
-                add(node.children ?? [], depth: depth + 1, filter: childFilter)
+            let matched = filterNodes(node.children ?? [], query: query)
+            guard !matched.isEmpty else { return nil }
+            return FilteredNode(item: node, children: matched)
+        }
+    }
+
+    private func appendRow(for node: SchemaItem, depth: Int, redis: Bool, color: UIColor) {
+        let indent = CGFloat(depth) * 14
+        let item: UIButton
+        if let schema = node.schema, let table = node.table {
+            item = button(node.name, image: redis ? "key" : "tablecells", size: 12.5) { [weak self] in
+                self?.model.browse(schema: schema, table: table); self?.close?()
+            }
+            var config = item.configuration; config?.contentInsets = .init(top: 0, leading: 22 + indent, bottom: 0, trailing: 8); item.configuration = config
+            let selected = model.showingTable && model.selectedTable?.schema == schema && model.selectedTable?.table == table
+            item.backgroundColor = selected ? color.withAlphaComponent(0.18) : .clear
+        } else {
+            let open = state.expanded.contains(node.id)
+            item = button(node.name, image: "folder", size: 12.5) { [weak self] in
+                guard let self else { return }
+                if self.state.expanded.contains(node.id) { self.state.expanded.remove(node.id) } else { self.state.expanded.insert(node.id) }
+                self.renderTree()
+            }
+            var config = item.configuration; config?.contentInsets = .init(top: 0, leading: 26 + indent, bottom: 0, trailing: 10); item.configuration = config
+            let chevron = symbol(open ? "chevron.down" : "chevron.right", size: 9, color: Graphite.faint)
+            item.addSubview(chevron); chevron.translatesAutoresizingMaskIntoConstraints = false
+            chevron.leadingAnchor.constraint(equalTo: item.leadingAnchor, constant: 10 + indent).isActive = true
+            chevron.centerYAnchor.constraint(equalTo: item.centerYAnchor).isActive = true
+            item.accessibilityValue = open ? "Expanded" : "Collapsed"
+        }
+        item.contentHorizontalAlignment = .leading
+        item.accessibilityLabel = node.name; item.accessibilityIdentifier = "schema-item-\(node.name)"
+        item.isEnabled = !model.loading; item.size(nil, 36)
+        tree.addArrangedSubview(item)
+    }
+
+    private func addUnfiltered(_ items: [SchemaItem], depth: Int, redis: Bool, color: UIColor) {
+        for node in items {
+            appendRow(for: node, depth: depth, redis: redis, color: color)
+            if node.table == nil, state.expanded.contains(node.id) {
+                addUnfiltered(node.children ?? [], depth: depth + 1, redis: redis, color: color)
+            }
+        }
+    }
+
+    private func addFiltered(_ nodes: [FilteredNode], depth: Int, redis: Bool, color: UIColor) {
+        for node in nodes {
+            appendRow(for: node.item, depth: depth, redis: redis, color: color)
+            if node.item.table == nil, !node.children.isEmpty {
+                addFiltered(node.children, depth: depth + 1, redis: redis, color: color)
             }
         }
     }
@@ -573,6 +635,12 @@ final class RowView: UIView {
             let cell = label(size: 12); cell.frame = CGRect(x: CGFloat(labels.count) * GridView.columnWidth + 8, y: 0, width: GridView.columnWidth - 16, height: GridView.rowHeight)
             addSubview(cell); labels.append(cell)
         }
+        // Trim excess hidden labels when a narrow result replaces a much wider one.
+        if labels.count > max(columns.count * 2, 16) {
+            while labels.count > columns.count {
+                labels.removeLast().removeFromSuperview()
+            }
+        }
         for (column, cell) in labels.enumerated() {
             cell.isHidden = column >= columns.count
             guard column < columns.count else {
@@ -588,11 +656,96 @@ final class RowView: UIView {
 }
 
 private func cellText(_ value: Any) -> String {
+    if value is NSNull { return "NULL" }
     let raw: String
     if let text = value as? String {
         raw = String(text.prefix(200))
+    } else if value is NSNumber {
+        raw = String(display(value).prefix(200))
+    } else if value is [Any] || value is [String: Any] {
+        var out = ""
+        out.reserveCapacity(204)
+        var remaining = 200
+        appendJSONPreview(value, into: &out, remaining: &remaining)
+        raw = out
     } else {
         raw = String(display(value).prefix(200))
     }
     return raw.contains("\n") ? raw.replacingOccurrences(of: "\n", with: " ") : raw
+}
+
+private func appendBounded(_ chunk: String, into out: inout String, remaining: inout Int) {
+    guard remaining > 0 else { return }
+    if chunk.count <= remaining {
+        out.append(chunk)
+        remaining -= chunk.count
+    } else {
+        out.append(contentsOf: chunk.prefix(remaining))
+        remaining = 0
+    }
+}
+
+private func appendJSONString(_ text: String, into out: inout String, remaining: inout Int) {
+    appendBounded("\"", into: &out, remaining: &remaining)
+    for scalar in text.unicodeScalars {
+        guard remaining > 0 else { return }
+        switch scalar {
+        case "\"": appendBounded("\\\"", into: &out, remaining: &remaining)
+        case "\\": appendBounded("\\\\", into: &out, remaining: &remaining)
+        case "\n": appendBounded("\\n", into: &out, remaining: &remaining)
+        case "\r": appendBounded("\\r", into: &out, remaining: &remaining)
+        case "\t": appendBounded("\\t", into: &out, remaining: &remaining)
+        default:
+            if scalar.value < 0x20 {
+                appendBounded(String(format: "\\u%04x", scalar.value), into: &out, remaining: &remaining)
+            } else {
+                out.unicodeScalars.append(scalar)
+                remaining -= 1
+            }
+        }
+    }
+    appendBounded("\"", into: &out, remaining: &remaining)
+}
+
+private func appendJSONPreview(_ value: Any, into out: inout String, remaining: inout Int) {
+    guard remaining > 0 else { return }
+    if value is NSNull {
+        appendBounded("null", into: &out, remaining: &remaining)
+    } else if let text = value as? String {
+        appendJSONString(text, into: &out, remaining: &remaining)
+    } else if let number = value as? NSNumber {
+        appendBounded(display(number), into: &out, remaining: &remaining)
+    } else if let array = value as? [Any] {
+        appendBounded("[", into: &out, remaining: &remaining)
+        for (index, item) in array.enumerated() {
+            guard remaining > 0 else { return }
+            if index > 0 { appendBounded(",", into: &out, remaining: &remaining) }
+            appendJSONPreview(item, into: &out, remaining: &remaining)
+        }
+        appendBounded("]", into: &out, remaining: &remaining)
+    } else if let dict = value as? [String: Any] {
+        appendBounded("{", into: &out, remaining: &remaining)
+        if dict.count <= 128 {
+            for (index, key) in dict.keys.sorted().enumerated() {
+                guard remaining > 0 else { return }
+                if index > 0 { appendBounded(",", into: &out, remaining: &remaining) }
+                appendJSONString(key, into: &out, remaining: &remaining)
+                appendBounded(":", into: &out, remaining: &remaining)
+                appendJSONPreview(dict[key] ?? NSNull(), into: &out, remaining: &remaining)
+            }
+        } else {
+            var first = true
+            for (key, item) in dict {
+                guard remaining > 0 else { return }
+                if !first { appendBounded(",", into: &out, remaining: &remaining) }
+                first = false
+                appendJSONString(key, into: &out, remaining: &remaining)
+                appendBounded(":", into: &out, remaining: &remaining)
+                appendJSONPreview(item, into: &out, remaining: &remaining)
+            }
+        }
+        appendBounded("}", into: &out, remaining: &remaining)
+    } else {
+        appendBounded(String(describing: value), into: &out, remaining: &remaining)
+    }
 }
