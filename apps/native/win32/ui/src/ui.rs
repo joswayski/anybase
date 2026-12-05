@@ -228,6 +228,11 @@ impl<'a> Ui<'a> {
         self.enabled &= enabled;
     }
 
+    /// Sets the enabled state outright and returns the previous one.
+    pub fn replace_enabled(&mut self, enabled: bool) -> bool {
+        std::mem::replace(&mut self.enabled, enabled)
+    }
+
     pub fn set_opacity(&mut self, opacity: f32) {
         self.opacity *= opacity;
     }

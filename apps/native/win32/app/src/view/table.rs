@@ -394,19 +394,24 @@ fn toolbar(
             Action::Error(PENDING_EXPORT_ERROR)
         });
     }
-    let copyable = state.copyable_rows();
+    let copyable_count = state.page.as_ref().map_or(0, |page| {
+        page.rows
+            .len()
+            .saturating_sub(state.pending.values().filter(|p| p.deleted).count())
+    });
     if icon_button_enabled(
         &mut row,
-        has_page,
+        has_page && copyable_count > 0,
         Icon::Copy,
         Some(&format!(
             "Copy visible ({})",
-            theme::count(copyable.len() as u64)
+            theme::count(copyable_count as u64)
         )),
         "Copies only the current preview page",
     )
     .clicked
     {
+        let copyable = state.copyable_rows();
         let label = rows_label(copyable.len(), "visible");
         actions.push(Action::Copy(state.csv(copyable.into_iter()), label));
     }
@@ -1385,12 +1390,13 @@ fn data_grid(
             }
         })
         .collect();
+    let mut total = 0.0_f32;
     let lefts: Vec<f32> = widths
         .iter()
-        .scan(0.0, |x, w| {
-            let l = *x;
-            *x += w;
-            Some(l)
+        .map(|w| {
+            let l = total;
+            total += w;
+            l
         })
         .collect();
     let modifiers = ui.ctx.modifiers();
@@ -1489,7 +1495,9 @@ fn data_grid(
                     && let Some(px) = ui.ctx.pointer()
                 {
                     let x = px.x - rect.left();
-                    if let Some(column) = lefts.iter().rposition(|l| *l <= x)
+                    if x >= 0.0
+                        && x < total
+                        && let Some(column) = lefts.iter().rposition(|l| *l <= x)
                         && editable_column(cx, page, column)
                         && !deleted
                     {

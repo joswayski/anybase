@@ -126,7 +126,7 @@ impl Tree {
         self.by_id.get(&id).and_then(|&index| self.nodes.get(index))
     }
 
-    pub fn children(&self, id: Option<u64>) -> impl Iterator<Item = &Node> {
+    pub fn children(&self, id: Option<u64>) -> impl DoubleEndedIterator<Item = &Node> {
         let indices = self.children_of.get(&id).map(Vec::as_slice).unwrap_or(&[]);
         indices.iter().filter_map(|&index| self.nodes.get(index))
     }
@@ -136,7 +136,7 @@ impl Tree {
         let mut parent = None;
         let mut best = None;
         loop {
-            let next = self.children(parent).filter(|n| n.rect.contains(p)).last();
+            let next = self.children(parent).rfind(|n| n.rect.contains(p));
             match next {
                 Some(n) => {
                     best = Some(n);

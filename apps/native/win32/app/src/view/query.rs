@@ -858,6 +858,7 @@ impl Workbench {
         let bar = c.allocate_row(28.0).inset(14.0, 0.0, 14.0, 0.0);
         let (copy, export) = {
             let mut row = c.child(bar, Dir::Right);
+            let was_enabled = row.is_enabled();
             row.set_enabled(enabled);
             let copy = icon_button(&mut row, Icon::Copy, Some(&format!("Copy results ({})", theme::count(rows))), "Copy the displayed query results to the clipboard as CSV, including column headers").clicked;
             let saving = if self.exporting(tab_id) {
@@ -872,7 +873,7 @@ impl Workbench {
                 "Save the displayed query results to a CSV file",
             )
             .clicked;
-            row.set_enabled(true);
+            row.replace_enabled(was_enabled);
             if truncated {
                 row.label(
                     &format!("Showing first {} rows.", theme::count(rows)),

@@ -65,6 +65,7 @@ pub struct TableView {
     /// Puts the sort and limit controls beside the Filters header when
     /// both fit, below it otherwise.
     reflow_filters: Rc<dyn Fn()>,
+    last_reflow_key: Cell<(i32, bool, bool, bool)>,
     filter_rows: gtk::Box,
     filter_signature: RefCell<String>,
     /// Set by Add filter: the row it adds takes the keyboard.
@@ -92,6 +93,7 @@ pub struct TableView {
     parked: Parked,
     cells: Cells<TableCell>,
     style_key: RefCell<String>,
+    has_pending: Cell<bool>,
     refreshing: gtk::Box,
     // inspector
     inspector: gtk::Box,
@@ -118,6 +120,7 @@ pub struct TableView {
     preview_key: Cell<Option<(usize, u64)>>,
     preview_hover: Cell<bool>,
     preview_close: RefCell<Option<glib::SourceId>>,
+    context_popover: RefCell<Option<gtk::Popover>>,
 }
 
 impl TableView {
@@ -418,6 +421,7 @@ impl TableView {
             inspector_toggle,
             filters,
             reflow_filters,
+            last_reflow_key: Cell::new((0, false, false, false)),
             filter_rows,
             filter_signature: RefCell::new("unset".into()),
             focus_new_filter: Cell::new(false),
@@ -442,6 +446,7 @@ impl TableView {
             parked: Parked::default(),
             cells: Rc::default(),
             style_key: RefCell::new(String::new()),
+            has_pending: Cell::new(false),
             refreshing: dim,
             inspector,
             inspector_body,
@@ -465,6 +470,7 @@ impl TableView {
             preview_key: Cell::new(None),
             preview_hover: Cell::new(false),
             preview_close: RefCell::new(None),
+            context_popover: RefCell::new(None),
         });
         table.connect(&add_filter, &apply, &retry);
         table
@@ -484,6 +490,9 @@ impl TableView {
             source.remove();
         }
         self.preview.unparent();
+        if let Some(popover) = self.context_popover.borrow_mut().take() {
+            popover.unparent();
+        }
     }
 
     fn connect(
@@ -744,6 +753,14 @@ impl TableView {
             }
         });
         self.preview.add_controller(motion);
+        let weak = Rc::downgrade(self);
+        self.preview.connect_closed(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.cancel_preview_close();
+                view.preview_hover.set(false);
+                view.preview_row.set(None);
+            }
+        });
     }
 
     /// "Copy selected as CSV" and staging deletion, for the N selected menu
@@ -848,6 +865,7 @@ impl TableView {
                 });
             });
         let Some(page) = table.page.clone() else {
+            self.has_pending.set(false);
             self.pending_bar.set_visible(false);
             if table.loading {
                 self.refresh_first_load(table);
@@ -860,11 +878,12 @@ impl TableView {
             }
             return;
         };
+        self.has_pending.set(!table.pending.is_empty());
         self.filters.set_sensitive(true);
         self.filters.set_visible(true);
         self.status.set_visible(true);
         self.refresh_filters(table, &page);
-        (self.reflow_filters)();
+        self.maybe_reflow_filters();
         self.refresh_grid(app, table, &page, read_only);
         let interactive = !table.loading && !saving;
         self.view.set_sensitive(interactive);
@@ -880,6 +899,18 @@ impl TableView {
         self.refresh_pending(table, read_only, saving);
         self.refresh_status(table, &page);
         self.refresh_preview(table, &page);
+    }
+
+    fn maybe_reflow_filters(&self) {
+        let key = (
+            self.filters.width(),
+            self.direction_group.is_visible(),
+            self.clear.is_visible(),
+            self.reset_columns.is_visible(),
+        );
+        if self.last_reflow_key.replace(key) != key {
+            (self.reflow_filters)();
+        }
     }
 
     /// Until the first page arrives, shows the filters, inspector and status
@@ -925,7 +956,7 @@ impl TableView {
         self.filters.set_sensitive(false);
         self.filters.set_visible(true);
         self.refresh_filters(&placeholder, &PAGE);
-        (self.reflow_filters)();
+        self.maybe_reflow_filters();
         self.inspector.set_visible(table.inspector_open);
         if table.inspector_open {
             self.refresh_inspector(&placeholder, &PAGE, true, false);
@@ -1132,17 +1163,21 @@ impl TableView {
                     },
                 ));
                 let handle = self.app.clone();
+                let clear = self.clear.downgrade();
                 value.connect_changed(move |entry| {
                     let text = entry.text().to_string();
+                    let mut has_filters = false;
                     handle.quiet(|state| {
-                        if let Some(f) = state
-                            .tables
-                            .get_mut(&tab)
-                            .and_then(|t| t.filters.get_mut(index))
-                        {
-                            f.value = text;
+                        if let Some(table) = state.tables.get_mut(&tab) {
+                            if let Some(f) = table.filters.get_mut(index) {
+                                f.value = text;
+                            }
+                            has_filters = table.has_filters();
                         }
                     });
+                    if let Some(clear) = clear.upgrade() {
+                        clear.set_visible(has_filters);
+                    }
                 });
                 let handle = self.app.clone();
                 value.connect_activate(move |_| handle.update(|state| apply_filters(state, tab)));
@@ -1320,7 +1355,7 @@ impl TableView {
             self.view.sort_by_column(None, gtk::SortType::Ascending);
         }
         // Selection.
-        if selected_rows(&self.selection) != table.selected {
+        if !selection_matches(&self.selection, &table.selected) {
             let chosen = gtk::Bitset::new_empty();
             for row in &table.selected {
                 chosen.add(*row as u32);
@@ -1424,7 +1459,21 @@ impl TableView {
                             style_cell(&cell, table, is_numeric);
                         }
                     }
-                    Err(_) => handle.queue_render(),
+                    Err(_) => {
+                        let handle = handle.clone();
+                        let cell = cell.clone();
+                        glib::idle_add_local_once(move || {
+                            if cell.pos.get() != Some((row, index)) {
+                                return;
+                            }
+                            if let Ok(state) = handle.state.try_borrow()
+                                && let Some(table) = state.tables.get(&tab)
+                                && table.page.is_some()
+                            {
+                                style_cell(&cell, table, is_numeric);
+                            }
+                        });
+                    }
                 }
             });
             let cells = self.cells.clone();
@@ -1614,7 +1663,7 @@ impl TableView {
         cell
     }
 
-    fn context_menu(&self, app: &App, row: usize, cell: &gtk::Box) {
+    fn context_menu(self: &Rc<Self>, app: &App, row: usize, cell: &gtk::Box) {
         let tab = self.tab_id;
         app.update(|state| {
             if let Some(table) = state.tables.get_mut(&tab)
@@ -1624,6 +1673,9 @@ impl TableView {
                 table.version += 1;
             }
         });
+        if let Some(previous) = self.context_popover.borrow_mut().take() {
+            previous.unparent();
+        }
         let popover = ui::menu(self.selection_items(app, false), 200);
         popover.set_parent(&self.view);
         if let Some(bounds) = cell.compute_bounds(&self.view) {
@@ -1634,10 +1686,18 @@ impl TableView {
                 1,
             )));
         }
-        popover.connect_closed(|popover| {
+        let weak = Rc::downgrade(self);
+        popover.connect_closed(move |popover| {
+            if let Some(view) = weak.upgrade() {
+                let mut slot = view.context_popover.borrow_mut();
+                if slot.as_ref() == Some(popover) {
+                    slot.take();
+                }
+            }
             let popover = popover.clone();
             glib::idle_add_local_once(move || popover.unparent());
         });
+        *self.context_popover.borrow_mut() = Some(popover.clone());
         popover.popup();
     }
 
@@ -1682,7 +1742,8 @@ impl TableView {
                 .iter()
                 .filter_map(|key| {
                     let i = page.metadata.columns.iter().position(|c| &c.name == key)?;
-                    Some(format!("{key} = {}", display_value(&page.rows[index][i])))
+                    let cell = page.rows.get(index)?.get(i)?;
+                    Some(format!("{key} = {}", display_value(cell)))
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -1742,7 +1803,11 @@ impl TableView {
             let field = ui::vbox(5);
             field.add_css_class("inspector-field");
             let is_key = page.metadata.primary_key.contains(&column.name);
-            let original = &page.rows[index][column_index];
+            let original = page
+                .rows
+                .get(index)
+                .and_then(|row| row.get(column_index))
+                .unwrap_or(&Value::Null);
             let current = values.get(column_index).unwrap_or(&Value::Null);
             let changed = !deleted && current != original;
             let line = ui::hbox(6);
@@ -1876,7 +1941,12 @@ impl TableView {
         };
         for (column, entry) in self.inspector_entries.borrow().iter() {
             let current = values.get(*column).unwrap_or(&Value::Null);
-            let changed = current != &page.rows[index][*column];
+            let original = page
+                .rows
+                .get(index)
+                .and_then(|row| row.get(*column))
+                .unwrap_or(&Value::Null);
+            let changed = current != original;
             if !entry.has_focus() {
                 let text = editable_text(current);
                 if entry.text() != text {
@@ -1976,6 +2046,12 @@ impl TableView {
     // ---- staged-row preview card ---------------------------------------
 
     fn hover_row(&self, row: usize, cell: &gtk::Box) {
+        if !self.has_pending.get() {
+            if self.preview_row.get().is_some() {
+                self.schedule_preview_close();
+            }
+            return;
+        }
         let staged = self
             .app
             .state
@@ -2126,13 +2202,15 @@ impl TableView {
                 ));
             } else {
                 for (index, column) in page.metadata.columns.iter().enumerate() {
-                    if pending.changes[index] == pending.original[index] {
+                    let original = pending.original.get(index).unwrap_or(&Value::Null);
+                    let current = pending.changes.get(index).unwrap_or(&Value::Null);
+                    if current == original {
                         continue;
                     }
                     content.append(&change_diff(
                         &column.name,
-                        &display_value(&pending.original[index]),
-                        &display_value(&pending.changes[index]),
+                        &display_value(original),
+                        &display_value(current),
                     ));
                 }
             }
@@ -2334,7 +2412,7 @@ fn style_cell(cell: &TableCell, table: &TableState, numeric: bool) {
     let text = if raw.contains('\n') {
         std::borrow::Cow::Owned(raw.replace('\n', " "))
     } else {
-        std::borrow::Cow::Borrowed(raw.as_str())
+        raw
     };
     if cell.label.text() != text.as_ref() {
         cell.label.set_text(&text);
@@ -2353,7 +2431,7 @@ fn style_cell(cell: &TableCell, table: &TableState, numeric: bool) {
     // Long values show in full on hover (computed lazily in query-tooltip),
     // unless the row is staged (its preview card shows instead).
     cell.long_text
-        .set(pending.is_none() && text.chars().count() > 24);
+        .set(pending.is_none() && text.chars().nth(24).is_some());
 }
 
 fn selected_rows(model: &gtk::MultiSelection) -> BTreeSet<usize> {
@@ -2361,6 +2439,17 @@ fn selected_rows(model: &gtk::MultiSelection) -> BTreeSet<usize> {
     (0..bitset.size())
         .map(|i| bitset.nth(i as u32) as usize)
         .collect()
+}
+
+fn selection_matches(model: &gtk::MultiSelection, expected: &BTreeSet<usize>) -> bool {
+    let bitset = model.selection();
+    if bitset.size() as usize != expected.len() {
+        return false;
+    }
+    expected
+        .iter()
+        .enumerate()
+        .all(|(i, &row)| bitset.nth(i as u32) as usize == row)
 }
 
 fn apply_filters(state: &mut State, tab: u64) {

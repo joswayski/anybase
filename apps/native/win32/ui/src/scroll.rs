@@ -309,12 +309,14 @@ impl ScrollArea {
                     r.drag_delta.x
                 };
                 let next = (offset + d * max_offset / travel).clamp(0.0, max_offset);
-                if vertical {
-                    state.offset.y = next;
-                } else {
-                    state.offset.x = next;
+                if (next - offset).abs() > f32::EPSILON {
+                    if vertical {
+                        state.offset.y = next;
+                    } else {
+                        state.offset.x = next;
+                    }
+                    ui.ctx.request_rerun();
                 }
-                ui.ctx.request_repaint();
             }
             if r.hovered || r.dragged {
                 ui.ctx.set_cursor(CursorIcon::Default);

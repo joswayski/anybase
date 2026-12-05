@@ -76,16 +76,15 @@ fn control_type(role: Role) -> UIA_CONTROLTYPE_ID {
     }
 }
 
-fn children(tree: &Tree, id: u64) -> Vec<u64> {
-    let parent = (id != ROOT).then_some(id);
-    tree.children(parent).map(|n| n.id).collect()
-}
-
 fn parent_of(tree: &Tree, id: u64) -> Option<u64> {
     if id == ROOT {
         return None;
     }
     Some(tree.get(id)?.parent.unwrap_or(ROOT))
+}
+
+fn child_parent(id: u64) -> Option<u64> {
+    (id != ROOT).then_some(id)
 }
 
 fn act(action: A11yAction) -> Result<()> {
@@ -184,17 +183,28 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
             let tree = &s.tree;
             match direction {
                 NavigateDirection_Parent => parent_of(tree, id),
-                NavigateDirection_FirstChild => children(tree, id).first().copied(),
-                NavigateDirection_LastChild => children(tree, id).last().copied(),
-                NavigateDirection_NextSibling | NavigateDirection_PreviousSibling => {
+                NavigateDirection_FirstChild => {
+                    tree.children(child_parent(id)).next().map(|n| n.id)
+                }
+                NavigateDirection_LastChild => {
+                    tree.children(child_parent(id)).next_back().map(|n| n.id)
+                }
+                NavigateDirection_NextSibling => {
                     let p = parent_of(tree, id)?;
-                    let sibs = children(tree, p);
-                    let i = sibs.iter().position(|x| *x == id)?;
-                    if direction == NavigateDirection_NextSibling {
-                        sibs.get(i + 1).copied()
-                    } else {
-                        i.checked_sub(1).map(|j| sibs[j])
+                    let mut sibs = tree.children(child_parent(p));
+                    sibs.find(|n| n.id == id)?;
+                    sibs.next().map(|n| n.id)
+                }
+                NavigateDirection_PreviousSibling => {
+                    let p = parent_of(tree, id)?;
+                    let mut prev = None;
+                    for n in tree.children(child_parent(p)) {
+                        if n.id == id {
+                            return prev;
+                        }
+                        prev = Some(n.id);
                     }
+                    None
                 }
                 _ => None,
             }

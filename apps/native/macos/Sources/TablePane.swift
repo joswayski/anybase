@@ -565,17 +565,17 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
     }
 
     private func toggleColumn(_ column: Int) {
+        endEditingOverlay()
         if state.collapsedColumns.contains(column) { state.collapsedColumns.remove(column) } else { state.collapsedColumns.insert(column) }
         reloadGridColumns()
         reloadFilters()
-        if editor == nil {
-            loadedRevision = (ObjectIdentifier(state), state.dataRevision)
-            grid.reloadData()
-        }
+        loadedRevision = (ObjectIdentifier(state), state.dataRevision)
+        grid.reloadData()
     }
 
     private func resetColumns() {
         guard let page = state.page else { return }
+        endEditingOverlay()
         state.collapsedColumns.removeAll()
         state.columnsResized = false
         reloadGridColumns()
@@ -585,10 +585,8 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         }
         adjustingColumns = false
         reloadFilters()
-        if editor == nil {
-            loadedRevision = (ObjectIdentifier(state), state.dataRevision)
-            grid.reloadData()
-        }
+        loadedRevision = (ObjectIdentifier(state), state.dataRevision)
+        grid.reloadData()
     }
 
     func tableViewColumnDidResize(_ notification: Notification) {

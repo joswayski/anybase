@@ -128,13 +128,7 @@ impl LocalStore {
         let id = input.id.unwrap_or_else(Uuid::new_v4);
         let id_str = id.to_string();
         let now = Utc::now();
-        let connection = self.lock();
-        let created_at = connection
-            .prepare_cached("SELECT created_at FROM profiles WHERE id = ?1")?
-            .query_row([&id_str], |row| parse_datetime(row.get::<_, String>(0)?))
-            .optional()?
-            .unwrap_or(now);
-        let profile = ConnectionProfile {
+        let mut profile = ConnectionProfile {
             id,
             name: input.name.trim().to_owned(),
             color: input.color.clone(),
@@ -148,7 +142,7 @@ impl LocalStore {
             ssh: input.ssh.clone(),
             read_only: input.read_only,
             open_on_startup: input.open_on_startup,
-            created_at,
+            created_at: now,
             updated_at: now,
         };
         profile.validate()?;
@@ -159,6 +153,7 @@ impl LocalStore {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|error| AppError::Storage(error.to_string()))?;
+        let connection = self.lock();
         let mut statement = connection.prepare_cached(
             "INSERT INTO profiles (
                 id, name, color, engine, host, port, username, default_database, tls_mode,
@@ -177,25 +172,30 @@ impl LocalStore {
                 ssh_json = excluded.ssh_json,
                 read_only = excluded.read_only,
                 open_on_startup = excluded.open_on_startup,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at
+             RETURNING created_at",
         )?;
-        statement.execute(params![
-            id_str,
-            profile.name,
-            profile.color,
-            engine_to_string(&profile.engine),
-            profile.host,
-            i64::from(profile.port),
-            profile.username,
-            profile.default_database,
-            tls_mode_to_string(&profile.tls_mode),
-            profile.ca_cert_path,
-            ssh_json,
-            i64::from(u8::from(profile.read_only)),
-            profile.created_at.to_rfc3339(),
-            profile.updated_at.to_rfc3339(),
-            profile.open_on_startup,
-        ])?;
+        let now_str = now.to_rfc3339();
+        profile.created_at = statement.query_row(
+            params![
+                id_str,
+                profile.name,
+                profile.color,
+                engine_to_string(&profile.engine),
+                profile.host,
+                i64::from(profile.port),
+                profile.username,
+                profile.default_database,
+                tls_mode_to_string(&profile.tls_mode),
+                profile.ca_cert_path,
+                ssh_json,
+                i64::from(u8::from(profile.read_only)),
+                now_str,
+                now_str,
+                profile.open_on_startup,
+            ],
+            |row| parse_datetime(row.get::<_, String>(0)?),
+        )?;
         Ok(profile)
     }
 

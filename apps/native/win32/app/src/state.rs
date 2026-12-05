@@ -941,7 +941,10 @@ impl Workbench {
             return;
         };
         let key = (profile, database.clone());
-        if !self.histories.contains_key(&key) && !self.metas().any(|m| m.label == "Loading history")
+        if !self.histories.contains_key(&key)
+            && !self
+                .metas()
+                .any(|m| m.profile == Some(profile) && m.label == "Loading history")
         {
             self.histories.insert(key, Vec::new());
             self.send(
@@ -1196,6 +1199,16 @@ impl Workbench {
             .collect();
         for tab in &removed {
             self.tables.remove(tab);
+            self.choosing_export.remove(tab);
+            self.restoring_pages.remove(tab);
+            self.restoring_edits.remove(tab);
+            self.saving_results.remove(tab);
+            if self.confirm_export == Some(*tab) {
+                self.confirm_export = None;
+            }
+            if self.renaming.as_ref().is_some_and(|(id, _)| id == tab) {
+                self.renaming = None;
+            }
         }
         self.tabs.retain(|t| !removed.contains(&t.id));
         // Their loads would run against the new database and report an error
@@ -1211,6 +1224,12 @@ impl Workbench {
             if tab.embedded.take().is_some() {
                 self.tables.remove(&tab.id);
                 self.query_results.remove(&tab.id);
+                self.choosing_export.remove(&tab.id);
+                self.restoring_pages.remove(&tab.id);
+                self.restoring_edits.remove(&tab.id);
+                if self.confirm_export == Some(tab.id) {
+                    self.confirm_export = None;
+                }
             }
         }
         if self.active_tab.is_some_and(|id| removed.contains(&id)) {
@@ -1252,6 +1271,19 @@ impl Workbench {
             self.history_widths.remove(&tab);
             self.restoring_pages.remove(&tab);
             self.restoring_edits.remove(&tab);
+            self.saving_results.remove(&tab);
+            if self.renaming.as_ref().is_some_and(|(tid, _)| *tid == tab) {
+                self.renaming = None;
+            }
+            if self.completion.as_ref().is_some_and(|c| c.tab == tab) {
+                self.completion = None;
+            }
+            if self.confirm_export == Some(tab) {
+                self.confirm_export = None;
+            }
+            if self.confirm_query.as_ref().is_some_and(|c| c.tab == tab) {
+                self.confirm_query = None;
+            }
         }
         self.workspaces.remove(&id);
         self.schemas.remove(&id);
@@ -1775,8 +1807,9 @@ impl Workbench {
     pub fn close_blocker(&self) -> Option<&'static str> {
         let dirty = self.tabs.iter().any(|tab| self.tab_dirty(tab.id));
         // Reads can be abandoned; a save or export stopped halfway can't.
-        let writing =
-            self.busy(RequestKind::Mutation, None) || self.busy(RequestKind::Export, None);
+        let writing = self.busy(RequestKind::Mutation, None)
+            || self.busy(RequestKind::Export, None)
+            || !self.saving_results.is_empty();
         if dirty {
             Some("Save or discard staged changes before closing Anybase.")
         } else if writing {

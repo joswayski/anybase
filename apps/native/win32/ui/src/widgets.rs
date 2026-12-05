@@ -133,12 +133,14 @@ impl<'a> ActionButton<'a> {
     pub fn show_in(self, ui: &mut Ui, rect: Rect) -> Response {
         let enabled = self.enabled && ui.is_enabled();
         let id = self.id.unwrap_or_else(|| ui.make_id(("button", self.text)));
-        let mut node = Node::new(id.0, Role::Button, self.text, rect);
-        node.focusable = true;
-        node.enabled = enabled;
-        node.shortcut = self.shortcut.map(str::to_owned);
         let r = ui.interact_enabled(rect, id, Sense::CLICK, enabled);
-        ui.a11y(node);
+        ui.a11y_with(|| {
+            let mut node = Node::new(id.0, Role::Button, self.text, rect);
+            node.focusable = true;
+            node.enabled = enabled;
+            node.shortcut = self.shortcut.map(str::to_owned);
+            node
+        });
         let hovered = r.hovered && enabled;
         let pressed = r.is_pointer_down && enabled;
         let (fill, stroke, color) = match self.kind {
@@ -284,10 +286,12 @@ pub fn icon_button_in(
     let name = label.unwrap_or(tooltip);
     let id = ui.make_id(("icon-button", tooltip, icon as u8));
     let r = ui.interact_enabled(rect, id, Sense::CLICK, enabled);
-    let mut node = Node::new(id.0, Role::Button, name, rect);
-    node.focusable = true;
-    node.enabled = enabled;
-    ui.a11y(node);
+    ui.a11y_with(|| {
+        let mut node = Node::new(id.0, Role::Button, name, rect);
+        node.focusable = true;
+        node.enabled = enabled;
+        node
+    });
     let r = r.on_any_hover_text(tooltip);
     let hovered = r.hovered && enabled;
     let pad = if label.is_some() { 9.0 } else { 7.0 };
@@ -344,9 +348,11 @@ pub fn text_button(
     let r = ui
         .interact(rect, id, Sense::CLICK)
         .on_any_hover_text(tooltip);
-    let mut node = Node::new(id.0, Role::Button, label, rect);
-    node.focusable = true;
-    ui.a11y(node);
+    ui.a11y_with(|| {
+        let mut node = Node::new(id.0, Role::Button, label, rect);
+        node.focusable = true;
+        node
+    });
     let mut p = ui.painter();
     if r.hovered && enabled {
         p.rect_filled(rect, 5.0, ACCENT_SOFT);
@@ -376,9 +382,11 @@ pub fn menu_trigger(ui: &mut Ui, label: &str, tooltip: &str) -> Response {
     let rect = ui.allocate(vec2(18.0 + tw + 17.0, 28.0));
     let id = ui.make_id(("menu-trigger", tooltip));
     let r = ui.interact(rect, id, Sense::CLICK).on_hover_text(tooltip);
-    let mut node = Node::new(id.0, Role::MenuButton, label, rect);
-    node.focusable = true;
-    ui.a11y(node);
+    ui.a11y_with(|| {
+        let mut node = Node::new(id.0, Role::MenuButton, label, rect);
+        node.focusable = true;
+        node
+    });
     let mut p = ui.painter();
     if r.hovered {
         p.rect_filled(rect, 6.0, Color32::from_white_alpha(15));
@@ -399,10 +407,12 @@ pub fn toggle(ui: &mut Ui, icon: Icon, on: bool, tooltip: &str) -> Response {
     let rect = ui.allocate(vec2(30.0, 28.0));
     let id = ui.make_id(("toggle", tooltip));
     let r = ui.interact(rect, id, Sense::CLICK).on_hover_text(tooltip);
-    let mut node = Node::new(id.0, Role::Button, tooltip, rect);
-    node.focusable = true;
-    node.toggled = Some(on);
-    ui.a11y(node);
+    ui.a11y_with(|| {
+        let mut node = Node::new(id.0, Role::Button, tooltip, rect);
+        node.focusable = true;
+        node.toggled = Some(on);
+        node
+    });
     let (fill, color) = if on {
         (ACCENT_SOFT, ACCENT_TEXT)
     } else if r.hovered {
@@ -440,7 +450,7 @@ pub fn chip_in(ui: &mut Ui, rect: Rect, text: &str, color: Color32) -> Response 
     let font = theme::ui(11.0);
     let id = ui.make_id(("chip", text));
     let r = ui.interact(rect, id, Sense::HOVER);
-    ui.a11y(Node::new(id.0, Role::Text, text, rect));
+    ui.a11y_with(|| Node::new(id.0, Role::Text, text, rect));
     let w = ui.ctx.fonts.width(text, font);
     let mut p = ui.painter();
     p.rect_filled(rect, 5.0, color.gamma_multiply(0.14));
@@ -465,10 +475,13 @@ pub fn checkbox(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
         *value = !*value;
         r.changed = true;
     }
-    let mut node = Node::new(id.0, Role::CheckBox, label, rect);
-    node.focusable = true;
-    node.toggled = Some(*value);
-    ui.a11y(node);
+    let checked = *value;
+    ui.a11y_with(|| {
+        let mut node = Node::new(id.0, Role::CheckBox, label, rect);
+        node.focusable = true;
+        node.toggled = Some(checked);
+        node
+    });
     let enabled = ui.is_enabled();
     let alpha = if enabled { 1.0 } else { 0.45 };
     let bx = Rect::from_center_size(pos2(rect.left() + 9.0, rect.center().y), Vec2::splat(16.0));
@@ -610,10 +623,12 @@ pub fn menu_item_enabled(ui: &mut Ui, label: &str, danger: bool, enabled: bool) 
     let rect = ui.allocate_row(28.0);
     let id = ui.make_id(("menu-item", label));
     let r = ui.interact_enabled(rect, id, Sense::CLICK, enabled);
-    let mut node = Node::new(id.0, Role::MenuItem, label, rect);
-    node.focusable = true;
-    node.enabled = enabled;
-    ui.a11y(node);
+    ui.a11y_with(|| {
+        let mut node = Node::new(id.0, Role::MenuItem, label, rect);
+        node.focusable = true;
+        node.enabled = enabled;
+        node
+    });
     let hovered = r.hovered && enabled || r.has_focus;
     let (fill, color) = match (danger, hovered) {
         (false, true) => (ACCENT_STRONG, Color32::WHITE),
@@ -642,10 +657,12 @@ pub fn select_item(ui: &mut Ui, label: &str, selected: bool) -> Response {
     let rect = ui.allocate_row(26.0);
     let id = ui.make_id(("select-item", label));
     let r = ui.interact(rect, id, Sense::CLICK);
-    let mut node = Node::new(id.0, Role::ListItem, label, rect);
-    node.focusable = true;
-    node.selected = Some(selected);
-    ui.a11y(node);
+    ui.a11y_with(|| {
+        let mut node = Node::new(id.0, Role::ListItem, label, rect);
+        node.focusable = true;
+        node.selected = Some(selected);
+        node
+    });
     let mut p = ui.painter();
     let (fill, color) = if r.hovered || r.has_focus {
         (ACCENT_STRONG, Color32::WHITE)
@@ -689,11 +706,13 @@ pub fn combo_box_in(
 ) -> Response {
     let mut r = ui.interact(rect, id, Sense::CLICK);
     let open = ui.ctx.is_popup_open(id);
-    let mut node = Node::new(id.0, Role::ComboBox, "", rect);
-    node.value = Some(selected.to_owned());
-    node.focusable = true;
-    node.expanded = Some(open);
-    ui.a11y(node);
+    ui.a11y_with(|| {
+        let mut node = Node::new(id.0, Role::ComboBox, "", rect);
+        node.value = Some(selected.to_owned());
+        node.focusable = true;
+        node.expanded = Some(open);
+        node
+    });
     if r.clicked {
         ui.ctx.toggle_popup(id);
     }
@@ -934,9 +953,11 @@ pub fn toast(ui: &mut Ui, text: &str, dot: Color32, opacity: f32) -> bool {
                 );
             }
         }
-        let mut node = Node::new(Id::new("toast").0, Role::Text, text, rect);
-        node.parent = None;
-        ui.a11y(node);
+        ui.a11y_with(|| {
+            let mut node = Node::new(Id::new("toast").0, Role::Text, text, rect);
+            node.parent = None;
+            node
+        });
         let b = Rect::from_center_size(
             pos2(rect.right() - 22.0, rect.center().y),
             Vec2::splat(24.0),
@@ -950,9 +971,11 @@ pub fn toast(ui: &mut Ui, text: &str, dot: Color32, opacity: f32) -> bool {
 pub fn dismiss_button(ui: &mut Ui, rect: Rect, color: Color32, tooltip: &str) -> Response {
     let id = ui.make_id(("dismiss", tooltip));
     let r = ui.interact(rect, id, Sense::CLICK).on_hover_text(tooltip);
-    let mut node = Node::new(id.0, Role::Button, tooltip, rect);
-    node.focusable = true;
-    ui.a11y(node);
+    ui.a11y_with(|| {
+        let mut node = Node::new(id.0, Role::Button, tooltip, rect);
+        node.focusable = true;
+        node
+    });
     let mut p = ui.painter();
     if r.hovered {
         p.rect_filled(rect, 5.0, Color32::from_white_alpha(12));

@@ -912,7 +912,7 @@ pub fn table_page(request: &TablePageRequest) -> TablePage {
         total_is_estimate: false,
         offset: request.offset,
         limit: request.limit,
-        has_more: request.offset + request.limit < total,
+        has_more: request.offset.saturating_add(request.limit) < total,
     }
 }
 

@@ -86,7 +86,7 @@ final class ConnectionsViewController: UIViewController {
         let more = button(nil, image: "ellipsis") {}
         more.menu = UIMenu(children: [
             UIAction(title: "Edit connection…") { [weak self] _ in self?.edit(ProfileDraft(profile)) },
-            UIAction(title: "Delete connection", attributes: .destructive) { [weak self] _ in self?.confirmDelete(profile) },
+            UIAction(title: "Delete connection", attributes: .destructive) { [weak self, weak more] _ in self?.confirmDelete(profile, from: more) },
         ])
         more.showsMenuAsPrimaryAction = true; more.accessibilityLabel = "Actions for \(profile.name)"; more.size(34, 44)
         let row = hstack([dot(UIColor(hex: profile.color), size: 9, stroke: true), editButton, connect, more], spacing: 10)
@@ -99,10 +99,15 @@ final class ConnectionsViewController: UIViewController {
         topPresenter.present(ProfileFormViewController(model: model, draft: draft, focusURL: importing), animated: true)
     }
 
-    private func confirmDelete(_ profile: Profile) {
+    private func confirmDelete(_ profile: Profile, from source: UIView?) {
         let sheet = UIAlertController(title: "Delete \(profile.name)?", message: nil, preferredStyle: .actionSheet)
         sheet.addAction(UIAlertAction(title: "Delete connection", style: .destructive) { [weak self] _ in self?.model.delete(profile) })
         sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        if let popover = sheet.popoverPresentationController {
+            let anchor = source ?? view
+            popover.sourceView = anchor
+            popover.sourceRect = anchor?.bounds ?? .zero
+        }
         topPresenter.present(sheet, animated: true)
     }
 }

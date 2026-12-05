@@ -25,6 +25,9 @@ const DEFAULT_QUERY_ROWS: u32 = 10_000;
 pub struct PgSession {
     profile: ConnectionProfile,
     client: Client,
+    /// Serializes `run_query` and `apply_mutations` so a multi-statement
+    /// workbench transaction cannot interleave with concurrent mutations.
+    workbench_lock: tokio::sync::Mutex<()>,
 }
 
 impl PgSession {
@@ -49,7 +52,11 @@ impl PgSession {
                     ))
                 })?;
         }
-        Ok(Self { profile, client })
+        Ok(Self {
+            profile,
+            client,
+            workbench_lock: tokio::sync::Mutex::new(()),
+        })
     }
 
     pub fn profile(&self) -> &ConnectionProfile {
@@ -365,12 +372,13 @@ impl PgSession {
         let no_params = std::iter::empty::<(&(dyn tokio_postgres::types::ToSql + Sync), Type)>();
         let mut rows = pin!(self.client.query_typed_raw(&sql, no_params).await?);
         let mut written = 0;
+        let mut buffer = Vec::with_capacity(metadata.columns.len());
         while let Some(row) = rows.try_next().await? {
-            sink(
-                (0..row.len())
-                    .map(|index| value_from_row(&row, index))
-                    .collect(),
-            )?;
+            buffer.clear();
+            for index in 0..row.len() {
+                buffer.push(value_from_row(&row, index));
+            }
+            sink(&buffer)?;
             written += 1;
         }
         Ok(written)
@@ -384,6 +392,7 @@ impl PgSession {
         if self.profile.read_only && is_mutating_statement(sql) {
             return Err(AppError::Unsupported("profile is read-only".into()));
         }
+        let _guard = self.workbench_lock.lock().await;
         let started = Instant::now();
         let max_rows = usize::try_from(
             max_rows
@@ -555,6 +564,7 @@ impl PgSession {
         if self.profile.read_only {
             return Err(AppError::Unsupported("profile is read-only".into()));
         }
+        let _guard = self.workbench_lock.lock().await;
         let metadata = self.table_metadata(&batch.schema, &batch.table).await?;
         if metadata.primary_key.is_empty() {
             return Err(AppError::Unsupported(

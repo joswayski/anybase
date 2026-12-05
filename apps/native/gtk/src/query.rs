@@ -1005,10 +1005,12 @@ impl QueryView {
         let tab_id = self.tab_id;
         let Some(tab) = state.tab(tab_id) else { return };
         let Some(result) = state.query_results.get(&tab_id) else {
+            self.grid.clear();
             self.show_page("placeholder");
             return;
         };
         if tab.embedded.is_some() {
+            self.grid.clear();
             let table = self
                 .table
                 .borrow_mut()
@@ -1027,6 +1029,7 @@ impl QueryView {
             self.results.remove(&table.root);
         }
         if result.columns.is_empty() {
+            self.grid.clear();
             self.show_page("empty");
             return;
         }

@@ -65,32 +65,33 @@ pub fn parse_cell_input(text: &str, column: &TableColumn, original: &Value) -> V
 
 /// Numeric columns right-align in grids so digits line up.
 pub fn numeric_column(data_type: &str) -> bool {
-    let lower = data_type.to_ascii_lowercase();
-    let word = lower
+    let word = data_type
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .next()
         .unwrap_or("");
     let with_digit = |base: &str| {
-        word == base
-            || word
-                .strip_prefix(base)
-                .is_some_and(|rest| rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit())
+        word.eq_ignore_ascii_case(base)
+            || (word.len() == base.len() + 1
+                && word.as_bytes()[..base.len()].eq_ignore_ascii_case(base.as_bytes())
+                && word.as_bytes()[base.len()].is_ascii_digit())
     };
-    matches!(
-        word,
-        "smallint"
-            | "integer"
-            | "bigint"
-            | "tinyint"
-            | "mediumint"
-            | "bigserial"
-            | "smallserial"
-            | "numeric"
-            | "decimal"
-            | "real"
-            | "double"
-            | "money"
-    ) || with_digit("int")
+    [
+        "smallint",
+        "integer",
+        "bigint",
+        "tinyint",
+        "mediumint",
+        "bigserial",
+        "smallserial",
+        "numeric",
+        "decimal",
+        "real",
+        "double",
+        "money",
+    ]
+    .iter()
+    .any(|name| word.eq_ignore_ascii_case(name))
+        || with_digit("int")
         || with_digit("serial")
         || with_digit("float")
 }

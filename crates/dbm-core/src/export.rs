@@ -18,7 +18,7 @@ use crate::state::AppState;
 pub const EXPORT_PAGE_SIZE: u32 = 1_000;
 
 /// Receives each exported row; an error stops the export.
-pub type RowSink<'a> = dyn FnMut(Vec<Value>) -> AppResult<()> + Send + 'a;
+pub type RowSink<'a> = dyn FnMut(&[Value]) -> AppResult<()> + Send + 'a;
 
 /// A CSV export being written to a temporary file next to its destination,
 /// which is replaced only by `finish`. Dropping it unfinished (after a failure
@@ -107,8 +107,8 @@ pub async fn export_table(
     let export = |session: std::sync::Arc<crate::session::DbSession>| async move {
         progress(0);
         let mut file = CsvExport::create(path, columns).map_err(AppError::Storage)?;
-        let mut sink = |row: Vec<Value>| {
-            file.write_row(&row).map_err(AppError::Storage)?;
+        let mut sink = |row: &[Value]| {
+            file.write_row(row).map_err(AppError::Storage)?;
             // Report every 100 rows rather than on each one.
             if file.written() % 100 == 0 {
                 progress(file.written());

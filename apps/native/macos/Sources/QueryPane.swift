@@ -733,7 +733,7 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
         errorView.show(tab.queryError)
         defer { layoutError() }
         guard let result = tab.result else {
-            if shownResult != nil || embeddedPane != nil || placeholder.isHidden {
+            if shownResult != nil || embeddedPane != nil || placeholder.isHidden || !resultCard.isHidden || !queryStatus.isHidden {
                 resultGrid.show(columns: [], rows: [])
                 [queryStatus, resultCard].forEach { $0.isHidden = true }
                 embeddedPane?.removeFromSuperview()

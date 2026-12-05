@@ -518,7 +518,7 @@ impl App {
                 .active_tab
                 .filter(|id| closed && state.tab(*id).is_some_and(|t| t.kind == TabKind::Query))
         });
-        let busy = self.ticks_needed(&state);
+        let next_tick = self.next_tick(&state);
         drop(state);
         self.rendering.set(false);
         // After the borrows end: moving focus can commit a cell edit, which
@@ -533,23 +533,23 @@ impl App {
         if let Some(at) = next {
             self.schedule(at);
         }
-        if busy {
-            self.schedule(self.now() + 0.2);
+        if let Some(at) = next_tick {
+            self.schedule(at);
         }
     }
 
-    /// Exports report progress and slow table loads fade in an overlay, so
-    /// the active tab needs renders while either is in flight.
-    fn ticks_needed(&self, state: &State) -> bool {
-        let Some(active) = state.active_tab else {
-            return false;
-        };
-        state.tables.get(&active).is_some_and(|table| {
-            table.export_progress.is_some()
-                || table
-                    .loading_since
-                    .is_some_and(|since| table.loading && state.now - since < 0.5)
-        })
+    /// Exports report progress periodically and slow table loads fade in an
+    /// overlay once after 120 ms.
+    fn next_tick(&self, state: &State) -> Option<f64> {
+        let active = state.active_tab?;
+        let table = state.tables.get(&active)?;
+        if table.export_progress.is_some() {
+            return Some(self.now() + 0.2);
+        }
+        table
+            .loading_since
+            .filter(|&since| table.loading && state.now - since < 0.12)
+            .map(|since| since + 0.12)
     }
 
     fn render_css(&self, state: &State) {

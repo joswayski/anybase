@@ -363,6 +363,7 @@ impl Workbench {
             c.spacing.y = 4.0;
             section_label(&mut c, if redis { "Database index" } else { "Database" });
             let mut chosen = None;
+            let was_enabled = c.is_enabled();
             c.set_enabled(!switching);
             let current = workspace.profile.default_database.clone();
             let w = c.available_width();
@@ -375,7 +376,7 @@ impl Workbench {
                 }
                 false
             });
-            c.set_enabled(true);
+            c.replace_enabled(was_enabled);
             if let Some(database) = chosen.filter(|d| *d != current)
                 && self.profile_is_clean(id)
             {
@@ -456,6 +457,7 @@ impl Workbench {
             let mut open = None;
             c.spacing.y = 0.0;
             // The tree still lists the database being left.
+            let was_enabled = c.is_enabled();
             c.set_enabled(!switching);
             for node in nodes {
                 schema_branch(
@@ -468,7 +470,7 @@ impl Workbench {
                     &mut open,
                 );
             }
-            c.set_enabled(true);
+            c.replace_enabled(was_enabled);
             if !query.is_empty() && nodes.is_empty() {
                 c.add_space(4.0);
                 c.label_wrapped(

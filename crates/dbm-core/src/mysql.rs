@@ -260,8 +260,10 @@ impl MysqlSession {
         );
         let mut rows = conn.exec_iter(sql, params).await?;
         let mut written = 0;
+        let mut buffer = Vec::with_capacity(metadata.columns.len());
         while let Some(row) = rows.next().await? {
-            sink(json_row(row))?;
+            json_row_into(row, &mut buffer);
+            sink(&buffer)?;
             written += 1;
         }
         Ok(written)
@@ -915,38 +917,43 @@ fn has_type_name(data_type: &str, names: &[&str]) -> bool {
 }
 
 fn json_row(row: Row) -> Vec<JsonValue> {
+    let mut out = Vec::with_capacity(row.len());
+    json_row_into(row, &mut out);
+    out
+}
+
+fn json_row_into(row: Row, out: &mut Vec<JsonValue>) {
+    out.clear();
     let columns = row.columns();
     let values = row.unwrap();
-    values
-        .into_iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let column = columns.get(index);
-            let binary = column.is_some_and(is_binary_column);
-            let column_type = column.map(mysql_async::Column::column_type);
-            match (value, column_type) {
-                // BIT arrives as big-endian bytes; show the number it holds.
-                (Value::Bytes(bytes), Some(ColumnType::MYSQL_TYPE_BIT)) if bytes.len() <= 8 => {
-                    json_unsigned(
-                        bytes
-                            .iter()
-                            .fold(0, |number, byte| number << 8 | u64::from(*byte)),
-                    )
-                }
-                // Only DATE drops the time: a DATETIME or TIMESTAMP at midnight
-                // reads like its neighbours.
-                (Value::Date(year, month, day, 0, 0, 0, 0), Some(column_type))
-                    if !matches!(
-                        column_type,
-                        ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE
-                    ) =>
-                {
-                    JsonValue::String(format!("{year:04}-{month:02}-{day:02} 00:00:00"))
-                }
-                (value, _) => json_cell_owned(value, binary),
+    out.reserve(values.len());
+    for (index, value) in values.into_iter().enumerate() {
+        let column = columns.get(index);
+        let binary = column.is_some_and(is_binary_column);
+        let column_type = column.map(mysql_async::Column::column_type);
+        let cell = match (value, column_type) {
+            // BIT arrives as big-endian bytes; show the number it holds.
+            (Value::Bytes(bytes), Some(ColumnType::MYSQL_TYPE_BIT)) if bytes.len() <= 8 => {
+                json_unsigned(
+                    bytes
+                        .iter()
+                        .fold(0, |number, byte| number << 8 | u64::from(*byte)),
+                )
             }
-        })
-        .collect()
+            // Only DATE drops the time: a DATETIME or TIMESTAMP at midnight
+            // reads like its neighbours.
+            (Value::Date(year, month, day, 0, 0, 0, 0), Some(column_type))
+                if !matches!(
+                    column_type,
+                    ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE
+                ) =>
+            {
+                JsonValue::String(format!("{year:04}-{month:02}-{day:02} 00:00:00"))
+            }
+            (value, _) => json_cell_owned(value, binary),
+        };
+        out.push(cell);
+    }
 }
 
 fn json_cell_owned(value: Value, binary: bool) -> JsonValue {

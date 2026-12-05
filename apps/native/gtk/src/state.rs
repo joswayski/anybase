@@ -721,10 +721,16 @@ pub fn stage_cell(state: &mut TableState, row: usize, column: usize, text: &str)
     let Some(values) = page.rows.get(row) else {
         return;
     };
+    if column >= page.metadata.columns.len() {
+        return;
+    }
     let pending = state
         .pending
         .entry(row)
         .or_insert_with(|| pending_row(page, values));
+    if column >= pending.changes.len() || column >= pending.original.len() {
+        return;
+    }
     pending.changes[column] = parse_cell_input(
         text,
         &page.metadata.columns[column],
@@ -771,10 +777,11 @@ pub fn editable(read_only: bool, page: &TablePage) -> bool {
 
 pub fn editable_column(read_only: bool, page: &TablePage, column: usize) -> bool {
     editable(read_only, page)
-        && !page
+        && page
             .metadata
-            .primary_key
-            .contains(&page.metadata.columns[column].name)
+            .columns
+            .get(column)
+            .is_some_and(|c| !page.metadata.primary_key.contains(&c.name))
 }
 
 /// Values above this size are previewed rather than edited.
@@ -812,7 +819,8 @@ pub fn large_value_size(value: &Value) -> Option<String> {
 
 /// The first `chars` characters of a value's display text, without copying
 /// a long string or serializing a large JSON document in full.
-pub fn display_prefix(value: &Value, chars: usize) -> String {
+pub fn display_prefix(value: &Value, chars: usize) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
     struct Capped {
         out: String,
         left: usize,
@@ -838,17 +846,21 @@ pub fn display_prefix(value: &Value, chars: usize) -> String {
         }
     }
     match value {
-        Value::String(text) => text.chars().take(chars).collect(),
-        Value::Null => "NULL".into(),
+        Value::String(text) => match text.char_indices().nth(chars) {
+            Some((end, _)) => Cow::Borrowed(&text[..end]),
+            None => Cow::Borrowed(text.as_str()),
+        },
+        Value::Null => Cow::Borrowed("NULL"),
+        Value::Bool(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
         Value::Array(_) | Value::Object(_) => {
             let mut writer = Capped {
                 out: String::with_capacity(chars.min(256)),
                 left: chars,
             };
             let _ = serde_json::to_writer(&mut writer, value);
-            writer.out
+            Cow::Owned(writer.out)
         }
-        other => other.to_string(),
+        other => Cow::Owned(other.to_string()),
     }
 }
 
@@ -1544,7 +1556,9 @@ impl State {
         };
         let key = (profile, database.clone());
         if self.histories.contains_key(&key)
-            || self.requests().any(|m| m.label == "Loading history")
+            || self
+                .requests()
+                .any(|m| m.profile == Some(profile) && m.label == "Loading history")
         {
             return;
         }
@@ -1794,6 +1808,7 @@ impl State {
         self.choosing_export.remove(&tab_id);
         self.restoring_pages.remove(&tab_id);
         self.restoring_edits.remove(&tab_id);
+        self.saving_results.remove(&tab_id);
         if self.renaming == Some(tab_id) {
             self.renaming = None;
         }
@@ -1811,9 +1826,15 @@ impl State {
         self.queued.retain(|q| q.meta.tab != Some(tab_id));
         if self.active_tab == Some(tab_id) {
             // Select the tab to the right, else the one to the left.
-            let next = self.tabs.get(index).or_else(|| self.tabs.last());
-            self.active_tab = next.map(|t| t.id);
-            self.active_profile = next.map(|t| t.profile_id).or(self.active_profile);
+            let next = self
+                .tabs
+                .get(index)
+                .or_else(|| self.tabs.last())
+                .map(|t| t.id);
+            self.active_tab = None;
+            if let Some(next) = next {
+                self.select_tab(next);
+            }
         }
     }
 
@@ -1826,6 +1847,19 @@ impl State {
             .collect();
         for tab in &removed {
             self.tables.remove(tab);
+            self.choosing_export.remove(tab);
+            self.restoring_pages.remove(tab);
+            self.restoring_edits.remove(tab);
+            self.saving_results.remove(tab);
+            if self.renaming == Some(*tab) {
+                self.renaming = None;
+            }
+            if self.confirm_export == Some(*tab) {
+                self.confirm_export = None;
+            }
+            if self.confirm_query.as_ref().is_some_and(|c| c.tab == *tab) {
+                self.confirm_query = None;
+            }
         }
         self.tabs.retain(|t| !removed.contains(&t.id));
         // Their loads would run against the new database and report an error
@@ -1842,6 +1876,12 @@ impl State {
                 self.tables.remove(&tab.id);
                 self.query_results.remove(&tab.id);
                 self.query_result_versions.remove(&tab.id);
+                self.choosing_export.remove(&tab.id);
+                self.restoring_pages.remove(&tab.id);
+                self.restoring_edits.remove(&tab.id);
+                if self.confirm_export == Some(tab.id) {
+                    self.confirm_export = None;
+                }
             }
         }
         if self.active_tab.is_some_and(|id| removed.contains(&id)) {
@@ -1883,6 +1923,16 @@ impl State {
             self.choosing_export.remove(&tab);
             self.restoring_pages.remove(&tab);
             self.restoring_edits.remove(&tab);
+            self.saving_results.remove(&tab);
+            if self.renaming == Some(tab) {
+                self.renaming = None;
+            }
+            if self.confirm_export == Some(tab) {
+                self.confirm_export = None;
+            }
+            if self.confirm_query.as_ref().is_some_and(|c| c.tab == tab) {
+                self.confirm_query = None;
+            }
         }
         self.workspaces.remove(&id);
         if self.schemas.remove(&id).is_some() {
@@ -2601,8 +2651,9 @@ impl State {
     pub fn close_requested(&mut self) -> bool {
         let dirty = self.tabs.iter().any(|tab| self.tab_dirty(tab.id));
         // Reads can be abandoned; a save or export stopped halfway can't.
-        let writing =
-            self.busy(RequestKind::Mutation, None) || self.busy(RequestKind::Export, None);
+        let writing = self.busy(RequestKind::Mutation, None)
+            || self.busy(RequestKind::Export, None)
+            || !self.saving_results.is_empty();
         if dirty || writing {
             self.show_error(if dirty {
                 "Save or discard staged changes before closing Anybase."

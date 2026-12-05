@@ -156,21 +156,21 @@ impl RedisSession {
                 // TYPE and TTL a batch at a time, in key order.
                 for chunk in keys.keys.chunks(PIPELINE_KEYS) {
                     for row in key_index_rows(&mut conn, chunk).await? {
-                        sink(row)?;
+                        sink(&row)?;
                         sent += 1;
                     }
                 }
                 return Ok(sent);
             }
             for row in keys.matching_rows(&mut conn, request).await? {
-                sink(row)?;
+                sink(&row)?;
                 sent += 1;
             }
             return Ok(sent);
         }
         let (metadata, key_type) = key_view(&mut conn, request).await?;
         for row in key_view_rows(&mut conn, &metadata, &key_type, request).await? {
-            sink(row)?;
+            sink(&row)?;
             sent += 1;
         }
         Ok(sent)
@@ -1647,7 +1647,7 @@ impl CompiledRowFilter {
             | FilterOperator::GreaterThanOrEqual
             | FilterOperator::LessThan
             | FilterOperator::LessThanOrEqual => {
-                (value.parse::<i64>().ok(), value.parse::<f64>().ok())
+                (value.parse::<i64>().ok(), parse_float_or_inf(&value))
             }
             _ => (None, None),
         };
@@ -1694,10 +1694,37 @@ impl CompiledRowFilter {
         if let (Some(left), Some(right)) = (cell.as_i64(), self.int_value) {
             return left.cmp(&right);
         }
-        if let (Some(left), Some(right)) = (cell.as_f64(), self.float_value) {
-            return left.partial_cmp(&right).unwrap_or(Ordering::Equal);
+        if let (Some(left), Some(right)) = (cell_as_f64(cell), self.float_value) {
+            return left.total_cmp(&right);
         }
         json_to_cow(cell).as_ref().cmp(self.value.as_str())
+    }
+}
+
+fn parse_float_or_inf(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("inf") || trimmed.eq_ignore_ascii_case("+inf") {
+        return Some(f64::INFINITY);
+    }
+    if trimmed.eq_ignore_ascii_case("-inf") {
+        return Some(f64::NEG_INFINITY);
+    }
+    trimmed.parse::<f64>().ok().filter(|v| !v.is_nan())
+}
+
+fn cell_as_f64(cell: &JsonValue) -> Option<f64> {
+    if let Some(number) = cell.as_f64() {
+        return Some(number);
+    }
+    match cell.as_str() {
+        Some(text)
+            if text.eq_ignore_ascii_case("inf")
+                || text.eq_ignore_ascii_case("+inf")
+                || text.eq_ignore_ascii_case("-inf") =>
+        {
+            parse_float_or_inf(text)
+        }
+        _ => None,
     }
 }
 
@@ -1761,14 +1788,14 @@ fn sort_rows(
 }
 
 fn compare_cells(left: &JsonValue, right: &JsonValue) -> Ordering {
-    if let (JsonValue::String(left), JsonValue::String(right)) = (left, right) {
-        return left.cmp(right);
-    }
     if let (Some(left), Some(right)) = (left.as_i64(), right.as_i64()) {
         return left.cmp(&right);
     }
-    if let (Some(left), Some(right)) = (left.as_f64(), right.as_f64()) {
-        return left.partial_cmp(&right).unwrap_or(Ordering::Equal);
+    if let (Some(left), Some(right)) = (cell_as_f64(left), cell_as_f64(right)) {
+        return left.total_cmp(&right);
+    }
+    if let (JsonValue::String(left), JsonValue::String(right)) = (left, right) {
+        return left.cmp(right);
     }
     json_to_cow(left).as_ref().cmp(json_to_cow(right).as_ref())
 }
@@ -3688,7 +3715,7 @@ mod tests {
         };
         let mut keys = Vec::new();
         let sent = session
-            .export_rows(&request, &mut |row: Vec<JsonValue>| {
+            .export_rows(&request, &mut |row: &[JsonValue]| {
                 keys.push(row[0].as_str().unwrap_or_default().to_owned());
                 Ok(())
             })
@@ -3713,7 +3740,7 @@ mod tests {
             ..request.clone()
         };
         let sent = session
-            .export_rows(&list, &mut |row: Vec<JsonValue>| {
+            .export_rows(&list, &mut |row: &[JsonValue]| {
                 elements.push(row[1].as_str().unwrap_or_default().to_owned());
                 Ok(())
             })
@@ -4532,5 +4559,50 @@ mod tests {
             .await
             .expect_err("write blocked");
         assert!(error.to_string().contains("read-only"));
+    }
+
+    #[test]
+    fn inf_scores_sort_and_filter_numerically() {
+        let metadata = key_metadata("zset", "scores");
+        let mut rows = [
+            vec![JsonValue::from("pos_inf"), JsonValue::from("inf")],
+            vec![JsonValue::from("neg"), JsonValue::from(-5.0)],
+            vec![JsonValue::from("neg_inf"), JsonValue::from("-inf")],
+            vec![JsonValue::from("zero"), JsonValue::from(0.0)],
+            vec![JsonValue::from("pos"), JsonValue::from(10.0)],
+        ];
+        rows.sort_by(|a, b| compare_cells(&a[1], &b[1]));
+        let members: Vec<&str> = rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+        assert_eq!(members, vec!["neg_inf", "neg", "zero", "pos", "pos_inf"]);
+
+        let lt_neg = CompiledRowFilter::new(
+            &metadata,
+            &FilterCondition {
+                column: "score".into(),
+                operator: FilterOperator::LessThan,
+                value: Some("-1".into()),
+            },
+        );
+        let matched: Vec<&str> = rows
+            .iter()
+            .filter(|r| lt_neg.matches(r))
+            .map(|r| r[0].as_str().unwrap())
+            .collect();
+        assert_eq!(matched, vec!["neg_inf", "neg"]);
+
+        let gt_pos = CompiledRowFilter::new(
+            &metadata,
+            &FilterCondition {
+                column: "score".into(),
+                operator: FilterOperator::GreaterThan,
+                value: Some("10".into()),
+            },
+        );
+        let matched: Vec<&str> = rows
+            .iter()
+            .filter(|r| gt_pos.matches(r))
+            .map(|r| r[0].as_str().unwrap())
+            .collect();
+        assert_eq!(matched, vec!["pos_inf"]);
     }
 }

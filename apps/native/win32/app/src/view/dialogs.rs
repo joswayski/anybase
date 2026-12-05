@@ -463,6 +463,7 @@ impl Workbench {
             {
                 close = true;
             }
+            let was_enabled = ui.is_enabled();
             ui.set_enabled(!busy);
             ui.spacing.y = 4.0;
             form_label(ui, "Database engine");
@@ -790,7 +791,7 @@ impl Workbench {
             );
             widgets::checkbox(ui, &mut form.open_on_startup, "Open on startup")
                 .on_hover_text("Connect to this profile's saved database when Anybase launches.");
-            ui.set_enabled(true);
+            ui.replace_enabled(was_enabled);
             if let Some((kind, message)) = &form.feedback {
                 ui.add_space(8.0);
                 let (fill, stroke, color) = match kind {

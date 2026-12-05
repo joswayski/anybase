@@ -64,16 +64,12 @@ impl Cell {
             let Some((row, column)) = tip_pos.get() else {
                 return false;
             };
-            let mut text = None;
+            let mut shown = false;
             values(row, column, &mut |value| {
-                text = Some(display_prefix(value, 2000));
+                tooltip.set_text(Some(&display_prefix(value, 2000)));
+                shown = true;
             });
-            if let Some(text) = text {
-                tooltip.set_text(Some(&text));
-                true
-            } else {
-                false
-            }
+            shown
         });
         Self {
             root,
@@ -90,7 +86,7 @@ impl Cell {
         let text = if raw.contains('\n') {
             std::borrow::Cow::Owned(raw.replace('\n', " "))
         } else {
-            std::borrow::Cow::Borrowed(raw.as_str())
+            raw
         };
         if self.label.text() != text.as_ref() {
             self.label.set_text(&text);
@@ -107,7 +103,7 @@ impl Cell {
             }
         }
         // Long values show in full on hover, computed lazily in query-tooltip.
-        self.long_text.set(text.chars().count() > 24);
+        self.long_text.set(text.chars().nth(24).is_some());
     }
 }
 
@@ -233,7 +229,7 @@ impl HoverCopy {
 /// eight-column result, more for a wide one. A parked grid keeps its model
 /// and scroll offset and drops the widgets until its tab shows again.
 #[derive(Default)]
-pub struct Parked(RefCell<Option<(gtk::SelectionModel, f64)>>);
+pub struct Parked(RefCell<Option<(gtk::SelectionModel, f64, f64)>>);
 
 impl Parked {
     pub fn park(&self, view: &gtk::ColumnView) {
@@ -241,14 +237,22 @@ impl Parked {
             return;
         }
         let Some(model) = view.model() else { return };
-        let offset = view.vadjustment().map_or(0.0, |a| a.value());
+        let rows = model.n_items();
+        let (offset, row_height) = view.vadjustment().map_or((0.0, 0.0), |a| {
+            let rh = if rows > 0 {
+                a.upper() / f64::from(rows)
+            } else {
+                0.0
+            };
+            (a.value(), rh)
+        });
         view.set_model(None::<&gtk::SelectionModel>);
-        *self.0.borrow_mut() = Some((model, offset));
+        *self.0.borrow_mut() = Some((model, offset, row_height));
         crate::memory::trim_soon();
     }
 
     pub fn unpark(&self, view: &gtk::ColumnView) {
-        let Some((model, offset)) = self.0.borrow_mut().take() else {
+        let Some((model, offset, stored_row_height)) = self.0.borrow_mut().take() else {
             return;
         };
         let rows = model.n_items();
@@ -259,7 +263,11 @@ impl Parked {
         // The list scrolls by anchor row until it has been laid out again,
         // so the first frame shows the row that was at the bottom edge and
         // the exact offset follows once the adjustment knows its range.
-        let row_height = adjustment.upper() / f64::from(rows);
+        let row_height = if stored_row_height > 0.0 {
+            stored_row_height
+        } else {
+            adjustment.upper() / f64::from(rows)
+        };
         if row_height > 0.0 {
             let bottom = ((offset + adjustment.page_size()) / row_height) as u32;
             view.scroll_to(
@@ -361,6 +369,31 @@ impl ResultGrid {
 
     pub fn unpark(&self) {
         self.parked.unpark(&self.view);
+    }
+
+    /// Releases all rows and columns when the query tab switches away from the
+    /// read-only grid (e.g. to an embedded table view or empty result).
+    pub fn clear(&self) {
+        if self.version.get().is_none()
+            && self.store.n_items() == 0
+            && self.shape.borrow().is_empty()
+        {
+            return;
+        }
+        self.unpark();
+        self.version.set(None);
+        self.shape.borrow_mut().clear();
+        self.numeric.borrow_mut().clear();
+        self.store.remove_all();
+        while let Some(column) = self
+            .view
+            .columns()
+            .item(0)
+            .and_downcast::<gtk::ColumnViewColumn>()
+        {
+            self.view.remove_column(&column);
+        }
+        crate::memory::trim_soon();
     }
 
     /// Shows a new result; the same result version again changes nothing.
@@ -488,6 +521,9 @@ fn align_numeric_headers(view: &gtk::ColumnView, columns: &[QueryColumn]) {
 
 /// Fills `cell` with (row, column), retrying once the result is free.
 fn show_value(cell: Rc<Cell>, value: Values, row: usize, column: usize, numeric: bool) {
+    if cell.pos.get() != Some((row, column)) {
+        return;
+    }
     let ok = value(row, column, &mut |v| cell.show(v, numeric));
     if !ok {
         glib::idle_add_local_once(move || show_value(cell, value, row, column, numeric));
