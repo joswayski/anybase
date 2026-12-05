@@ -298,11 +298,14 @@ override `gemini-4-hydrogen` and `medium`.
 The optional repository secret `OPENROUTER_API_KEY`
 (`gh secret set OPENROUTER_API_KEY --repo joswayski/dbm`) adds a fallback: when
 Gemini fails, such as when its credits run out, or its answer fails validation,
-the same prompt goes to `meta/muse-spark-1.3` on OpenRouter with the same schema
-and checks. The variable `DBM_RELEASE_NOTES_FALLBACK_MODEL` overrides that model
-with any OpenRouter model whose provider supports structured outputs. Generation sends filtered source diffs
-and commit messages to Google, never connection profiles, history, or data, and the apps make no
-request for it.
+the same prompt goes to free OpenRouter models (`particle-ai/particle-1:free`,
+`nvidia/nemotron-3.5-super-vl:free`, `baidu/ernie-5.5-flash-preview:free`,
+`openrouter/free`) in order with the same schema and checks. The variable
+`DBM_RELEASE_NOTES_FALLBACK_MODEL` overrides that list with one or a
+comma-separated list of OpenRouter model IDs whose providers support structured
+outputs. Generation sends filtered source diffs and commit messages to Google
+(or OpenRouter on fallback), never connection profiles, history, or data, and
+the apps make no request for it.
 
 Development builds never check for updates. Debug builds can test the updater
 against a local manifest by setting `DBM_UPDATE_MANIFEST` and
