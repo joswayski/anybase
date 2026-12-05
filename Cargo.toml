@@ -16,7 +16,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 keyring = "4.1"
 mysql_async = { version = "0.37", default-features = false, features = ["minimal", "rustls-tls", "tls12", "aws-lc-rs"] }
 percent-encoding = "2"
-redis_rs = { package = "redis", version = "0.32", features = ["tokio-rustls-comp"] }
+redis_rs = { package = "redis", version = "0.32", default-features = false, features = ["keep-alive", "tokio-rustls-comp"] }
 rusqlite = { version = "0.38", features = ["bundled"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
 rustls-native-certs = "0.8"

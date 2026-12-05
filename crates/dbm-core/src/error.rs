@@ -30,7 +30,10 @@ impl AppError {
             // Keep distinct context, but do not append the same cause again.
             if !message.is_empty()
                 && !messages.iter().any(|existing| {
-                    existing == &message || existing.ends_with(&format!(": {message}"))
+                    existing == &message
+                        || existing
+                            .strip_suffix(&message)
+                            .is_some_and(|prefix| prefix.ends_with(": "))
                 })
             {
                 messages.push(message);
@@ -44,33 +47,37 @@ impl AppError {
         let Self::Database(message) = self else {
             return false;
         };
-        // Server messages and OS error text can be localized. Typed checks at
-        // conversion add the CONNECTION_LOST prefix, and SQLSTATE codes are
-        // stable: class 08 (connection exception), 57P01/57P02 (server shut
-        // down), 57P05 (idle session timeout), 25P03 (idle-in-transaction
-        // timeout). The English phrases are a fallback for errors without a
-        // code only: a server error that merely quotes such a phrase (a RAISE
-        // message, a foreign server's failure) leaves the session usable.
-        if let Some((_, code)) = message.rsplit_once("(SQLSTATE ") {
-            return ["08", "57P01", "57P02", "57P05", "25P03"]
-                .iter()
-                .any(|lost| code.starts_with(lost));
-        }
-        let message = message.to_ascii_lowercase();
-        [
-            CONNECTION_LOST,
-            "connection closed",
-            "connection reset",
-            "connection aborted",
-            "connection broken",
-            "broken pipe",
-            "not connected",
-            "connection is closed",
-            "terminating connection",
-        ]
-        .iter()
-        .any(|needle| message.contains(needle))
+        is_connection_lost_message(message)
     }
+}
+
+fn is_connection_lost_message(message: &str) -> bool {
+    // Server messages and OS error text can be localized. Typed checks at
+    // conversion add the CONNECTION_LOST prefix, and SQLSTATE codes are
+    // stable: class 08 (connection exception), 57P01/57P02 (server shut
+    // down), 57P05 (idle session timeout), 25P03 (idle-in-transaction
+    // timeout). The English phrases are a fallback for errors without a
+    // code only: a server error that merely quotes such a phrase (a RAISE
+    // message, a foreign server's failure) leaves the session usable.
+    if let Some((_, code)) = message.rsplit_once("(SQLSTATE ") {
+        return ["08", "57P01", "57P02", "57P05", "25P03"]
+            .iter()
+            .any(|lost| code.starts_with(lost));
+    }
+    let message = message.to_ascii_lowercase();
+    [
+        CONNECTION_LOST,
+        "connection closed",
+        "connection reset",
+        "connection aborted",
+        "connection broken",
+        "broken pipe",
+        "not connected",
+        "connection is closed",
+        "terminating connection",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 impl From<rusqlite::Error> for AppError {
@@ -114,9 +121,7 @@ impl AppError {
     fn database_with_connection_state(error: &(dyn StdError + 'static), lost: bool) -> Self {
         let converted = Self::database(error);
         match converted {
-            Self::Database(message)
-                if lost && !Self::Database(message.clone()).is_connection_lost() =>
-            {
+            Self::Database(message) if lost && !is_connection_lost_message(&message) => {
                 Self::Database(format!("{CONNECTION_LOST}: {message}"))
             }
             other => other,

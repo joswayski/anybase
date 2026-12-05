@@ -776,45 +776,88 @@ async fn key_table_page(
         && request
             .order_by
             .as_ref()
-            .is_none_or(|order| order.column == "index" && !order.descending)
+            .is_none_or(|order| order.column == "index")
     {
-        // Ordinary list browsing needs only this slice, not LRANGE 0 -1.
-        // Fetch one extra element to detect another page, keeping absolute
-        // indices so edits still address the original list positions.
-        let (total, values): (u64, Vec<Vec<u8>>) = redis_rs::pipe()
-            .cmd("LLEN")
-            .arg(&request.table)
-            .cmd("LRANGE")
-            .arg(&request.table)
-            .arg(request.offset)
-            .arg(u64::from(request.offset) + u64::from(limit))
-            .query_async(conn)
-            .await?;
-        let has_more = values.len() > take;
-        let rows = values
-            .into_iter()
-            .take(take)
-            .enumerate()
-            .map(|(index, value)| {
-                vec![
-                    JsonValue::from(u64::from(request.offset) + index as u64),
-                    bulk_bytes_to_json(value),
-                ]
-            })
-            .collect();
-        (rows, total, has_more)
+        let descending = request
+            .order_by
+            .as_ref()
+            .is_some_and(|order| order.descending);
+        if !descending {
+            // Ordinary list browsing needs only this slice, not LRANGE 0 -1.
+            // Fetch one extra element to detect another page, keeping absolute
+            // indices so edits still address the original list positions.
+            let (total, values): (u64, Vec<Vec<u8>>) = redis_rs::pipe()
+                .cmd("LLEN")
+                .arg(&request.table)
+                .cmd("LRANGE")
+                .arg(&request.table)
+                .arg(request.offset)
+                .arg(u64::from(request.offset) + u64::from(limit))
+                .query_async(conn)
+                .await?;
+            let has_more = values.len() > take;
+            let rows = values
+                .into_iter()
+                .take(take)
+                .enumerate()
+                .map(|(index, value)| {
+                    vec![
+                        JsonValue::from(u64::from(request.offset) + index as u64),
+                        bulk_bytes_to_json(value),
+                    ]
+                })
+                .collect();
+            (rows, total, has_more)
+        } else {
+            // Reverse index browsing slices from the tail without LRANGE 0 -1.
+            let total: u64 = redis_rs::cmd("LLEN")
+                .arg(&request.table)
+                .query_async(conn)
+                .await?;
+            let offset_u64 = u64::from(request.offset);
+            if offset_u64 >= total || take == 0 {
+                (Vec::new(), total, false)
+            } else {
+                let end = total - 1 - offset_u64;
+                let start = end.saturating_sub(u64::from(limit).saturating_sub(1));
+                let has_more = start > 0;
+                let values: Vec<Vec<u8>> = redis_rs::cmd("LRANGE")
+                    .arg(&request.table)
+                    .arg(start)
+                    .arg(end)
+                    .query_async(conn)
+                    .await?;
+                let rows = values
+                    .into_iter()
+                    .rev()
+                    .enumerate()
+                    .map(|(i, value)| {
+                        vec![
+                            JsonValue::from(end.saturating_sub(i as u64)),
+                            bulk_bytes_to_json(value),
+                        ]
+                    })
+                    .collect();
+                (rows, total, has_more)
+            }
+        }
     } else if key_type == "zset"
         && request.filters.is_empty()
         && request
             .order_by
             .as_ref()
-            .is_none_or(|order| order.column == "score" && !order.descending)
+            .is_none_or(|order| order.column == "score")
     {
         // Ordinary sorted-set browsing slices by rank instead of ZRANGE 0 -1.
+        let descending = request
+            .order_by
+            .as_ref()
+            .is_some_and(|order| order.descending);
+        let range_cmd = if descending { "ZREVRANGE" } else { "ZRANGE" };
         let (total, values): (u64, Vec<Vec<u8>>) = redis_rs::pipe()
             .cmd("ZCARD")
             .arg(&request.table)
-            .cmd("ZRANGE")
+            .cmd(range_cmd)
             .arg(&request.table)
             .arg(request.offset)
             .arg(u64::from(request.offset) + u64::from(limit))

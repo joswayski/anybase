@@ -88,6 +88,58 @@ pub fn discard(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
+fn hash_json_value(value: &Value, hasher: &mut std::collections::hash_map::DefaultHasher) {
+    use std::hash::Hash;
+    match value {
+        Value::Null => 0u8.hash(hasher),
+        Value::Bool(b) => {
+            1u8.hash(hasher);
+            b.hash(hasher);
+        }
+        Value::Number(n) => {
+            2u8.hash(hasher);
+            if let Some(i) = n.as_i64() {
+                0u8.hash(hasher);
+                i.hash(hasher);
+            } else if let Some(u) = n.as_u64() {
+                1u8.hash(hasher);
+                u.hash(hasher);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(hasher);
+                f.to_bits().hash(hasher);
+            }
+        }
+        Value::String(s) => {
+            3u8.hash(hasher);
+            s.hash(hasher);
+        }
+        Value::Array(items) => {
+            4u8.hash(hasher);
+            items.len().hash(hasher);
+            for item in items {
+                hash_json_value(item, hasher);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(hasher);
+            map.len().hash(hasher);
+            for (k, v) in map {
+                k.hash(hasher);
+                hash_json_value(v, hasher);
+            }
+        }
+    }
+}
+
+fn hash_key_values<'a>(values: impl IntoIterator<Item = &'a Value>) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for value in values {
+        hash_json_value(value, &mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Puts restored edits back on the rows of a freshly loaded page, matched by
 /// primary key. Returns `(row index, edit)` pairs and how many edits found no
 /// row on this page (deleted, or moved off it by another writer).
@@ -102,6 +154,9 @@ pub fn match_rows(
         .iter()
         .filter_map(|key| columns.iter().position(|c| &c.name == key))
         .collect();
+    if key_columns.is_empty() {
+        return (Vec::new(), pending.len());
+    }
     let matches_key = |row: &[Value], target: &[Value]| -> bool {
         key_columns.len() == target.len()
             && key_columns
@@ -109,18 +164,34 @@ pub fn match_rows(
                 .zip(target)
                 .all(|(&col, expected)| row.get(col) == Some(expected))
     };
-    let mut matched = Vec::new();
+    let mut by_hash: std::collections::HashMap<u64, Vec<usize>> =
+        std::collections::HashMap::with_capacity(page.rows.len());
+    for (row_index, row) in page.rows.iter().enumerate() {
+        if key_columns.iter().all(|&col| col < row.len()) {
+            let h = hash_key_values(key_columns.iter().map(|&col| &row[col]));
+            by_hash.entry(h).or_default().push(row_index);
+        }
+    }
+    let mut used = vec![false; page.rows.len()];
+    let mut matched = Vec::with_capacity(pending.len());
     let mut missing = 0;
     for edit in pending {
-        let row = (!key_columns.is_empty() && edit.primary_key.len() == key_columns.len())
+        let row = (edit.primary_key.len() == key_columns.len())
             .then(|| {
-                page.rows
-                    .iter()
-                    .position(|row| matches_key(row, &edit.primary_key))
+                let h = hash_key_values(edit.primary_key.iter());
+                by_hash.get(&h).and_then(|candidates| {
+                    candidates
+                        .iter()
+                        .copied()
+                        .find(|&idx| matches_key(&page.rows[idx], &edit.primary_key))
+                })
             })
             .flatten();
         match row {
-            Some(index) if !matched.iter().any(|(i, _)| *i == index) => matched.push((index, edit)),
+            Some(index) if !used[index] => {
+                used[index] = true;
+                matched.push((index, edit));
+            }
             _ => missing += 1,
         }
     }

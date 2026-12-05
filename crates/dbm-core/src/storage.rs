@@ -194,7 +194,7 @@ impl LocalStore {
                 now_str,
                 profile.open_on_startup,
             ],
-            |row| parse_datetime(row.get::<_, String>(0)?),
+            |row| parse_datetime(row.get_ref(0)?.as_str()?),
         )?;
         Ok(profile)
     }
@@ -293,19 +293,20 @@ fn open_configured(path: &Path) -> AppResult<Connection> {
 }
 
 fn profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionProfile> {
-    let engine = match row.get::<_, String>(3)?.as_str() {
+    let engine = match row.get_ref(3)?.as_str()? {
         "mysql" => DatabaseEngine::Mysql,
         "redis" => DatabaseEngine::Redis,
         _ => DatabaseEngine::Postgres,
     };
-    let tls_mode = match row.get::<_, String>(8)?.as_str() {
+    let tls_mode = match row.get_ref(8)?.as_str()? {
         "disabled" => TlsMode::Disabled,
         "required" => TlsMode::Required,
         _ => TlsMode::Preferred,
     };
     let ssh = row
-        .get::<_, Option<String>>(10)?
-        .map(|json| serde_json::from_str::<SshConfig>(&json))
+        .get_ref(10)?
+        .as_str_or_null()?
+        .map(serde_json::from_str::<SshConfig>)
         .transpose()
         .map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
@@ -315,7 +316,7 @@ fn profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionProfi
             )
         })?;
     Ok(ConnectionProfile {
-        id: parse_uuid(row.get::<_, String>(0)?)?,
+        id: parse_uuid(row.get_ref(0)?.as_str()?)?,
         name: row.get(1)?,
         color: row.get(2)?,
         engine,
@@ -327,32 +328,32 @@ fn profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionProfi
         ca_cert_path: row.get(9)?,
         ssh,
         read_only: row.get::<_, i64>(11)? != 0,
-        created_at: parse_datetime(row.get::<_, String>(12)?)?,
-        updated_at: parse_datetime(row.get::<_, String>(13)?)?,
+        created_at: parse_datetime(row.get_ref(12)?.as_str()?)?,
+        updated_at: parse_datetime(row.get_ref(13)?.as_str()?)?,
         open_on_startup: row.get(14)?,
     })
 }
 
 fn query_history_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueryHistoryEntry> {
     Ok(QueryHistoryEntry {
-        id: parse_uuid(row.get::<_, String>(0)?)?,
-        profile_id: parse_uuid(row.get::<_, String>(1)?)?,
+        id: parse_uuid(row.get_ref(0)?.as_str()?)?,
+        profile_id: parse_uuid(row.get_ref(1)?.as_str()?)?,
         database: row.get(2)?,
         sql: row.get(3)?,
-        executed_at: parse_datetime(row.get::<_, String>(4)?)?,
+        executed_at: parse_datetime(row.get_ref(4)?.as_str()?)?,
         duration_ms: u128::try_from(row.get::<_, i64>(5)?).unwrap_or_default(),
         success: row.get::<_, i64>(6)? != 0,
     })
 }
 
-fn parse_uuid(value: String) -> rusqlite::Result<Uuid> {
-    Uuid::parse_str(&value).map_err(|error| {
+fn parse_uuid(value: &str) -> rusqlite::Result<Uuid> {
+    Uuid::parse_str(value).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
     })
 }
 
-fn parse_datetime(value: String) -> rusqlite::Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(&value)
+fn parse_datetime(value: &str) -> rusqlite::Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value)
         .map(|date| date.with_timezone(&Utc))
         .map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(

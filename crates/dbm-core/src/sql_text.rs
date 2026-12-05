@@ -1035,15 +1035,31 @@ pub fn highlight(engine: DatabaseEngine, text: &str) -> Vec<Token> {
             continue;
         }
         let redis = engine == DatabaseEngine::Redis;
+        let mysql = engine == DatabaseEngine::Mysql;
         if !redis && character == b'-' && next == Some(b'-') {
             index = text[index..]
                 .find('\n')
                 .map_or(text.len(), |end| index + end);
             push(&mut tokens, index, TokenKind::Comment);
+        } else if mysql && character == b'#' {
+            index = text[index..]
+                .find('\n')
+                .map_or(text.len(), |end| index + end);
+            push(&mut tokens, index, TokenKind::Comment);
         } else if !redis && character == b'/' && next == Some(b'*') {
-            index = text[index + 2..]
-                .find("*/")
-                .map_or(text.len(), |end| index + end + 4);
+            index += 2;
+            let mut depth = 1usize;
+            while index < bytes.len() && depth > 0 {
+                if !mysql && bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+                    depth += 1;
+                    index += 2;
+                } else if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                    depth -= 1;
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
             push(&mut tokens, index, TokenKind::Comment);
         } else if !redis
             && character == b'$'
@@ -1054,11 +1070,37 @@ pub fn highlight(engine: DatabaseEngine, text: &str) -> Vec<Token> {
                 .find(delimiter)
                 .map_or(text.len(), |end| body + end + delimiter.len());
             push(&mut tokens, index, TokenKind::String);
+        } else if !redis && !mysql && matches!(character, b'e' | b'E') && next == Some(b'\'') {
+            index += 2;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index += 1;
+                    if index < bytes.len() {
+                        index += text[index..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    continue;
+                }
+                if bytes[index] == b'\'' {
+                    if bytes.get(index + 1) == Some(&b'\'') {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += 1;
+            }
+            index = index.min(bytes.len());
+            push(&mut tokens, index, TokenKind::String);
         } else if matches!(character, b'\'' | b'"' | b'`') {
+            let backslash_escapes = redis || (mysql && character != b'`');
             index += 1;
             while index < bytes.len() {
-                if bytes[index] == b'\\' && redis {
-                    index += 2;
+                if backslash_escapes && bytes[index] == b'\\' {
+                    index += 1;
+                    if index < bytes.len() {
+                        index += text[index..].chars().next().map_or(1, char::len_utf8);
+                    }
                     continue;
                 }
                 if bytes[index] == character {

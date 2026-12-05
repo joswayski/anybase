@@ -2662,9 +2662,14 @@ fn style_cell(cell: &TableCell, table: &TableState, numeric: bool) {
 
 fn selected_rows(model: &gtk::MultiSelection) -> BTreeSet<usize> {
     let bitset = model.selection();
-    (0..bitset.size())
-        .map(|i| bitset.nth(i as u32) as usize)
-        .collect()
+    let mut rows = BTreeSet::new();
+    if let Some((iter, first)) = gtk::BitsetIter::init_first(&bitset) {
+        rows.insert(first as usize);
+        for row in iter {
+            rows.insert(row as usize);
+        }
+    }
+    rows
 }
 
 fn selection_matches(model: &gtk::MultiSelection, expected: &BTreeSet<usize>) -> bool {
@@ -2672,10 +2677,14 @@ fn selection_matches(model: &gtk::MultiSelection, expected: &BTreeSet<usize>) ->
     if bitset.size() as usize != expected.len() {
         return false;
     }
-    expected
-        .iter()
-        .enumerate()
-        .all(|(i, &row)| bitset.nth(i as u32) as usize == row)
+    let Some((iter, first)) = gtk::BitsetIter::init_first(&bitset) else {
+        return expected.is_empty();
+    };
+    let mut expected_iter = expected.iter().copied();
+    if expected_iter.next() != Some(first as usize) {
+        return false;
+    }
+    iter.map(|row| row as usize).eq(expected_iter)
 }
 
 fn step_page(state: &mut State, tab: u64, delta: i32) {

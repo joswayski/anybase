@@ -277,7 +277,6 @@ final class ProfileSheet: NSWindowController {
             view.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
         }
         let background = PanelView(fill: Graphite.popover)
-        content.addSubview(background)
         content.pin(background)
         background.pin(form, insets: NSEdgeInsets(top: 18, left: 20, bottom: 18, right: 20))
         window?.initialFirstResponder = nameField

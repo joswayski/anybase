@@ -47,13 +47,18 @@ enum Graphite {
     static let string = NSColor(hex: 0x9fd88a)
     static let number = NSColor(hex: 0xf0b14c)
 
+    private static var fontsRegistered = false
+
     /// Registers the bundled Red Hat Mono faces at launch.
     static func registerFonts() {
+        guard !fontsRegistered else { return }
+        fontsRegistered = true
         for name in ["RedHatMono-Regular", "RedHatMono-Bold", "RedHatMono-Italic", "RedHatMono-BoldItalic"] {
             if let url = Bundle.main.url(forResource: name, withExtension: "ttf") {
                 CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
             }
         }
+        fontCache.removeAll()
     }
 
     private static var fontCache: [Int: NSFont] = [:]
@@ -63,6 +68,7 @@ enum Graphite {
     }
 
     static func ui(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
+        if !fontsRegistered { registerFonts() }
         let bold = weight.rawValue >= NSFont.Weight.semibold.rawValue
         let key = fontKey(style: bold ? 1 : 0, size: size)
         if let cached = fontCache[key] { return cached }
@@ -77,6 +83,7 @@ enum Graphite {
     }
 
     static func italicMono(_ size: CGFloat) -> NSFont {
+        if !fontsRegistered { registerFonts() }
         let key = fontKey(style: 2, size: size)
         if let cached = fontCache[key] { return cached }
         let font = NSFont(name: "RedHatMono-Italic", size: size)
@@ -146,8 +153,9 @@ class PanelView: NSView {
     var edgeColor = Graphite.border { didSet { if edgeColor != oldValue { needsDisplay = true } } }
     var radius: CGFloat = 0 { didSet { if radius != oldValue { needsDisplay = true } } }
     var outline: NSColor? { didSet { if outline != oldValue { needsDisplay = true } } }
-    /// Hairline edges or an inset rounded fill, below every subview's layer.
-    private let backgroundLayer = CAShapeLayer()
+    /// Inset rounded fill and hairline edges, lazily allocated only when needed.
+    private var backgroundLayer: CAShapeLayer?
+    private var edgeLayer: CAShapeLayer?
     private var lastLaidOutSize: CGSize = .zero
 
     init(fill: NSColor?, edges: Edges = []) {
@@ -164,6 +172,24 @@ class PanelView: NSView {
     override var isFlipped: Bool { true }
     override var wantsUpdateLayer: Bool { true }
 
+    private static let noShapeActions: [String: CAAction] = [
+        "path": NSNull(), "fillColor": NSNull(), "bounds": NSNull(), "position": NSNull(),
+    ]
+
+    private func ensureShapeLayer(_ slot: inout CAShapeLayer?, in parent: CALayer, zPosition: CGFloat) -> CAShapeLayer {
+        let shape = slot ?? {
+            let s = CAShapeLayer()
+            s.zPosition = zPosition
+            s.actions = Self.noShapeActions
+            slot = s
+            return s
+        }()
+        if shape.superlayer !== parent {
+            parent.addSublayer(shape)
+        }
+        return shape
+    }
+
     override func updateLayer() {
         guard let layer else { return }
         // `draw(_:)` fills and strokes a path inset 0.5 pt. A 1 pt outline's
@@ -175,38 +201,41 @@ class PanelView: NSView {
         layer.backgroundColor = insetFill ? nil : fill?.cgColor
         layer.borderColor = outline?.cgColor
         layer.borderWidth = radius > 0 && outline != nil ? 1 : 0
-        guard !edges.isEmpty || (insetFill && fill != nil) else {
-            backgroundLayer.removeFromSuperlayer()
-            return
-        }
-        if backgroundLayer.superlayer !== layer {
-            backgroundLayer.zPosition = -1
-            backgroundLayer.actions = ["path": NSNull(), "fillColor": NSNull(), "bounds": NSNull(), "position": NSNull()]
-            layer.addSublayer(backgroundLayer)
-        }
-        backgroundLayer.frame = layer.bounds
-        let path = CGMutablePath()
+
         if insetFill, let fill {
-            backgroundLayer.fillColor = fill.cgColor
+            let shape = ensureShapeLayer(&backgroundLayer, in: layer, zPosition: -2)
+            shape.frame = layer.bounds
+            shape.fillColor = fill.cgColor
+            let path = CGMutablePath()
             let rect = layer.bounds.insetBy(dx: 0.5, dy: 0.5)
             if rect.width > 0 && rect.height > 0 {
                 let corner = max(0, min(radius, min(rect.width, rect.height) / 2))
                 path.addRoundedRect(in: rect, cornerWidth: corner, cornerHeight: corner)
             }
+            shape.path = path
         } else {
-            backgroundLayer.fillColor = edgeColor.cgColor
+            backgroundLayer?.removeFromSuperlayer()
         }
-        // AppKit flips a flipped view's layer geometry, so y runs down here too.
-        if edges.contains(.top) { path.addRect(CGRect(x: 0, y: 0, width: bounds.width, height: 1)) }
-        if edges.contains(.bottom) { path.addRect(CGRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1)) }
-        if edges.contains(.left) { path.addRect(CGRect(x: 0, y: 0, width: 1, height: bounds.height)) }
-        if edges.contains(.right) { path.addRect(CGRect(x: bounds.width - 1, y: 0, width: 1, height: bounds.height)) }
-        backgroundLayer.path = path
+
+        if !edges.isEmpty {
+            let shape = ensureShapeLayer(&edgeLayer, in: layer, zPosition: -1)
+            shape.frame = layer.bounds
+            shape.fillColor = edgeColor.cgColor
+            let path = CGMutablePath()
+            // AppKit flips a flipped view's layer geometry, so y runs down here too.
+            if edges.contains(.top) { path.addRect(CGRect(x: 0, y: 0, width: bounds.width, height: 1)) }
+            if edges.contains(.bottom) { path.addRect(CGRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1)) }
+            if edges.contains(.left) { path.addRect(CGRect(x: 0, y: 0, width: 1, height: bounds.height)) }
+            if edges.contains(.right) { path.addRect(CGRect(x: bounds.width - 1, y: 0, width: 1, height: bounds.height)) }
+            shape.path = path
+        } else {
+            edgeLayer?.removeFromSuperlayer()
+        }
     }
 
     override func layout() {
         super.layout()
-        if backgroundLayer.superlayer != nil, bounds.size != lastLaidOutSize {
+        if (backgroundLayer?.superlayer != nil || edgeLayer?.superlayer != nil), bounds.size != lastLaidOutSize {
             lastLaidOutSize = bounds.size
             needsDisplay = true
         }
@@ -214,9 +243,13 @@ class PanelView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         if radius > 0 {
-            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
-            if let fill { fill.setFill(); path.fill() }
-            if let outline { outline.setStroke(); path.lineWidth = 1; path.stroke() }
+            let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+            if rect.width > 0 && rect.height > 0 {
+                let corner = max(0, min(radius, min(rect.width, rect.height) / 2))
+                let path = NSBezierPath(roundedRect: rect, xRadius: corner, yRadius: corner)
+                if let fill { fill.setFill(); path.fill() }
+                if let outline { outline.setStroke(); path.lineWidth = 1; path.stroke() }
+            }
         } else if let fill {
             fill.setFill()
             bounds.fill()
