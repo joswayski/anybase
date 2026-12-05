@@ -890,43 +890,9 @@ async fn connect_client(profile: &ConnectionProfile, password: Option<&str>) -> 
     if matches!(profile.tls_mode, TlsMode::Disabled) {
         return connect_without_tls(profile, password).await;
     }
-    let mut connector = native_tls::TlsConnector::builder();
-    if let Some(path) = profile.ca_cert_path.as_deref() {
-        let pem = std::fs::read(path).map_err(|error| {
-            AppError::InvalidInput(format!("could not read CA certificate {path}: {error}"))
-        })?;
-        let certificates = pem::parse_many(&pem).map_err(|error| {
-            AppError::InvalidInput(format!("could not parse CA certificate {path}: {error}"))
-        })?;
-        if certificates.is_empty() {
-            return Err(AppError::InvalidInput(
-                "CA bundle contains no certificates".into(),
-            ));
-        }
-        for certificate in certificates {
-            if certificate.tag() != "CERTIFICATE" {
-                return Err(AppError::InvalidInput(
-                    "CA bundle must contain certificates only".into(),
-                ));
-            }
-            connector.add_root_certificate(
-                native_tls::Certificate::from_der(certificate.contents()).map_err(|error| {
-                    AppError::InvalidInput(format!("could not parse CA certificate: {error}"))
-                })?,
-            );
-        }
-    } else if matches!(profile.tls_mode, TlsMode::Preferred) {
-        // Preferred TLS falls back to plaintext anyway, so like libpq's
-        // sslmode=prefer (and MySQL and Redis here) it encrypts without
-        // verifying the server. Required, or a configured CA, verifies.
-        connector
-            .danger_accept_invalid_certs(true)
-            .danger_accept_invalid_hostnames(true);
-    }
-    let connector = connector
-        .build()
-        .map_err(|error| AppError::database(&error))?;
-    let make_connector = postgres_native_tls::MakeTlsConnector::new(connector);
+    let tls_config =
+        crate::tls::build_client_config(&profile.tls_mode, profile.ca_cert_path.as_deref())?;
+    let make_connector = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config);
     match base_config(profile, password).connect(make_connector).await {
         Ok((client, connection)) => {
             spawn_connection(connection);
@@ -1006,10 +972,16 @@ fn plaintext_fallback_may_help(error: &tokio_postgres::Error) -> bool {
     }
     let mut source = std::error::Error::source(error);
     while let Some(current) = source {
-        if current.downcast_ref::<native_tls::Error>().is_some() {
+        if current.downcast_ref::<rustls::Error>().is_some() {
             return true;
         }
         if let Some(io) = current.downcast_ref::<std::io::Error>() {
+            if io
+                .get_ref()
+                .is_some_and(|inner| inner.downcast_ref::<rustls::Error>().is_some())
+            {
+                return true;
+            }
             return matches!(
                 io.kind(),
                 std::io::ErrorKind::UnexpectedEof

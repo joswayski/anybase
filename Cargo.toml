@@ -9,24 +9,29 @@ license = "Apache-2.0"
 rust-version = "1.94"
 
 [workspace.dependencies]
+aws-lc-rs = { version = "1.19", features = ["prebuilt-nasm"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 directories = "6"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 keyring = "4.1"
-mysql_async = { version = "0.37", default-features = false, features = ["minimal", "native-tls-tls"] }
-native-tls = "0.2"
+mysql_async = { version = "0.37", default-features = false, features = ["minimal", "rustls-tls", "tls12", "aws-lc-rs"] }
 percent-encoding = "2"
-postgres-native-tls = "0.5"
-redis_rs = { package = "redis", version = "0.32", features = ["tokio-native-tls-comp"] }
+redis_rs = { package = "redis", version = "0.32", features = ["tokio-rustls-comp"] }
 rusqlite = { version = "0.38", features = ["bundled"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "sync", "time", "io-util"] }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 tracing = "0.1"
 url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
+webpki-roots = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

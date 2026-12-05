@@ -277,30 +277,17 @@ async fn open_connection(
     tls: bool,
 ) -> ConnectAttempt {
     let info = connection_info(profile, password, tls)?;
-    #[cfg(not(target_os = "android"))]
-    let connection = match profile.ca_cert_path.as_deref().filter(|_| tls) {
-        Some(path) => {
-            let connector = native_tls_connector(path)?;
-            connect_native_tls(&profile.host, profile.port, &info.redis, connector).await
-        }
-        None => Client::open(info)?.get_multiplexed_async_connection().await,
-    };
-    #[cfg(target_os = "android")]
     let connection = if tls {
-        let path = profile.ca_cert_path.as_deref().ok_or_else(|| {
-            AppError::InvalidInput("Android TLS requires the platform CA bundle".into())
-        })?;
-        let roots = std::fs::read(path).map_err(|error| {
-            AppError::InvalidInput(format!("could not read CA bundle: {error}"))
-        })?;
-        Client::build_with_tls(
-            info,
-            redis_rs::TlsCertificates {
-                client_tls: None,
-                root_cert: Some(roots),
-            },
-        )?
-        .get_multiplexed_async_connection()
+        let tls_config =
+            crate::tls::build_client_config(&profile.tls_mode, profile.ca_cert_path.as_deref())?;
+        let server_name = crate::tls::server_name(&profile.host)?;
+        connect_rustls(
+            &profile.host,
+            profile.port,
+            &info.redis,
+            tls_config,
+            server_name,
+        )
         .await
     } else {
         Client::open(info)?.get_multiplexed_async_connection().await
@@ -315,52 +302,21 @@ async fn open_connection(
         .map(|_| connection))
 }
 
-/// redis-rs's native-tls transport cannot take extra root certificates, so
-/// profiles with a CA file connect their own TLS stream, verified against the
-/// system roots plus that CA, like PostgreSQL profiles.
-#[cfg(not(target_os = "android"))]
-fn native_tls_connector(path: &str) -> AppResult<native_tls::TlsConnector> {
-    let pem = std::fs::read(path).map_err(|error| {
-        AppError::InvalidInput(format!("could not read CA certificate {path}: {error}"))
-    })?;
-    let certificates = pem::parse_many(&pem).map_err(|error| {
-        AppError::InvalidInput(format!("could not parse CA certificate {path}: {error}"))
-    })?;
-    if certificates.is_empty() {
-        return Err(AppError::InvalidInput(
-            "CA bundle contains no certificates".into(),
-        ));
-    }
-    let mut connector = native_tls::TlsConnector::builder();
-    for certificate in certificates {
-        if certificate.tag() != "CERTIFICATE" {
-            return Err(AppError::InvalidInput(
-                "CA bundle must contain certificates only".into(),
-            ));
-        }
-        connector.add_root_certificate(
-            native_tls::Certificate::from_der(certificate.contents()).map_err(|error| {
-                AppError::InvalidInput(format!("could not parse CA certificate: {error}"))
-            })?,
-        );
-    }
-    connector
-        .build()
-        .map_err(|error| AppError::InvalidInput(format!("could not use CA certificate: {error}")))
-}
-
-#[cfg(not(target_os = "android"))]
-async fn connect_native_tls(
+async fn connect_rustls(
     host: &str,
     port: u16,
     redis: &RedisConnectionInfo,
-    connector: native_tls::TlsConnector,
+    tls_config: rustls::ClientConfig,
+    server_name: rustls::pki_types::ServerName<'static>,
 ) -> redis_rs::RedisResult<MultiplexedConnection> {
     let tcp = tokio::net::TcpStream::connect((host, port)).await?;
     tcp.set_nodelay(true)?;
-    let stream = tokio_native_tls::TlsConnector::from(connector)
-        .connect(host, tcp)
-        .await?;
+    let stream = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_config))
+        .connect(server_name, tcp)
+        .await
+        .map_err(|error| {
+            std::io::Error::new(error.kind(), format!("TLS handshake failed: {error}"))
+        })?;
     let (connection, driver) = MultiplexedConnection::new_with_config(
         redis,
         stream,

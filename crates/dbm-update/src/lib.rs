@@ -325,10 +325,29 @@ pub fn day_label(timestamp: &str) -> Option<String> {
         .then(|| format!("{name} {day}, {year}"))
 }
 
+fn tls_config() -> std::sync::Arc<rustls::ClientConfig> {
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert);
+    }
+    if roots.is_empty() {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("default TLS protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    std::sync::Arc::new(config)
+}
+
 fn agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
+            .tls_config(tls_config())
             .timeout_connect(Duration::from_secs(15))
             .timeout_read(Duration::from_secs(60))
             .user_agent(concat!("dbm-native/", env!("CARGO_PKG_VERSION")))
@@ -929,6 +948,16 @@ mod tests {
                 &format!("{base}/DBM-Linux-x86_64.AppImage")
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn tls_provider_prefers_post_quantum_key_exchange() {
+        let _ = tls_config();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(
+            provider.kx_groups.first().map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
         );
     }
 }

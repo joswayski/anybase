@@ -514,13 +514,18 @@ fn database_message(error: mysql_async::Error) -> String {
 fn plaintext_fallback_may_help(error: &mysql_async::Error) -> bool {
     match error {
         mysql_async::Error::Io(mysql_async::IoError::Tls(_)) => true,
-        mysql_async::Error::Io(mysql_async::IoError::Io(error)) => matches!(
-            error.kind(),
-            std::io::ErrorKind::UnexpectedEof
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::BrokenPipe
-        ),
+        mysql_async::Error::Io(mysql_async::IoError::Io(error)) => {
+            error
+                .get_ref()
+                .is_some_and(|inner| inner.downcast_ref::<rustls::Error>().is_some())
+                || matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                )
+        }
         mysql_async::Error::Driver(
             mysql_async::DriverError::NoClientSslFlagFromServer
             | mysql_async::DriverError::ConnectionClosed,
@@ -566,6 +571,7 @@ fn base_opts(
 }
 
 fn ssl_opts(profile: &ConnectionProfile) -> AppResult<SslOpts> {
+    crate::tls::ensure_crypto_provider();
     let mut opts = SslOpts::default();
     if let Some(path) = profile.ca_cert_path.as_deref() {
         opts = opts.with_root_certs(vec![std::path::PathBuf::from(path).into()]);
