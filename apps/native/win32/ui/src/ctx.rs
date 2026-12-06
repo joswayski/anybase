@@ -274,6 +274,9 @@ pub struct Context {
     pub(crate) open_popup: Option<Id>,
     popup_area: Option<Rect>,
     popup_area_next: Option<Rect>,
+    /// True from a press outside an open popup until that press is released,
+    /// so dismissing a dropdown inside a modal does not also dismiss the modal.
+    popup_dismissed: bool,
     tip_id: Option<(Id, f64)>,
     // Frame input.
     events: Vec<Event>,
@@ -331,6 +334,7 @@ impl Context {
             open_popup: None,
             popup_area: None,
             popup_area_next: None,
+            popup_dismissed: false,
             tip_id: None,
             events: Vec::new(),
             pressed: None,
@@ -395,6 +399,8 @@ impl Context {
                     self.active_secondary = None;
                     self.active_middle = None;
                     self.drag_started = false;
+                    self.memory.remove(&Id::new("popup-closing"));
+                    self.popup_dismissed = false;
                 }
                 Event::PointerButton {
                     pos,
@@ -421,6 +427,8 @@ impl Context {
                     self.active_middle = None;
                     self.drag_started = false;
                     self.window_focused = false;
+                    self.memory.remove(&Id::new("popup-closing"));
+                    self.popup_dismissed = false;
                 }
                 Event::FocusGained => self.window_focused = true,
                 Event::CloseRequested => self.close_requested = true,
@@ -461,6 +469,10 @@ impl Context {
                 self.memory
                     .insert(Id::new("popup-closing"), Box::new(self.open_popup));
                 self.open_popup = None;
+                self.popup_dismissed = true;
+            } else {
+                self.memory.remove(&Id::new("popup-closing"));
+                self.popup_dismissed = false;
             }
         }
         self.list.clear();
@@ -572,6 +584,8 @@ impl Context {
             self.active = None;
             self.active_secondary = None;
             self.active_middle = None;
+            self.memory.remove(&Id::new("popup-closing"));
+            self.popup_dismissed = false;
         }
         // Tooltip after a short hover.
         let tip = TIP.with(|t| t.borrow_mut().take());
@@ -1034,6 +1048,9 @@ impl Context {
                 CursorIcon::NotAllowed
             };
         }
+        if r.clicked || r.secondary_clicked || r.middle_clicked || r.double_clicked {
+            self.unstable = true;
+        }
         r.lost_focus = self.lost_pending == Some(id) && self.focus != Some(id);
         r
     }
@@ -1122,11 +1139,17 @@ impl Context {
         self.open_popup == Some(id)
     }
 
+    /// Whether the current press/release gesture just closed an open popup.
+    pub fn popup_dismissed(&self) -> bool {
+        self.popup_dismissed
+    }
+
     /// Toggles a popup; a press that just closed it (outside its area, on
     /// its own trigger) doesn't reopen it.
     pub fn toggle_popup(&mut self, id: Id) {
         let just_closed = self.data::<Option<Id>>(Id::new("popup-closing")).flatten() == Some(id);
         self.remove_data(Id::new("popup-closing"));
+        let prev = self.open_popup;
         if self.open_popup == Some(id) || just_closed {
             self.open_popup = None;
         } else {
@@ -1134,14 +1157,23 @@ impl Context {
             self.popup_area_next = None;
             self.popup_area = None;
         }
+        if self.open_popup != prev {
+            self.unstable = true;
+        }
     }
 
     pub fn open_popup(&mut self, id: Id) {
+        if self.open_popup != Some(id) {
+            self.unstable = true;
+        }
         self.open_popup = Some(id);
         self.popup_area = None;
     }
 
     pub fn close_popup(&mut self) {
+        if self.open_popup.is_some() {
+            self.unstable = true;
+        }
         self.open_popup = None;
     }
 
@@ -1206,9 +1238,14 @@ mod tests {
                 time: 0.0,
                 modifiers: Modifiers::NONE,
             });
-            let r = f(ctx);
+            let mut next = f(ctx);
             ctx.end_frame();
-            return r;
+            next.clicked |= r.clicked;
+            next.secondary_clicked |= r.secondary_clicked;
+            next.middle_clicked |= r.middle_clicked;
+            next.double_clicked |= r.double_clicked;
+            next.pressed |= r.pressed;
+            return next;
         }
         r
     }
@@ -1378,5 +1415,110 @@ mod tests {
             .map(|n| n.parent)
             .collect();
         assert_eq!(insides, vec![Some(groups[0]), Some(groups[1])]);
+    }
+
+    #[test]
+    fn clicking_outside_popup_does_not_block_reopening_on_next_click() {
+        let mut c = ctx();
+        let trigger = Rect::from_ltrb(0.0, 0.0, 80.0, 28.0);
+        let menu = Rect::from_ltrb(0.0, 30.0, 120.0, 110.0);
+        let popup_id = Id::new("combo");
+        let ui_pass = |c: &mut Context| {
+            let r = button(c, "trigger", trigger, Layer::Background);
+            if r.clicked {
+                c.toggle_popup(popup_id);
+            }
+            if c.is_popup_open(popup_id) {
+                c.set_popup_area(menu);
+            }
+            r
+        };
+        let on_trigger = pos2(20.0, 14.0);
+        let outside = pos2(250.0, 200.0);
+        // Open popup.
+        frame(&mut c, vec![Event::PointerMoved(on_trigger)], ui_pass);
+        frame(
+            &mut c,
+            vec![press(on_trigger, true), press(on_trigger, false)],
+            ui_pass,
+        );
+        assert!(c.is_popup_open(popup_id));
+        // Dismiss popup by clicking outside on empty background.
+        frame(&mut c, vec![Event::PointerMoved(outside)], ui_pass);
+        frame(
+            &mut c,
+            vec![press(outside, true), press(outside, false)],
+            ui_pass,
+        );
+        assert!(!c.is_popup_open(popup_id));
+        // Next click on the trigger must reopen on the first try.
+        frame(&mut c, vec![Event::PointerMoved(on_trigger)], ui_pass);
+        frame(
+            &mut c,
+            vec![press(on_trigger, true), press(on_trigger, false)],
+            ui_pass,
+        );
+        assert!(c.is_popup_open(popup_id));
+    }
+
+    #[test]
+    fn dismissing_popup_suppresses_modal_backdrop_click_for_that_release() {
+        let mut c = ctx();
+        let screen = Rect::from_ltrb(0.0, 0.0, 400.0, 300.0);
+        let menu = Rect::from_ltrb(50.0, 50.0, 150.0, 120.0);
+        let popup_id = Id::new("tls-combo");
+        c.open_popup(popup_id);
+        c.set_popup_area(menu);
+
+        let outside = pos2(300.0, 200.0);
+        let backdrop_dismissed_modal = std::cell::Cell::new(false);
+        let run = |c: &mut Context| {
+            let r = button(c, "backdrop", screen, Layer::Modal);
+            if r.clicked && !c.popup_dismissed() {
+                backdrop_dismissed_modal.set(true);
+            }
+            if c.is_popup_open(popup_id) {
+                c.set_popup_area(menu);
+            }
+            r
+        };
+        frame(&mut c, vec![Event::PointerMoved(outside)], run);
+        frame(&mut c, vec![press(outside, true)], run);
+        assert!(!c.is_popup_open(popup_id));
+        frame(&mut c, vec![press(outside, false)], run);
+        assert!(
+            !backdrop_dismissed_modal.get(),
+            "closing popup must not also dismiss modal"
+        );
+        // A second click on the backdrop now dismisses the modal.
+        frame(
+            &mut c,
+            vec![press(outside, true), press(outside, false)],
+            run,
+        );
+        assert!(backdrop_dismissed_modal.get());
+    }
+
+    #[test]
+    fn click_requests_rerun_so_state_change_paints_immediately() {
+        let mut c = ctx();
+        let rect = Rect::from_ltrb(0.0, 0.0, 60.0, 28.0);
+        let p = pos2(20.0, 14.0);
+        frame(&mut c, vec![Event::PointerMoved(p)], |c| {
+            button(c, "toggle", rect, Layer::Background)
+        });
+        frame(&mut c, vec![press(p, true)], |c| {
+            button(c, "toggle", rect, Layer::Background)
+        });
+        c.begin_frame(RawInput {
+            events: vec![press(p, false)],
+            screen: Vec2 { x: 400.0, y: 300.0 },
+            time: 0.0,
+            modifiers: Modifiers::NONE,
+        });
+        let r = button(&mut c, "toggle", rect, Layer::Background);
+        let out = c.end_frame();
+        assert!(r.clicked);
+        assert!(out.rerun);
     }
 }

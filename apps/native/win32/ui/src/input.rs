@@ -118,3 +118,88 @@ pub struct RawInput {
     pub time: f64,
     pub modifiers: Modifiers,
 }
+
+/// Drains one frame's worth of queued input events without coalescing multiple
+/// pointer button presses or releases into the same frame. If a rapid double
+/// click (`Down, Up, DblClk, Up`) or release-then-press (`Up, Down`) arrives
+/// while a frame is presenting, the second interaction stays queued for the
+/// very next frame instead of being dropped.
+pub fn take_frame_events(queue: &mut Vec<Event>) -> Vec<Event> {
+    let mut saw_press = false;
+    let mut saw_release = false;
+    let mut split = queue.len();
+    for (i, event) in queue.iter().enumerate() {
+        if let Event::PointerButton { pressed, .. } = event {
+            if *pressed {
+                if saw_press || saw_release {
+                    split = i;
+                    break;
+                }
+                saw_press = true;
+            } else {
+                if saw_release {
+                    split = i;
+                    break;
+                }
+                saw_release = true;
+            }
+        }
+    }
+    if split == queue.len() {
+        std::mem::take(queue)
+    } else {
+        queue.drain(..split).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::pos2;
+
+    fn btn(pressed: bool, double: bool) -> Event {
+        Event::PointerButton {
+            pos: pos2(10.0, 10.0),
+            button: Button::Primary,
+            pressed,
+            double,
+        }
+    }
+
+    #[test]
+    fn keeps_single_click_pair_in_one_frame() {
+        let mut q = vec![
+            Event::PointerMoved(pos2(10.0, 10.0)),
+            btn(true, false),
+            btn(false, false),
+        ];
+        let batch = take_frame_events(&mut q);
+        assert_eq!(batch.len(), 3);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn splits_rapid_double_click_across_two_frames() {
+        let mut q = vec![
+            btn(true, false),
+            btn(false, false),
+            btn(true, true),
+            btn(false, false),
+        ];
+        let first = take_frame_events(&mut q);
+        assert_eq!(first, vec![btn(true, false), btn(false, false)]);
+        let second = take_frame_events(&mut q);
+        assert_eq!(second, vec![btn(true, true), btn(false, false)]);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn splits_release_followed_by_next_press() {
+        let mut q = vec![btn(false, false), btn(true, false)];
+        let first = take_frame_events(&mut q);
+        assert_eq!(first, vec![btn(false, false)]);
+        let second = take_frame_events(&mut q);
+        assert_eq!(second, vec![btn(true, false)]);
+        assert!(q.is_empty());
+    }
+}

@@ -500,7 +500,7 @@ pub fn menu_trigger(ui: &mut Ui, label: &str, tooltip: &str) -> Response {
 /// `.icon-toggle`: 30×28; on shows an accent-soft fill and accent icon.
 pub fn toggle(ui: &mut Ui, icon: Icon, on: bool, tooltip: &str) -> Response {
     let rect = ui.allocate(vec2(30.0, 28.0));
-    let id = ui.make_id(("toggle", tooltip));
+    let id = ui.make_id(("toggle", icon as u8));
     let r = ui.interact(rect, id, Sense::CLICK).on_hover_text(tooltip);
     ui.a11y_with(|| {
         let mut node = Node::new(id.0, Role::Button, tooltip, rect);
@@ -933,7 +933,7 @@ pub fn modal_with_footer<R>(
             id.with("backdrop"),
             Sense::CLICK.unfocusable().plain(),
         );
-        backdrop_clicked = r.clicked;
+        backdrop_clicked = r.clicked && !ui.ctx.popup_dismissed();
         ui.painter()
             .rect_filled(screen, 0.0, Color32::from_black_alpha(140));
         let height: f32 = ui.ctx.data(id.with("height")).unwrap_or(200.0);

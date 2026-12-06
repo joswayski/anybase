@@ -468,7 +468,7 @@ impl State {
             self.size_px.0 as f32 / self.scale,
             self.size_px.1 as f32 / self.scale,
         );
-        let mut events = std::mem::take(&mut self.events);
+        let mut events = crate::input::take_frame_events(&mut self.events);
         let close_requested = events.iter().any(|e| matches!(e, Event::CloseRequested));
         let mut output = None;
         for pass in 0..4 {
@@ -605,7 +605,7 @@ impl State {
         self.next_frame = out
             .repaint_after
             .map(|s| Instant::now() + std::time::Duration::from_secs_f64(s.max(0.0)));
-        if out.repaint_after == Some(0.0) {
+        if out.repaint_after == Some(0.0) || !self.events.is_empty() {
             self.dirty = true;
         }
     }

@@ -544,6 +544,7 @@ impl Workbench {
                 } else {
                     "Import URL…"
                 })
+                .id(Id::new("profile-import-toggle"))
                 .min_width(112.0);
                 let w = (ui.available_width() - import.width(ui) - ui.spacing.x).max(1.0);
                 TextEdit::singleline(Id::new("profile-url-preview"), &mut text)
@@ -736,6 +737,7 @@ impl Workbench {
                     c.horizontal(32.0, |ui| {
                         let toggle =
                             secondary_button(if form.show_password { "Hide" } else { "Show" })
+                                .id(Id::new("profile-show-password"))
                                 .min_width(64.0);
                         let w = (ui.available_width() - toggle.width(ui) - ui.spacing.x).max(1.0);
                         let o =
@@ -936,7 +938,12 @@ fn profile_buttons(
             (_, true) => "Connecting…",
             _ => "Save & connect",
         };
-        if primary_button(label).enabled(!busy).show(&mut row).clicked {
+        if primary_button(label)
+            .id(Id::new("profile-save"))
+            .enabled(!busy)
+            .show(&mut row)
+            .clicked
+        {
             *save = true;
         }
         let testing = busy && !form.saving;
@@ -945,6 +952,7 @@ fn profile_buttons(
         } else {
             "Test connection"
         })
+        .id(Id::new("profile-test"))
         .enabled(!busy)
         .show(&mut row)
         .clicked
