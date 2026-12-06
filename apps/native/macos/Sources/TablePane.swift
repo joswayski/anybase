@@ -10,6 +10,7 @@ protocol TableHost: AnyObject {
     func saveChanges(_ tab: WorkTab)
     func exportTable(_ tab: WorkTab)
     func copyText(_ text: String)
+    func showToast(_ text: String, success: Bool)
     /// Rows written so far by this tab's running export.
     func exportProgress(_ tab: WorkTab) -> Int?
     func isReadOnly(_ tab: WorkTab) -> Bool
@@ -46,6 +47,13 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
     private lazy var inspectorButton = GButton("", icon: .inspector, style: .icon,
                                                tooltip: "Row inspector") { [weak self] in self?.toggleInspector() }
 
+    private let filtersPanel = PanelView(fill: Graphite.chrome, edges: [.bottom])
+    private let statusPanel = PanelView(fill: Graphite.chrome, edges: [.top])
+    private var messageBelowFilters: NSLayoutConstraint?
+    private var messageBelowToolbar: NSLayoutConstraint?
+    private var bodyBelowToolbar: NSLayoutConstraint?
+    private var pendingAboveStatus: NSLayoutConstraint?
+    private var pendingAtBottom: NSLayoutConstraint?
     private let filterRows = vstack([], spacing: 6)
     private let limitField = GTextField("200", mono: true)
     private let sortColumn = GPopUp(width: 180)
@@ -129,7 +137,7 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         toolbar.pin(toolbarRow, insets: NSEdgeInsets(top: 0, left: 14, bottom: 1, right: 12))
         toolbar.heightAnchor.constraint(equalToConstant: Graphite.toolbarHeight).isActive = true
 
-        let filters = PanelView(fill: Graphite.chrome, edges: [.bottom])
+        let filters = filtersPanel
         limitField.onCommit = { [weak self] text in self?.applyLimit(text) }
         let limitStepper = LimitStepper { [weak self] amount in self?.stepLimit(amount) }
         // `.limit-input-wrap`: an 84 pt field with the stepper inside it.
@@ -235,7 +243,7 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         pendingBar.pin(pendingRow, insets: NSEdgeInsets(top: 1, left: 14, bottom: 0, right: 14))
         pendingBar.heightAnchor.constraint(equalToConstant: Graphite.pendingBarHeight).isActive = true
 
-        let status = PanelView(fill: Graphite.chrome, edges: [.top])
+        let status = statusPanel
         let statusRow = hstack([statusRows, spacer(), perPage, previousButton, pageLabel, nextButton], spacing: 8)
         statusRow.setCustomSpacing(14, after: perPage)
         status.pin(statusRow, insets: NSEdgeInsets(top: 1, left: 14, bottom: 0, right: 10))
@@ -254,12 +262,16 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         }
         pendingHeight = pendingBar.heightAnchor.constraint(equalToConstant: 0)
         pendingBar.constraints.filter { $0.firstAttribute == .height && $0.secondItem == nil }.forEach { $0.isActive = false }
+        messageBelowFilters = messageView.topAnchor.constraint(equalTo: filters.bottomAnchor, constant: 8)
+        messageBelowToolbar = messageView.topAnchor.constraint(equalTo: toolbar.bottomAnchor, constant: 8)
+        pendingAboveStatus = pendingBar.bottomAnchor.constraint(equalTo: status.topAnchor)
+        pendingAtBottom = pendingBar.bottomAnchor.constraint(equalTo: bottomAnchor)
         NSLayoutConstraint.activate([
             toolbar.topAnchor.constraint(equalTo: topAnchor),
             filters.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
-            messageView.topAnchor.constraint(equalTo: filters.bottomAnchor, constant: 8),
+            messageBelowFilters!,
             pendingBar.topAnchor.constraint(equalTo: body.bottomAnchor),
-            status.topAnchor.constraint(equalTo: pendingBar.bottomAnchor),
+            pendingAboveStatus!,
             status.bottomAnchor.constraint(equalTo: bottomAnchor),
             pendingHeight,
         ])
@@ -270,6 +282,7 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
             stack.setHuggingPriority(.required, for: .vertical)
         }
         bodyBelowFilters = body.topAnchor.constraint(equalTo: filters.bottomAnchor)
+        bodyBelowToolbar = body.topAnchor.constraint(equalTo: toolbar.bottomAnchor)
         bodyBelowMessage = body.topAnchor.constraint(equalTo: messageView.bottomAnchor, constant: 8)
         bodyBelowFilters?.isActive = true
         messageView.onDismiss = { [weak self] in
@@ -289,11 +302,16 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
     func updateExportProgress() {
         let page = state.page
         let exporting = host?.isExporting(tab) ?? false
-        if exporting {
+        if state.isQueryResult {
+            exportButton.title = exporting ? "Saving…" : "Save CSV"
+            exportButton.toolTip = "Save the displayed query results to a CSV file"
+        } else if exporting {
             let done = host?.exportProgress(tab) ?? 0
             exportButton.title = "Exporting \(formatCount(done))\(page?.total.map { " / \(formatCount($0))" } ?? "")…"
+            exportButton.toolTip = "Prompts for a location and exports every filtered row"
         } else {
             exportButton.title = "Export all\(page?.total.map { " (\(formatCount($0)))" } ?? "")"
+            exportButton.toolTip = "Prompts for a location and exports every filtered row"
         }
         exportButton.isEnabled = page != nil && !state.loading && !exporting
     }
@@ -301,19 +319,37 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
     func reload() {
         let state = self.state
         let page = state.page
+        let isQueryResult = state.isQueryResult
         titleSchema.stringValue = tab.target?.schema ?? ""
         titleTable.stringValue = ".\(tab.target?.table ?? "")"
-        if let page {
+        if isQueryResult {
+            if state.queryTruncated, let page {
+                meta.stringValue = "Showing first \(formatCount(page.rows.count)) rows."
+            } else if !state.queryNotices.isEmpty {
+                meta.stringValue = state.queryNotices.joined(separator: " · ")
+            } else {
+                meta.stringValue = ""
+            }
+        } else if let page {
             meta.stringValue = "\(page.total.map(formatCount) ?? "—") rows · \(page.columns.count) columns"
         } else {
             meta.stringValue = ""
         }
         state.loading ? spinner.startAnimation(nil) : spinner.stopAnimation(nil)
+        refreshButton.isHidden = isQueryResult
         refreshButton.title = state.loading ? "Refreshing…" : "Refresh"
         refreshButton.isEnabled = !state.loading
-        copyButton.title = "Copy visible (\(state.copyableRowCount))"
+        let copyPrefix = isQueryResult ? "Copy results" : "Copy visible"
+        copyButton.setCopyTitle("\(copyPrefix) (\(formatCount(state.copyableRowCount)))")
+        copyButton.toolTip = isQueryResult
+            ? "Copy the displayed query results to the clipboard as CSV, including column headers"
+            : "Copies only the current preview page"
         copyButton.isEnabled = page != nil && !state.loading
         updateExportProgress()
+        filtersPanel.isHidden = isQueryResult
+        statusPanel.isHidden = isQueryResult
+        pendingAboveStatus?.isActive = !isQueryResult
+        pendingAtBottom?.isActive = isQueryResult
         selectionButton.title = "\(state.selected.count) selected"
         selectionButton.isHidden = state.selected.isEmpty
         inspectorButton.isOn = state.inspectorOpen
@@ -324,7 +360,7 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         // A load replaces the rows, so an open cell editor would stage its
         // text onto whatever row lands at the same index.
         if state.loading { endEditingOverlay() }
-        reloadFilters()
+        if !isQueryResult { reloadFilters() }
         reloadGridColumns()
         let revisionKey = (state: ObjectIdentifier(state), revision: state.dataRevision)
         if editor == nil, loadedRevision?.state != revisionKey.state || loadedRevision?.revision != revisionKey.revision {
@@ -497,8 +533,9 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
             columnSignature = ""
             return
         }
-        let order = state.effectiveOrder
-        let signature = page.columns.map { "\($0.name):\($0.dataType)" }.joined(separator: ",")
+        let sortable = !state.isQueryResult
+        let order = sortable ? state.effectiveOrder : nil
+        let signature = page.columns.map { "\($0.name):\($0.dataType)" }.joined(separator: ",") + "|\(sortable)"
         if signature != columnSignature {
             columnSignature = signature
             adjustingColumns = true
@@ -510,7 +547,7 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
             grid.tableColumns.forEach(grid.removeTableColumn)
             for (index, column) in page.columns.enumerated() {
                 grid.addGridColumn(id: String(index), title: column.name, dataType: column.dataType,
-                                   primaryKey: page.primaryKey.contains(column.name),
+                                   primaryKey: state.isPrimaryKeyColumn(index),
                                    width: defaultColumnWidth(column), rightAligned: column.numeric)
             }
         }
@@ -641,6 +678,7 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         cell.value = state.value(row: row, column: index)
         cell.collapsed = state.collapsedColumns.contains(index)
         cell.columnAction = actionColumn.map { $0 == index ? GridCellView.ColumnAction.target : .dimmed } ?? GridCellView.ColumnAction.none
+        cell.onCopy = { [weak self] in self?.host?.showToast("Copied value.", success: true) }
         return cell
     }
 
@@ -671,6 +709,7 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
     }
 
     func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
+        guard !state.isQueryResult else { return }
         endEditingOverlay()
         guard let page = state.page, let index = Int(tableColumn.identifier.rawValue), page.columns.indices.contains(index) else { return }
         guard state.pending.isEmpty else { showMessage(.error(pendingRefreshError)); return }
@@ -685,9 +724,10 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
 
     @objc private func doubleClicked() {
         let row = grid.clickedRow, column = grid.clickedColumn
-        guard editable, let page = state.page,
+        let readOnly = host?.isReadOnly(tab) ?? true
+        guard let page = state.page,
               page.rows.indices.contains(row), page.columns.indices.contains(column),
-              !page.primaryKey.contains(page.columns[column].name), state.pending[row]?.deleted != true,
+              state.isEditableColumn(column, readOnly: readOnly), state.pending[row]?.deleted != true,
               !state.collapsedColumns.contains(column) else { return }
         if let size = largeValueSize(state.value(row: row, column: column)) {
             showMessage(.error("This \(size) value is too large to edit in the grid; update it with a query."))
@@ -805,14 +845,16 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
     private func copyVisible() {
         let rows = state.copyableRows
         host?.copyText(state.csv(rows))
-        showMessage(.notice("Copied \(rows.count) visible \(rows.count == 1 ? "row" : "rows") as CSV."))
+        copyButton.flashCopied()
+        let which = state.isQueryResult ? "result" : "visible"
+        host?.showToast("Copied \(formatCount(rows.count)) \(which) \(rows.count == 1 ? "row" : "rows") as CSV.", success: true)
     }
 
     private func copySelected() {
         let rows = state.selected.filter { state.pending[$0]?.deleted != true }
         guard !rows.isEmpty else { return }
         host?.copyText(state.csv(Array(rows)))
-        showMessage(.notice("Copied \(rows.count) selected \(rows.count == 1 ? "row" : "rows") as CSV."))
+        host?.showToast("Copied \(formatCount(rows.count)) selected \(rows.count == 1 ? "row" : "rows") as CSV.", success: true)
     }
 
     private func export() {
@@ -888,7 +930,11 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
 
     private func layoutMessage() {
         let visible = !messageView.isHidden
-        bodyBelowFilters?.isActive = !visible
+        let isQueryResult = state.isQueryResult
+        messageBelowFilters?.isActive = !isQueryResult
+        messageBelowToolbar?.isActive = isQueryResult
+        bodyBelowFilters?.isActive = !visible && !isQueryResult
+        bodyBelowToolbar?.isActive = !visible && isQueryResult
         bodyBelowMessage?.isActive = visible
     }
 
@@ -1122,12 +1168,14 @@ final class InspectorView: PanelView {
         }
         for (index, column) in page.columns.enumerated() where editors.indices.contains(index) {
             let field = editors[index]
-            let isKey = page.primaryKey.contains(column.name)
+            let isKey = state.isPrimaryKeyColumn(index)
+            let canEdit = state.isEditableColumn(index, readOnly: !editable)
+            let isComputed = state.queryEdit.map { !$0.columnMapping.indices.contains(index) || $0.columnMapping[index] == nil } ?? false
             let original: Any = page.rows[row].indices.contains(index) ? page.rows[row][index] : NSNull()
             let current = state.value(row: row, column: index)
             let changed = !deleted && pending != nil && !jsonValuesEqual(current, original)
             let large = largeValueSize(current)
-            let readOnly = !editable || isKey || deleted || large != nil
+            let readOnly = !canEdit || isKey || deleted || large != nil
             field.isEditable = !readOnly
             field.textColor = readOnly ? Graphite.muted : Graphite.text
             if let cell = field.cell as? GTextFieldCell {
@@ -1142,6 +1190,7 @@ final class InspectorView: PanelView {
                 field.needsDisplay = true
             }
             notes[index].stringValue = isKey ? "Primary key"
+                : isComputed ? "Read-only"
                 : large.map { "\($0) — too large to edit here" } ?? (changed ? "was \(displayValue(original))" : "")
             notes[index].textColor = changed ? Graphite.modified : Graphite.faint
             if rowChanged || field.currentEditor() == nil {

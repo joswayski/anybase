@@ -799,27 +799,43 @@ impl Workbench {
             }
             Payload::Mutation(result) => {
                 let Some(tab) = target else { return };
+                let is_query_result = self
+                    .tables
+                    .get(&tab)
+                    .is_some_and(TableState::is_query_result);
                 if let Some(state) = self.tables.get_mut(&tab) {
                     state.pending.clear();
                     state.drafts.clear();
                 }
-                self.load_table(tab);
-                if result.conflicts.is_empty() {
+                let post_message = if result.conflicts.is_empty() {
                     let noun = if result.applied == 1 {
                         "change"
                     } else {
                         "changes"
                     };
-                    let notice = format!("{} {noun} saved.", result.applied);
-                    self.table_notice(tab, Message::notice(notice, self.now));
+                    Message::notice(format!("{} {noun} saved.", result.applied), self.now)
                 } else {
-                    self.table_error(
-                        tab,
+                    Message::error(
                         format!(
                             "{} row conflict(s); the table was refreshed.",
                             result.conflicts.len()
                         ),
-                    );
+                        self.now,
+                    )
+                };
+                if is_query_result {
+                    if let Some(sql) = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab)
+                        .and_then(|t| t.last_executed.as_deref().map(str::to_owned))
+                    {
+                        self.run_query(tab, sql, true, true);
+                    }
+                    self.query_errors.insert(tab, post_message);
+                } else {
+                    self.load_table(tab);
+                    self.table_notice(tab, post_message);
                 }
             }
             Payload::Exported(path, rows) => {
@@ -908,8 +924,9 @@ impl Workbench {
             .as_deref()
             .and_then(|sql| resolve_full_table_select(sql, tree));
         let embedded = tab.embedded.is_some();
+        let editable = (!embedded).then(|| result.editable.clone()).flatten();
         self.query_results.insert(tab_id, Arc::new(result));
-        self.tables.remove(&tab_id);
+        let previous = self.tables.remove(&tab_id);
         if embedded {
             let state = match self.restoring_pages.remove(&tab_id) {
                 Some(page) => self.restored_table(tab_id, page),
@@ -917,6 +934,38 @@ impl Workbench {
             };
             self.tables.insert(tab_id, state);
             self.load_table(tab_id);
+        } else if let Some(edit) = editable {
+            let result = &self.query_results[&tab_id];
+            let mut state = TableState::from_query_result(result, edit, previous.as_ref());
+            if let Some(page) = self.restoring_pages.remove(&tab_id)
+                && !page.pending.is_empty()
+            {
+                self.restoring_edits.insert(tab_id, page.pending);
+            }
+            if let Some(edits) = self.restoring_edits.remove(&tab_id)
+                && let Some(page) = state.page.clone()
+            {
+                let (matched, missing) = session::match_rows(&page, edits);
+                for (row, edit) in matched {
+                    state.pending.insert(
+                        row,
+                        PendingRow {
+                            original: edit.original,
+                            changes: edit.changes,
+                            primary_key: edit.primary_key,
+                            xmin: edit.xmin,
+                            deleted: edit.deleted,
+                        },
+                    );
+                }
+                if missing > 0 {
+                    state.message = Some(Message::error(
+                        session::missing_rows_message(missing),
+                        self.now,
+                    ));
+                }
+            }
+            self.tables.insert(tab_id, state);
         }
         self.queue_history(Some(tab_id));
     }
@@ -1232,7 +1281,12 @@ impl Workbench {
         self.queued
             .retain(|q| q.meta.tab.is_none_or(|tab| !removed.contains(&tab)));
         for tab in self.tabs.iter_mut().filter(|t| t.profile_id == profile) {
-            if tab.embedded.take().is_some() {
+            let had_table = tab.embedded.take().is_some()
+                || self
+                    .tables
+                    .get(&tab.id)
+                    .is_some_and(TableState::is_query_result);
+            if had_table {
                 self.tables.remove(&tab.id);
                 self.query_results.remove(&tab.id);
                 self.choosing_export.remove(&tab.id);
@@ -1365,7 +1419,8 @@ impl Workbench {
         })
     }
 
-    /// The table a tab edits: its own, or the one its last `SELECT *` named.
+    /// The table a tab edits: its own, the one its last `SELECT *` named,
+    /// or the single backing table of an editable query result.
     pub fn table_target(&self, tab_id: u64) -> Option<(Uuid, String, String)> {
         let tab = self.tabs.iter().find(|t| t.id == tab_id)?;
         match &tab.kind {
@@ -1375,6 +1430,12 @@ impl Workbench {
             TabKind::Query => tab
                 .embedded
                 .clone()
+                .or_else(|| {
+                    self.tables
+                        .get(&tab_id)
+                        .and_then(|s| s.query_edit.as_ref())
+                        .map(|e| (e.metadata.schema.clone(), e.metadata.table.clone()))
+                })
                 .map(|(schema, table)| (tab.profile_id, schema, table)),
         }
     }
@@ -1477,12 +1538,15 @@ impl Workbench {
             mutations: state
                 .pending
                 .values()
-                .map(|p| RowMutation {
-                    original: p.original.clone(),
-                    changes: p.changes.clone(),
-                    primary_key: p.primary_key.clone(),
-                    xmin: p.xmin.clone(),
-                    deleted: p.deleted,
+                .map(|p| match &state.query_edit {
+                    Some(edit) => edit.to_row_mutation(&p.original, &p.changes, p.deleted),
+                    None => RowMutation {
+                        original: p.original.clone(),
+                        changes: p.changes.clone(),
+                        primary_key: p.primary_key.clone(),
+                        xmin: p.xmin.clone(),
+                        deleted: p.deleted,
+                    },
                 })
                 .collect(),
         })
@@ -1790,10 +1854,13 @@ impl Workbench {
                         TabKind::Query => None,
                     },
                     sql: tab.sql.clone(),
-                    embedded_sql: tab
-                        .embedded
-                        .as_ref()
-                        .and_then(|_| tab.last_executed.as_deref().map(str::to_owned)),
+                    embedded_sql: (tab.embedded.is_some()
+                        || self
+                            .tables
+                            .get(&tab.id)
+                            .is_some_and(|t| t.is_query_result() && !t.pending.is_empty()))
+                    .then(|| tab.last_executed.as_deref().map(str::to_owned))
+                    .flatten(),
                     collapsed: tab.collapsed,
                     page: page.or_else(|| self.restoring_pages.get(&tab.id).cloned()),
                 }

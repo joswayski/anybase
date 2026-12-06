@@ -13,9 +13,9 @@ use crate::models::{
     ConnectionProfile, DatabaseEngine, DatabaseRef, FilterCondition, FilterOperator,
     MutationResult, OrderSpec, ProfileSummary, QueryColumn, QueryHistoryEntry, QueryRequest,
     QueryResponse, SaveProfileInput, SchemaNode, TableColumn, TableMetadata, TablePage,
-    TablePageRequest, TlsMode, WorkspaceInfo,
+    TablePageRequest, TlsMode, WorkspaceInfo, build_editable_query_result, is_editable_query_sql,
 };
-use crate::sql_text::display_value;
+use crate::sql_text::{display_value, resolve_full_table_select};
 
 pub const SAVE_REFUSED: &str = "Demo fixture: saving is disabled. Staged edits have been retained.";
 
@@ -246,9 +246,38 @@ impl DemoStore {
         let sql = request.sql.trim_start().to_lowercase();
         let first = sql.split_whitespace().next().unwrap_or_default().to_owned();
         let redis = self.engine(request.profile_id) == DatabaseEngine::Redis;
-        let (columns, rows, affected, duration) = if !redis && contains_word(&sql, "select") {
+        let (columns, rows, affected, duration, editable) = if !redis
+            && let Some((schema, table)) =
+                self.demo_filtered_table(request.profile_id, &request.sql)
+        {
+            let page = table_page(&TablePageRequest {
+                profile_id: request.profile_id,
+                schema,
+                table,
+                offset: 0,
+                limit: 5,
+                filters: vec![],
+                order_by: None,
+                include_total: Some(false),
+            });
+            let cols: Vec<QueryColumn> = page
+                .metadata
+                .columns
+                .iter()
+                .map(|c| column(&c.name, &c.data_type))
+                .collect();
+            let count = cols.len();
+            let rows: Vec<Vec<Value>> = page
+                .rows
+                .into_iter()
+                .map(|r| r.into_iter().take(count).collect())
+                .collect();
+            let editable =
+                build_editable_query_result(page.metadata, (0..count).map(Some).collect(), &rows);
+            (cols, rows, None, 17, editable)
+        } else if !redis && contains_word(&sql, "select") {
             let (columns, rows) = revenue_report();
-            (columns, rows, None, 41)
+            (columns, rows, None, 41, None)
         } else if [
             "select", "show", "with", "values", "ping", "get", "hgetall", "scan", "keys", "info",
         ]
@@ -260,9 +289,10 @@ impl DemoStore {
                 vec![vec![json!(if ping { "PONG" } else { "Anybase demo" })]],
                 None,
                 2,
+                None,
             )
         } else {
-            (vec![], vec![], Some(0), 2)
+            (vec![], vec![], Some(0), 2, None)
         };
         let response = QueryResponse {
             row_count: rows.len(),
@@ -272,6 +302,7 @@ impl DemoStore {
             duration_ms: duration,
             truncated: false,
             notices: vec![],
+            editable,
         };
         let database = self
             .profile(request.profile_id)
@@ -304,6 +335,39 @@ impl DemoStore {
     /// Always refused, so staged edits stay in place.
     pub fn apply_mutations(&self) -> Result<MutationResult, String> {
         Err(SAVE_REFUSED.into())
+    }
+
+    /// Matches a filtered/limited single-table demo SELECT (not a plain
+    /// `SELECT * FROM table`, which opens the embedded table viewer) so tests
+    /// and `--demo` can exercise editable query results.
+    fn demo_filtered_table(&self, profile_id: Uuid, sql: &str) -> Option<(String, String)> {
+        let engine = self.engine(profile_id);
+        if !is_editable_query_sql(engine, sql) {
+            return None;
+        }
+        let tree = self.schema_tree(profile_id);
+        if resolve_full_table_select(sql, &tree).is_some() {
+            return None;
+        }
+        let lower = sql.to_ascii_lowercase();
+        let after_from = lower.split(" from ").nth(1)?;
+        let token = after_from.split_whitespace().next()?.trim_end_matches(';');
+        let (schema, table) = match token.split_once('.') {
+            Some((s, t)) => (Some(s.trim_matches(['"', '`'])), t.trim_matches(['"', '`'])),
+            None => (None, token.trim_matches(['"', '`'])),
+        };
+        for folder in &tree {
+            for child in &folder.children {
+                if child.kind == "table"
+                    && child.table.as_deref() == Some(table)
+                    && let Some(node_schema) = &child.schema
+                    && schema.is_none_or(|s| s == node_schema)
+                {
+                    return Some((node_schema.clone(), table.to_owned()));
+                }
+            }
+        }
+        None
     }
 }
 

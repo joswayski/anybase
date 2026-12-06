@@ -507,3 +507,78 @@ fn closing_table_tab_frees_inspector_scroll_state() {
         "closing a tab should remove its inspector scroll state"
     );
 }
+
+#[test]
+fn filtered_select_results_are_editable_and_save_via_ctrl_s() {
+    let mut h = Harness::connected();
+    let tab = h.active_tab();
+    h.key(Modifiers::COMMAND, Key::A);
+    h.text("SELECT * FROM users WHERE id = 1");
+    h.key(Modifiers::COMMAND, Key::Enter);
+    let t = h.view.app.tabs.iter().find(|t| t.id == tab).unwrap();
+    assert!(
+        t.embedded.is_none(),
+        "filtered query stays in query-result mode"
+    );
+    let state = h
+        .view
+        .app
+        .tables
+        .get(&tab)
+        .expect("filtered single-table SELECT should be editable");
+    assert!(state.is_query_result());
+    assert!(state.page.is_some());
+
+    // Edit a non-PK cell and press Ctrl+S to stage and save.
+    let state = h.app().tables.get_mut(&tab).unwrap();
+    state.editing = Some((0, 2));
+    state.focus_editor = true;
+    h.frame(Vec::new());
+    h.text("edited-from-query");
+    h.key(Modifiers::COMMAND, Key::S);
+    let state = &h.view.app.tables[&tab];
+    assert!(state.drafts.is_empty() && state.editing.is_none());
+    assert_eq!(state.pending.len(), 1);
+    let message = state.message.as_ref().expect("the save's answer");
+    assert_eq!(message.text, dbm_core::demo::SAVE_REFUSED);
+}
+
+#[test]
+fn copy_results_shows_toast_and_temporary_copied_state() {
+    use dbm_ui::input::A11yAction;
+    let mut h = Harness::connected();
+    let tab = h.active_tab();
+    h.key(Modifiers::COMMAND, Key::Enter);
+    h.frame(Vec::new());
+
+    let copy_id = Id::new(("query-copy", tab));
+    let before = h
+        .last_a11y
+        .get(copy_id.0)
+        .expect("Copy results button should be drawn");
+    assert_eq!(before.name, "Copy results (12)");
+
+    h.frame(vec![Event::A11y(A11yAction::Invoke(copy_id.0))]);
+    let toast = h
+        .view
+        .app
+        .toast
+        .as_ref()
+        .expect("clicking Copy results should show a toast");
+    assert!(toast.success);
+    assert_eq!(toast.message.text, "Copied 12 result rows as CSV.");
+    assert!(
+        h.ctx.data::<f64>(copy_id.with("copied-at")).is_some(),
+        "button should record copied timestamp for checkmark flash"
+    );
+
+    // Next frame shows "Copied" on the button itself, then reverts after 1.5s.
+    h.frame(Vec::new());
+    let during = h.last_a11y.get(copy_id.0).unwrap();
+    assert_eq!(during.name, "Copied");
+
+    h.time += 2.0;
+    h.frame(Vec::new());
+    let after = h.last_a11y.get(copy_id.0).unwrap();
+    assert_eq!(after.name, "Copy results (12)");
+}

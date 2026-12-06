@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 use crate::error::{AppError, AppResult};
 use crate::export::RowSink;
 use crate::models::{
-    COUNTED_ROWS_LIMIT, ConnectionProfile, DatabaseEngine, DatabaseRef, FilterCondition,
-    FilterOperator, MutationBatch, MutationResult, OrderSpec, QueryColumn, QueryResponse,
-    RowMutation, SchemaNode, TableColumn, TableMetadata, TablePage, TablePageRequest, TlsMode,
-    escape_like, is_mutating_sql, json_integer, page_total,
+    COUNTED_ROWS_LIMIT, ConnectionProfile, DatabaseEngine, DatabaseRef, EditableQueryResult,
+    FilterCondition, FilterOperator, MutationBatch, MutationResult, OrderSpec, QueryColumn,
+    QueryResponse, RowMutation, SchemaNode, TableColumn, TableMetadata, TablePage,
+    TablePageRequest, TlsMode, build_editable_query_result, escape_like, is_editable_query_sql,
+    is_mutating_sql, json_integer, page_total,
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures_util::TryStreamExt;
@@ -396,21 +397,31 @@ impl PgSession {
                 .clamp(1, DEFAULT_QUERY_ROWS),
         )
         .unwrap_or(usize::MAX);
-        // Preparing a row-returning statement reveals its column types so text
-        // results can be typed, and lets statements whose result types all
-        // decode natively execute directly in the binary protocol without a
-        // second parse via simple_query_raw. Scripts with several statements
-        // cannot be prepared; their results stay as text.
-        let column_types = if returns_rows(sql) {
+        // Preparing a row-returning statement reveals its column types (and
+        // source table/column metadata for editable query results), and lets
+        // statements whose result types all decode natively execute directly
+        // in the binary protocol without a second parse via simple_query_raw.
+        // Scripts with several statements cannot be prepared; their results
+        // stay as text.
+        let prepared_columns = if returns_rows(sql) {
             match self.client.prepare(sql).await {
                 Ok(statement) => {
+                    let prepared: Vec<PreparedColumn> = statement
+                        .columns()
+                        .iter()
+                        .map(|column| PreparedColumn {
+                            ty: column.type_().clone(),
+                            table_oid: column.table_oid(),
+                            column_id: column.column_id(),
+                        })
+                        .collect();
                     if !statement.columns().is_empty()
                         && statement
                             .columns()
                             .iter()
                             .all(|column| decodes_natively(column.type_()))
                     {
-                        let columns = statement
+                        let columns: Vec<QueryColumn> = statement
                             .columns()
                             .iter()
                             .map(|column| QueryColumn {
@@ -443,23 +454,27 @@ impl PgSession {
                                 truncated = true;
                             }
                         }
+                        let duration_ms = started.elapsed().as_millis();
+                        let editable = if !self.profile.read_only
+                            && is_editable_query_sql(DatabaseEngine::Postgres, sql)
+                            && prepared.len() == columns.len()
+                        {
+                            self.resolve_editable_query(&prepared, &rows).await
+                        } else {
+                            None
+                        };
                         return Ok(QueryResponse {
                             columns,
                             row_count: rows.len(),
                             rows,
                             affected_rows: None,
-                            duration_ms: started.elapsed().as_millis(),
+                            duration_ms,
                             truncated,
                             notices: Vec::new(),
+                            editable,
                         });
                     }
-                    Some(
-                        statement
-                            .columns()
-                            .iter()
-                            .map(|column| column.type_().clone())
-                            .collect::<Vec<_>>(),
-                    )
+                    Some(prepared)
                 }
                 Err(error) if is_multiple_commands_error(&error) => None,
                 Err(error) => return Err(query_error(error, sql)),
@@ -502,10 +517,10 @@ impl PgSession {
                         current.rows.push(
                             (0..row.len())
                                 .map(|index| {
-                                    let ty = column_types
+                                    let ty = prepared_columns
                                         .as_ref()
-                                        .filter(|types| types.len() == row.len())
-                                        .map(|types| &types[index]);
+                                        .filter(|cols| cols.len() == row.len())
+                                        .map(|cols| &cols[index].ty);
                                     value_from_text(row.get(index), ty)
                                 })
                                 .collect(),
@@ -532,19 +547,29 @@ impl PgSession {
                 duration_ms,
                 truncated: false,
                 notices: Vec::new(),
+                editable: None,
             });
         };
-        let columns = column_names
+        let columns: Vec<QueryColumn> = column_names
             .into_iter()
             .enumerate()
             .map(|(index, name)| QueryColumn {
                 name,
-                data_type: column_types
+                data_type: prepared_columns
                     .as_ref()
-                    .and_then(|types| types.get(index))
-                    .map_or_else(|| "text".to_owned(), |ty| ty.name().to_owned()),
+                    .and_then(|cols| cols.get(index))
+                    .map_or_else(|| "text".to_owned(), |col| col.ty.name().to_owned()),
             })
             .collect();
+        let editable = if !self.profile.read_only
+            && is_editable_query_sql(DatabaseEngine::Postgres, sql)
+            && let Some(prepared) = prepared_columns.as_deref()
+            && prepared.len() == columns.len()
+        {
+            self.resolve_editable_query(prepared, &result.rows).await
+        } else {
+            None
+        };
         Ok(QueryResponse {
             columns,
             row_count: result.rows.len(),
@@ -553,7 +578,65 @@ impl PgSession {
             duration_ms,
             truncated: result.truncated,
             notices: Vec::new(),
+            editable,
         })
+    }
+
+    async fn resolve_editable_query(
+        &self,
+        prepared: &[PreparedColumn],
+        rows: &[Vec<Value>],
+    ) -> Option<EditableQueryResult> {
+        let mut target_oid = None;
+        for col in prepared {
+            if let Some(oid) = col.table_oid.filter(|&oid| oid != 0) {
+                match target_oid {
+                    None => target_oid = Some(oid),
+                    Some(existing) if existing == oid => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        let oid = target_oid?;
+        let attr_rows = self
+            .client
+            .query_typed(
+                "SELECT n.nspname::text, c.relname::text, c.relkind, a.attnum, a.attname::text
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                 WHERE c.oid = $1",
+                &[(&oid, Type::OID)],
+            )
+            .await
+            .ok()?;
+        let first = attr_rows.first()?;
+        let relkind: i8 = first.try_get(2).ok()?;
+        if !matches!(relkind as u8, b'r' | b'p') {
+            return None;
+        }
+        let schema: String = first.try_get(0).ok()?;
+        let table: String = first.try_get(1).ok()?;
+        let mut attnums = HashMap::with_capacity(attr_rows.len());
+        for row in &attr_rows {
+            if let (Ok(attnum), Ok(attname)) =
+                (row.try_get::<_, i16>(3), row.try_get::<_, String>(4))
+            {
+                attnums.insert(attnum, attname);
+            }
+        }
+        let metadata = self.table_metadata(&schema, &table).await.ok()?;
+        let mapping = prepared
+            .iter()
+            .map(|col| {
+                if col.table_oid != Some(oid) {
+                    return None;
+                }
+                let name = attnums.get(&col.column_id?)?;
+                metadata.columns.iter().position(|c| &c.name == name)
+            })
+            .collect();
+        build_editable_query_result(metadata, mapping, rows)
     }
 
     pub async fn apply_mutations(&self, batch: &MutationBatch) -> AppResult<MutationResult> {
@@ -704,6 +787,12 @@ impl GridWriteScope {
             }
         }
     }
+}
+
+struct PreparedColumn {
+    ty: Type,
+    table_oid: Option<u32>,
+    column_id: Option<i16>,
 }
 
 #[derive(Default)]

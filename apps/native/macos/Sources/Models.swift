@@ -254,6 +254,114 @@ func filterNeedsValue(_ name: String) -> Bool { name != "isNull" && name != "isN
 
 let maxPreviewRows = 200
 
+struct EditableQueryResult {
+    let schema: String
+    let table: String
+    let tableColumns: [Column]
+    let primaryKey: [String]
+    /// For each displayed query result column, its index in `tableColumns` or `nil`.
+    let columnMapping: [Int?]
+
+    init?(raw: [String: Any]) {
+        guard !raw.isEmpty else { return nil }
+        let metadata = dictionary(raw["metadata"])
+        let schema = string(metadata["schema"])
+        let table = string(metadata["table"])
+        let columns = array(metadata["columns"]).map(Column.init)
+        let primaryKey = metadata["primaryKey"] as? [String] ?? []
+        guard !schema.isEmpty, !table.isEmpty, !primaryKey.isEmpty,
+              let rawMapping = raw["columnMapping"] as? [Any] else { return nil }
+        self.schema = schema
+        self.table = table
+        self.tableColumns = columns
+        self.primaryKey = primaryKey
+        self.columnMapping = rawMapping.map { ($0 as? NSNumber)?.intValue }
+    }
+
+    func isPrimaryKeyResultColumn(_ resultColumn: Int) -> Bool {
+        guard columnMapping.indices.contains(resultColumn),
+              let tableCol = columnMapping[resultColumn],
+              tableColumns.indices.contains(tableCol) else { return false }
+        return primaryKey.contains(tableColumns[tableCol].name)
+    }
+
+    func isEditableResultColumn(_ resultColumn: Int) -> Bool {
+        guard !primaryKey.isEmpty,
+              columnMapping.indices.contains(resultColumn),
+              let tableCol = columnMapping[resultColumn],
+              tableColumns.indices.contains(tableCol) else { return false }
+        return !primaryKey.contains(tableColumns[tableCol].name)
+    }
+
+    func syntheticTablePage(columns qcols: [[String: Any]], rows: [[Any]]) -> TablePage {
+        var syntheticColumns: [[String: Any]] = []
+        for (index, qcol) in qcols.enumerated() {
+            let name = string(qcol["name"])
+            if columnMapping.indices.contains(index),
+               let tableCol = columnMapping[index],
+               tableColumns.indices.contains(tableCol) {
+                var col = tableColumns[tableCol].raw
+                col["name"] = name
+                col["ordinal"] = index + 1
+                syntheticColumns.append(col)
+            } else {
+                syntheticColumns.append([
+                    "name": name,
+                    "dataType": string(qcol["dataType"]),
+                    "nullable": true,
+                    "defaultValue": NSNull(),
+                    "ordinal": index + 1,
+                ])
+            }
+        }
+        var syntheticPK: [String] = []
+        for pkName in primaryKey {
+            if let tableCol = tableColumns.firstIndex(where: { $0.name == pkName }),
+               let resCol = columnMapping.firstIndex(where: { $0 == tableCol }),
+               qcols.indices.contains(resCol) {
+                syntheticPK.append(string(qcols[resCol]["name"]))
+            }
+        }
+        let rawPage: [String: Any] = [
+            "metadata": [
+                "schema": schema,
+                "table": table,
+                "columns": syntheticColumns,
+                "primaryKey": syntheticPK,
+                "hasXmin": false,
+            ],
+            "columns": qcols.map { string($0["name"]) },
+            "rows": rows,
+            "totalRows": rows.count,
+            "totalIsEstimate": false,
+            "offset": 0,
+            "limit": max(1, rows.count),
+            "hasMore": false,
+        ]
+        return TablePage(rawPage)
+    }
+
+    func mutationJSON(pending: PendingRow) -> [String: Any] {
+        var tableOriginal: [Any] = Array(repeating: NSNull(), count: tableColumns.count)
+        var tableChanges: [Any] = Array(repeating: NSNull(), count: tableColumns.count)
+        for (resCol, mapped) in columnMapping.enumerated() {
+            guard let tableCol = mapped, tableColumns.indices.contains(tableCol) else { continue }
+            tableOriginal[tableCol] = pending.original.indices.contains(resCol) ? pending.original[resCol] : NSNull()
+            tableChanges[tableCol] = pending.changes.indices.contains(resCol) ? pending.changes[resCol] : NSNull()
+        }
+        let pkValues: [Any] = primaryKey.compactMap { pkName in
+            tableColumns.firstIndex(where: { $0.name == pkName }).map { tableOriginal[$0] }
+        }
+        return [
+            "original": tableOriginal,
+            "changes": tableChanges,
+            "primaryKey": pkValues,
+            "xmin": NSNull(),
+            "deleted": pending.deleted,
+        ]
+    }
+}
+
 final class TableState {
     var page: TablePage?
     /// The request that produced `page`, restored when a later load fails.
@@ -275,6 +383,41 @@ final class TableState {
     var columnsResized = false
     /// Inline error, notice, or export result above the grid.
     var message: InlineMessage?
+    /// Present when this state backs an editable custom SQL query result rather
+    /// than a paginated `TablePageRequest`.
+    var queryEdit: EditableQueryResult?
+    var queryTruncated = false
+    var queryNotices: [String] = []
+
+    var isQueryResult: Bool { queryEdit != nil }
+
+    static func fromQueryResult(_ result: [String: Any], edit: EditableQueryResult, previous: TableState?) -> TableState {
+        let state = TableState()
+        let qcols = array(result["columns"])
+        let rows = result["rows"] as? [[Any]] ?? []
+        let page = edit.syntheticTablePage(columns: qcols, rows: rows)
+        let sameShape = previous?.isQueryResult == true && previous?.page?.columns.map(\.name) == page.columns.map(\.name)
+        state.page = page
+        state.queryEdit = edit
+        state.queryTruncated = bool(result["truncated"])
+        state.queryNotices = result["notices"] as? [String] ?? []
+        state.inspectorOpen = sameShape ? (previous?.inspectorOpen ?? false) : false
+        state.collapsedColumns = sameShape ? (previous?.collapsedColumns ?? []) : []
+        return state
+    }
+
+    func isPrimaryKeyColumn(_ column: Int) -> Bool {
+        if let queryEdit { return queryEdit.isPrimaryKeyResultColumn(column) }
+        guard let page, page.columns.indices.contains(column) else { return false }
+        return page.primaryKey.contains(page.columns[column].name)
+    }
+
+    func isEditableColumn(_ column: Int, readOnly: Bool) -> Bool {
+        guard !readOnly, let page, !page.primaryKey.isEmpty else { return false }
+        if let queryEdit { return queryEdit.isEditableResultColumn(column) }
+        guard page.columns.indices.contains(column) else { return false }
+        return !page.primaryKey.contains(page.columns[column].name)
+    }
 
     var dirty: Bool { !pending.isEmpty }
 
@@ -453,7 +596,9 @@ final class WorkTab {
     }
 
     var target: (schema: String, table: String)? {
-        kind == .table ? (schema, table) : embedded
+        if kind == .table { return (schema, table) }
+        if let embedded { return embedded }
+        return tableState?.queryEdit.map { ($0.schema, $0.table) }
     }
 
     var dirty: Bool { tableState?.dirty ?? false }

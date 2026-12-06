@@ -479,7 +479,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             var entry: [String: Any] = ["profileId": tab.profileID, "title": tab.title, "sql": tab.sql,
                                         "collapsed": tab.collapsed]
             if tab.kind == .table { entry["table"] = [tab.schema, tab.table] }
-            if tab.embedded != nil, let sql = tab.lastExecuted { entry["embeddedSql"] = sql }
+            if (tab.embedded != nil || (tab.tableState?.isQueryResult == true && tab.dirty)), let sql = tab.lastExecuted {
+                entry["embeddedSql"] = sql
+            }
             if var page = tab.tableState?.sessionPage ?? restoringPages[tab.id] {
                 var pending = page["pending"] as? [[String: Any]] ?? []
                 pending += restoringEdits[tab.id] ?? []
@@ -631,7 +633,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let removed = tabs.filter { $0.profileID == id && $0.kind == .table }
         removed.forEach(clearTabState)
         tabs.removeAll { tab in removed.contains { $0 === tab } }
-        for tab in tabs where tab.profileID == id && tab.embedded != nil {
+        for tab in tabs where tab.profileID == id && (tab.embedded != nil || tab.tableState?.isQueryResult == true) {
             tab.embedded = nil
             tab.tableState = nil
             tab.result = nil
@@ -782,6 +784,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             self.running[tab.id] = nil
             switch result {
             case .success(let value):
+                let resultDict = dictionary(value)
+                let previousState = tab.tableState
                 tab.lastExecuted = sql
                 if self.engine(of: tab) != .redis, sql.localizedCaseInsensitiveContains("select") {
                     tab.embedded = Helpers.resolveFullTableSelect(sql, tree: self.schemas[tab.profileID] ?? [])
@@ -789,9 +793,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                     tab.embedded = nil
                 }
                 let page = self.restoringPages.removeValue(forKey: tab.id)
-                tab.tableState = tab.embedded == nil ? nil : self.restoredTable(tab, page)
-                tab.result = dictionary(value)
-                if tab.embedded != nil { self.loadTable(tab) }
+                tab.result = resultDict
+                if tab.embedded != nil {
+                    tab.tableState = self.restoredTable(tab, page)
+                    self.loadTable(tab)
+                } else if let edit = EditableQueryResult(raw: dictionary(resultDict["editable"])) {
+                    let state = TableState.fromQueryResult(resultDict, edit: edit, previous: previousState)
+                    if let edits = page?["pending"] as? [[String: Any]], !edits.isEmpty {
+                        self.restoringEdits[tab.id] = edits
+                    }
+                    if let edits = self.restoringEdits.removeValue(forKey: tab.id) {
+                        let missing = Session.reapply(edits, to: state)
+                        if missing > 0 { state.message = .error(Session.missingRowsMessage(missing)) }
+                    }
+                    tab.tableState = state
+                } else {
+                    tab.tableState = nil
+                }
             case .failure(let error):
                 tab.queryError = .error(error.localizedDescription)
             }
@@ -847,8 +865,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
               !state.pending.isEmpty, !saving.contains(tab.id) else { return }
         let batch: [String: Any] = [
             "profileId": tab.profileID, "database": database, "schema": target.schema, "table": target.table,
-            "mutations": state.pending.keys.sorted().compactMap { state.pending[$0]?.json },
+            "mutations": state.pending.keys.sorted().compactMap { key in
+                guard let pending = state.pending[key] else { return nil }
+                return state.queryEdit?.mutationJSON(pending: pending) ?? pending.json
+            },
         ]
+        let isQueryResult = state.isQueryResult
         saving.insert(tab.id)
         reloadPane(tab)
         send(["command": "applyTableMutations", "batch": batch], profile: tab.profileID) { [weak self] result in
@@ -862,10 +884,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 let reply = dictionary(value)
                 let conflicts = (reply["conflicts"] as? [Any])?.count ?? 0
                 let applied = int(reply["applied"])
-                self.loadTable(tab)
-                state.message = conflicts > 0
+                let message: InlineMessage = conflicts > 0
                     ? .error("\(conflicts) row conflict(s); the table was refreshed.")
                     : .notice("\(applied) \(applied == 1 ? "change" : "changes") saved.")
+                if isQueryResult {
+                    if let sql = tab.lastExecuted {
+                        self.execute(tab, sql: sql, refresh: true)
+                    }
+                    tab.queryError = message
+                } else {
+                    self.loadTable(tab)
+                    state.message = message
+                }
             case .failure(let error):
                 state.message = .error(error.localizedDescription)
             }
@@ -874,6 +904,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     func exportTable(_ tab: WorkTab) {
+        if tab.tableState?.isQueryResult == true {
+            exportQueryResult(tab)
+            return
+        }
         guard let state = tab.tableState, let target = tab.target, let page = state.page, let loaded = state.loaded else { return }
         let proceed = { [weak self] in self?.chooseExportDestination(tab, target: target, page: page, request: loaded) }
         if let total = page.total, total > 100_000 {
@@ -988,6 +1022,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func copyText(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    func showToast(_ text: String, success: Bool) {
+        toast.show(text, success: success)
     }
 
     // MARK: Menus

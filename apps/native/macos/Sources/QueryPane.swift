@@ -664,6 +664,10 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
 
         resultCard.radius = 10
         resultCard.outline = Graphite.border
+        resultGrid.onCopyValue = { [weak self] in self?.host?.showToast("Copied value.", success: true) }
+        resultGrid.onCopyRows = { [weak self] count in
+            self?.host?.showToast("Copied \(formatCount(count)) result \(count == 1 ? "row" : "rows") as CSV.", success: true)
+        }
         let resultColumn = vstack([resultActions, resultGrid.scroll], spacing: 0)
         resultColumn.distribution = .fill
         resultActions.widthAnchor.constraint(equalTo: resultColumn.widthAnchor).isActive = true
@@ -814,7 +818,7 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
         let duration = int(result["durationMs"])
         queryStatus.stringValue = "Query completed in \(duration) ms"
         queryStatus.toolTip = queryStatus.stringValue
-        if let host, tab.embedded != nil {
+        if let host, tab.embedded != nil || tab.tableState != nil {
             if shownResult != nil {
                 resultGrid.show(columns: [], rows: [])
                 shownResult = nil
@@ -896,20 +900,19 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
         guard !columns.isEmpty else { return }
         let rows = result["rows"] as? [[Any]] ?? []
         let rowCount = rows.count
+        let finishCopy: (String) -> Void = { [weak self] csv in
+            guard let self else { return }
+            self.host?.copyText(csv)
+            self.copyButton.flashCopied()
+            self.host?.showToast("Copied \(formatCount(rowCount)) result \(rowCount == 1 ? "row" : "rows") as CSV.", success: true)
+        }
         if rowCount > 200 {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            DispatchQueue.global(qos: .userInitiated).async {
                 let csv = Helpers.csv(columns: columns, rows: rows)
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.host?.copyText(csv)
-                    self.tab.queryError = .notice("Copied \(rowCount) result \(rowCount == 1 ? "row" : "rows") as CSV.")
-                    self.reload()
-                }
+                DispatchQueue.main.async { finishCopy(csv) }
             }
         } else {
-            host?.copyText(Helpers.csv(columns: columns, rows: rows))
-            tab.queryError = .notice("Copied \(rowCount) result \(rowCount == 1 ? "row" : "rows") as CSV.")
-            reload()
+            finishCopy(Helpers.csv(columns: columns, rows: rows))
         }
     }
 }

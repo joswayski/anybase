@@ -12,9 +12,9 @@ use std::sync::atomic::AtomicU64;
 use dbm_core::cell_values::parse_cell_input;
 use dbm_core::connection_url::{engine_defaults, parse_connection_url};
 use dbm_core::models::{
-    ConnectionProfile, DatabaseEngine, FilterCondition, FilterOperator, MutationBatch, OrderSpec,
-    QueryHistoryEntry, QueryRequest, QueryResponse, RowMutation, SaveProfileInput, SchemaNode,
-    TablePage, TablePageRequest, TlsMode, WorkspaceInfo,
+    ConnectionProfile, DatabaseEngine, EditableQueryResult, FilterCondition, FilterOperator,
+    MutationBatch, OrderSpec, QueryHistoryEntry, QueryRequest, QueryResponse, RowMutation,
+    SaveProfileInput, SchemaNode, TablePage, TablePageRequest, TlsMode, WorkspaceInfo,
 };
 use dbm_core::sql_text::{
     csv_document, describe_schema_refresh, requires_confirmation, resolve_full_table_select,
@@ -476,6 +476,13 @@ pub struct TableState {
     /// Globally monotonic identifier assigned from `State::next_id` whenever
     /// `page` is replaced, avoiding collisions across replaced `TableState`s.
     pub page_id: u64,
+    /// Present when this state backs an editable custom SQL query result rather
+    /// than a paginated `TablePageRequest`.
+    pub query_edit: Option<EditableQueryResult>,
+    /// Whether the backing custom SQL query hit the preview row cap.
+    pub query_truncated: bool,
+    /// Server notices attached to the backing custom SQL query result.
+    pub query_notices: Vec<String>,
 }
 
 impl Default for TableState {
@@ -503,6 +510,9 @@ impl Default for TableState {
             version: 0,
             row_versions: HashMap::new(),
             page_id: 0,
+            query_edit: None,
+            query_truncated: false,
+            query_notices: Vec::new(),
         }
     }
 }
@@ -512,6 +522,42 @@ impl TableState {
         self.row_versions.get(&row).copied().unwrap_or(0)
     }
 
+    /// Builds a table state directly from an editable SQL query result,
+    /// preserving inspector/collapsed state when refreshing the same columns.
+    pub fn from_query_result(
+        result: &QueryResponse,
+        edit: EditableQueryResult,
+        previous: Option<&Self>,
+        page_id: u64,
+    ) -> Self {
+        let page = edit.synthetic_table_page(&result.columns, result.rows.clone());
+        let same_shape = previous.is_some_and(|prev| {
+            prev.query_edit.is_some()
+                && prev
+                    .page
+                    .as_ref()
+                    .is_some_and(|old| old.columns == page.columns)
+        });
+        let (collapsed_columns, inspector_open) = match previous {
+            Some(prev) if same_shape => (prev.collapsed_columns.clone(), prev.inspector_open),
+            _ => (BTreeSet::new(), false),
+        };
+        Self {
+            page: Some(Arc::new(page)),
+            collapsed_columns,
+            inspector_open,
+            version: 1,
+            page_id,
+            query_edit: Some(edit),
+            query_truncated: result.truncated,
+            query_notices: result.notices.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_query_result(&self) -> bool {
+        self.query_edit.is_some()
+    }
     pub fn request(&self, profile_id: Uuid, schema: &str, table: &str) -> TablePageRequest {
         TablePageRequest {
             profile_id,
@@ -788,13 +834,34 @@ pub fn editable(read_only: bool, page: &TablePage) -> bool {
     !read_only && !page.metadata.primary_key.is_empty()
 }
 
-pub fn editable_column(read_only: bool, page: &TablePage, column: usize) -> bool {
-    editable(read_only, page)
-        && page
+pub fn is_primary_key_column(table: &TableState, page: &TablePage, column: usize) -> bool {
+    match &table.query_edit {
+        Some(edit) => edit.is_primary_key_result_column(column),
+        None => page
             .metadata
             .columns
             .get(column)
-            .is_some_and(|c| !page.metadata.primary_key.contains(&c.name))
+            .is_some_and(|c| page.metadata.primary_key.contains(&c.name)),
+    }
+}
+
+pub fn editable_column(
+    read_only: bool,
+    table: &TableState,
+    page: &TablePage,
+    column: usize,
+) -> bool {
+    if !editable(read_only, page) {
+        return false;
+    }
+    match &table.query_edit {
+        Some(edit) => edit.is_editable_result_column(column),
+        None => page
+            .metadata
+            .columns
+            .get(column)
+            .is_some_and(|c| !page.metadata.primary_key.contains(&c.name)),
+    }
 }
 
 /// Values above this size are previewed rather than edited.
@@ -1417,6 +1484,10 @@ impl State {
             }
             Payload::Mutation(result) => {
                 let Some(tab) = target else { return };
+                let is_query_result = self
+                    .tables
+                    .get(&tab)
+                    .is_some_and(TableState::is_query_result);
                 // Clear staged rows and reload, so rows another writer changed
                 // show their current values.
                 if let Some(state) = self.tables.get_mut(&tab) {
@@ -1425,23 +1496,30 @@ impl State {
                     state.editing = None;
                     state.version += 1;
                 }
-                self.load_table(tab);
-                if result.conflicts.is_empty() {
+                let post_message = if result.conflicts.is_empty() {
                     let noun = if result.applied == 1 {
                         "change"
                     } else {
                         "changes"
                     };
-                    let notice = format!("{} {noun} saved.", result.applied);
-                    self.table_notice(tab, Message::notice(notice, self.now));
+                    Message::notice(format!("{} {noun} saved.", result.applied), self.now)
                 } else {
-                    self.table_error(
-                        tab,
+                    Message::error(
                         format!(
                             "{} row conflict(s); the table was refreshed.",
                             result.conflicts.len()
                         ),
-                    );
+                        self.now,
+                    )
+                };
+                if is_query_result {
+                    if let Some(sql) = self.tab(tab).and_then(|t| t.last_executed.clone()) {
+                        self.run_query(tab, sql, true, true);
+                    }
+                    self.query_errors.insert(tab, post_message);
+                } else {
+                    self.load_table(tab);
+                    self.table_notice(tab, post_message);
                 }
             }
             Payload::Exported(path, rows) => {
@@ -1535,6 +1613,7 @@ impl State {
             .as_deref()
             .and_then(|sql| resolve_full_table_select(sql, tree));
         let embedded = tab.embedded.is_some();
+        let editable = (!embedded).then(|| result.editable.clone()).flatten();
         if embedded {
             // The paged table loads its own rows; drop the raw query rows now
             // so up to 10k rows aren't retained if the embedded load fails.
@@ -1558,7 +1637,7 @@ impl State {
             }
         }
         self.queued.retain(|q| !is_old_table_work(&q.meta));
-        self.tables.remove(&tab_id);
+        let previous = self.tables.remove(&tab_id);
         if embedded {
             let table = match self.restoring_pages.remove(&tab_id) {
                 Some(page) => self.restored_table(tab_id, page),
@@ -1566,6 +1645,41 @@ impl State {
             };
             self.tables.insert(tab_id, table);
             self.load_table(tab_id);
+        } else if let Some(edit) = editable {
+            let page_id = self.next_id;
+            self.next_id += 1;
+            let result = &self.query_results[&tab_id];
+            let mut table = TableState::from_query_result(result, edit, previous.as_ref(), page_id);
+            if let Some(page) = self.restoring_pages.remove(&tab_id)
+                && !page.pending.is_empty()
+            {
+                self.restoring_edits.insert(tab_id, page.pending);
+            }
+            if let Some(edits) = self.restoring_edits.remove(&tab_id)
+                && let Some(page) = table.page.clone()
+            {
+                let (matched, missing) = session::match_rows(&page, edits);
+                for (row, edit) in matched {
+                    table.pending.insert(
+                        row,
+                        PendingRow {
+                            original: edit.original,
+                            changes: edit.changes,
+                            primary_key: edit.primary_key,
+                            xmin: edit.xmin,
+                            deleted: edit.deleted,
+                        },
+                    );
+                }
+                table.version += 1;
+                if missing > 0 {
+                    table.message = Some(Message::error(
+                        session::missing_rows_message(missing),
+                        self.now,
+                    ));
+                }
+            }
+            self.tables.insert(tab_id, table);
         }
         self.queue_history(Some(tab_id));
     }
@@ -1916,7 +2030,12 @@ impl State {
             .retain(|q| q.meta.tab.is_none_or(|tab| !removed.contains(&tab)));
         let mut cleared_embedded = Vec::new();
         for tab in self.tabs.iter_mut().filter(|t| t.profile_id == profile) {
-            if tab.embedded.take().is_some() {
+            let had_table = tab.embedded.take().is_some()
+                || self
+                    .tables
+                    .get(&tab.id)
+                    .is_some_and(TableState::is_query_result);
+            if had_table {
                 cleared_embedded.push(tab.id);
                 self.tables.remove(&tab.id);
                 self.query_results.remove(&tab.id);
@@ -2195,8 +2314,8 @@ impl State {
 
     // ---- queries and tables -----------------------------------------
 
-    /// The table a tab edits: its own table, or the table its last
-    /// `SELECT *` resolved to.
+    /// The table a tab edits: its own table, the table its last `SELECT *`
+    /// resolved to, or the single backing table of an editable query result.
     pub fn table_target(&self, tab_id: u64) -> Option<(Uuid, String, String)> {
         let tab = self.tab(tab_id)?;
         match &tab.kind {
@@ -2206,6 +2325,12 @@ impl State {
             TabKind::Query => tab
                 .embedded
                 .clone()
+                .or_else(|| {
+                    self.tables
+                        .get(&tab_id)
+                        .and_then(|s| s.query_edit.as_ref())
+                        .map(|e| (e.metadata.schema.clone(), e.metadata.table.clone()))
+                })
                 .map(|(schema, table)| (tab.profile_id, schema, table)),
         }
     }
@@ -2340,12 +2465,15 @@ impl State {
             mutations: state
                 .pending
                 .values()
-                .map(|p| RowMutation {
-                    original: p.original.clone(),
-                    changes: p.changes.clone(),
-                    primary_key: p.primary_key.clone(),
-                    xmin: p.xmin.clone(),
-                    deleted: p.deleted,
+                .map(|p| match &state.query_edit {
+                    Some(edit) => edit.to_row_mutation(&p.original, &p.changes, p.deleted),
+                    None => RowMutation {
+                        original: p.original.clone(),
+                        changes: p.changes.clone(),
+                        primary_key: p.primary_key.clone(),
+                        xmin: p.xmin.clone(),
+                        deleted: p.deleted,
+                    },
                 })
                 .collect(),
         })
@@ -2380,13 +2508,18 @@ impl State {
         }
     }
 
-    /// Export all: large tables ask first.
+    /// Export all: large tables ask first. Editable query results save the
+    /// displayed rows directly.
     pub fn request_export(&mut self, tab_id: u64) {
         let Some(state) = self.tables.get(&tab_id) else {
             return;
         };
         if !state.pending.is_empty() {
             self.table_error(tab_id, PENDING_EXPORT_ERROR);
+            return;
+        }
+        if state.is_query_result() {
+            self.save_result(tab_id);
             return;
         }
         if state.large_export() {
@@ -2496,14 +2629,19 @@ impl State {
         if self.tab(tab_id).is_none() {
             return;
         }
-        let message = match outcome {
-            Ok(rows) => Message::notice(
-                format!("Copied {} result rows as CSV.", count(rows)),
-                self.now,
-            ),
-            Err(error) => Message::error(error, self.now),
-        };
-        self.query_errors.insert(tab_id, message);
+        match outcome {
+            Ok(rows) => {
+                let noun = if rows == 1 { "row" } else { "rows" };
+                self.show_toast(
+                    format!("Copied {} result {noun} as CSV.", count(rows)),
+                    true,
+                );
+            }
+            Err(error) => {
+                self.query_errors
+                    .insert(tab_id, Message::error(error, self.now));
+            }
+        }
     }
 
     pub fn save_result(&mut self, tab_id: u64) {
@@ -2550,10 +2688,7 @@ impl State {
         );
         let text = state.csv(rows.into_iter());
         self.effects.push(Effect::Copy(text));
-        self.table_notice(
-            tab_id,
-            Message::notice(format!("Copied {label} as CSV."), self.now),
-        );
+        self.show_toast(format!("Copied {label} as CSV."), true);
     }
 
     /// Sort, page, limit, filter changes: reload unless edits are staged.
@@ -2699,7 +2834,13 @@ impl State {
                         TabKind::Query => None,
                     },
                     sql: tab.sql.clone(),
-                    embedded_sql: tab.embedded.as_ref().and(tab.last_executed.clone()),
+                    embedded_sql: (tab.embedded.is_some()
+                        || self
+                            .tables
+                            .get(&tab.id)
+                            .is_some_and(|t| t.is_query_result() && !t.pending.is_empty()))
+                    .then(|| tab.last_executed.clone())
+                    .flatten(),
                     collapsed: tab.collapsed,
                     page: page.or_else(|| self.restoring_pages.get(&tab.id).cloned()),
                 }
@@ -2788,6 +2929,7 @@ pub mod tests {
             duration_ms: 1,
             truncated: false,
             notices: vec![],
+            editable: None,
         }
     }
 

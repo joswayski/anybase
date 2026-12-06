@@ -462,7 +462,7 @@ pub struct SchemaNode {
     pub children: Vec<SchemaNode>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TableColumn {
     pub name: String,
@@ -472,7 +472,7 @@ pub struct TableColumn {
     pub ordinal: i32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TableMetadata {
     pub schema: String,
@@ -609,6 +609,234 @@ pub struct QueryColumn {
     pub data_type: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditableQueryResult {
+    /// Metadata for the single backing table whose rows the query returned.
+    pub metadata: TableMetadata,
+    /// For each column in [`QueryResponse::columns`], the index into
+    /// `metadata.columns` when that result column maps unambiguously to a real
+    /// column of the backing table, or `None` for computed or duplicate columns.
+    pub column_mapping: Vec<Option<usize>>,
+}
+
+impl EditableQueryResult {
+    /// Whether result column `result_col` is part of the backing table's primary key.
+    pub fn is_primary_key_result_column(&self, result_col: usize) -> bool {
+        self.column_mapping
+            .get(result_col)
+            .copied()
+            .flatten()
+            .and_then(|table_col| self.metadata.columns.get(table_col))
+            .is_some_and(|col| self.metadata.primary_key.contains(&col.name))
+    }
+
+    /// Whether result column `result_col` maps to a writable non-PK table column.
+    pub fn is_editable_result_column(&self, result_col: usize) -> bool {
+        if self.metadata.primary_key.is_empty() {
+            return false;
+        }
+        self.column_mapping
+            .get(result_col)
+            .copied()
+            .flatten()
+            .and_then(|table_col| self.metadata.columns.get(table_col))
+            .is_some_and(|col| !self.metadata.primary_key.contains(&col.name))
+    }
+
+    /// Builds a [`TablePage`] shaped to the query's displayed columns so the
+    /// table grid, inline editor, row inspector, and staged-change preview can
+    /// edit the query's rows directly.
+    pub fn synthetic_table_page(
+        &self,
+        columns: &[QueryColumn],
+        rows: Vec<Vec<Value>>,
+    ) -> TablePage {
+        let mut synthetic_columns = Vec::with_capacity(columns.len());
+        let mut primary_key = Vec::with_capacity(self.metadata.primary_key.len());
+        for (index, qcol) in columns.iter().enumerate() {
+            let mapped = self
+                .column_mapping
+                .get(index)
+                .copied()
+                .flatten()
+                .and_then(|table_col| self.metadata.columns.get(table_col));
+            let col = match mapped {
+                Some(table_col) => TableColumn {
+                    name: qcol.name.clone(),
+                    data_type: table_col.data_type.clone(),
+                    nullable: table_col.nullable,
+                    default_value: table_col.default_value.clone(),
+                    ordinal: (index + 1) as i32,
+                },
+                None => TableColumn {
+                    name: qcol.name.clone(),
+                    data_type: qcol.data_type.clone(),
+                    nullable: true,
+                    default_value: None,
+                    ordinal: (index + 1) as i32,
+                },
+            };
+            synthetic_columns.push(col);
+        }
+        for pk_name in &self.metadata.primary_key {
+            if let Some(table_col) = self
+                .metadata
+                .columns
+                .iter()
+                .position(|c| &c.name == pk_name)
+                && let Some(res_col) = self
+                    .column_mapping
+                    .iter()
+                    .position(|mapped| *mapped == Some(table_col))
+                && let Some(qcol) = columns.get(res_col)
+            {
+                primary_key.push(qcol.name.clone());
+            }
+        }
+        let row_count = rows.len();
+        TablePage {
+            metadata: TableMetadata {
+                schema: self.metadata.schema.clone(),
+                table: self.metadata.table.clone(),
+                columns: synthetic_columns,
+                primary_key,
+                has_xmin: false,
+            },
+            columns: columns.iter().map(|c| c.name.clone()).collect(),
+            rows,
+            total_rows: Some(row_count as u64),
+            total_is_estimate: false,
+            offset: 0,
+            limit: (row_count as u32).max(1),
+            has_more: false,
+        }
+    }
+
+    /// Maps a staged edit in query-result column order into a [`RowMutation`]
+    /// in backing-table column order. Unselected table columns keep identical
+    /// `Null` values in both `original` and `changes`, so `apply_mutations`
+    /// only updates columns that actually changed.
+    pub fn to_row_mutation(
+        &self,
+        original: &[Value],
+        changes: &[Value],
+        deleted: bool,
+    ) -> RowMutation {
+        let len = self.metadata.columns.len();
+        let mut table_original = vec![Value::Null; len];
+        let mut table_changes = vec![Value::Null; len];
+        for (res_col, mapped) in self.column_mapping.iter().enumerate() {
+            if let Some(table_col) = *mapped
+                && table_col < len
+            {
+                table_original[table_col] = original.get(res_col).cloned().unwrap_or(Value::Null);
+                table_changes[table_col] = changes.get(res_col).cloned().unwrap_or(Value::Null);
+            }
+        }
+        let primary_key = self
+            .metadata
+            .primary_key
+            .iter()
+            .filter_map(|pk_name| {
+                self.metadata
+                    .columns
+                    .iter()
+                    .position(|c| &c.name == pk_name)
+                    .map(|table_col| table_original[table_col].clone())
+            })
+            .collect();
+        RowMutation {
+            original: table_original,
+            changes: table_changes,
+            primary_key,
+            xmin: None,
+            deleted,
+        }
+    }
+}
+
+/// Whether `sql` is a single read-only query (`SELECT`, `TABLE`, or non-mutating
+/// `WITH`) whose returned rows can safely be edited against their source table.
+pub(crate) fn is_editable_query_sql(engine: DatabaseEngine, sql: &str) -> bool {
+    let mut statement_count = 0usize;
+    let mut valid = true;
+    scan_sql_words(engine, sql, |word, starts_statement| {
+        if starts_statement {
+            statement_count += 1;
+            if statement_count > 1 || !matches!(word, "select" | "table" | "with") {
+                valid = false;
+                return true;
+            }
+        } else if matches!(word, "insert" | "update" | "delete" | "merge") {
+            valid = false;
+            return true;
+        }
+        false
+    });
+    statement_count == 1 && valid
+}
+
+/// Validates that a single-table query result includes all primary key columns,
+/// has no NULL or duplicate primary key values across its returned rows, and
+/// clears mappings for duplicated non-PK columns so edits stay unambiguous.
+pub(crate) fn build_editable_query_result(
+    metadata: TableMetadata,
+    mut column_mapping: Vec<Option<usize>>,
+    rows: &[Vec<Value>],
+) -> Option<EditableQueryResult> {
+    if metadata.primary_key.is_empty() {
+        return None;
+    }
+    let mut counts = vec![0usize; metadata.columns.len()];
+    for table_col in column_mapping.iter().flatten() {
+        if let Some(slot) = counts.get_mut(*table_col) {
+            *slot += 1;
+        }
+    }
+    let pk_table_cols: Vec<usize> = metadata
+        .primary_key
+        .iter()
+        .map(|pk_name| metadata.columns.iter().position(|c| &c.name == pk_name))
+        .collect::<Option<Vec<_>>>()?;
+    let mut pk_res_cols = Vec::with_capacity(pk_table_cols.len());
+    for &pk_table_col in &pk_table_cols {
+        let res_col = column_mapping
+            .iter()
+            .position(|mapped| *mapped == Some(pk_table_col))?;
+        pk_res_cols.push(res_col);
+    }
+    for mapping in &mut column_mapping {
+        if let Some(table_col) = *mapping
+            && counts.get(table_col).copied().unwrap_or(0) > 1
+            && !pk_table_cols.contains(&table_col)
+        {
+            *mapping = None;
+        }
+    }
+    // Every returned row must have a non-NULL, unique primary key tuple (guards
+    // against LEFT JOIN NULL rows and 1-to-many JOIN duplicates).
+    let mut seen_pks = std::collections::HashSet::with_capacity(rows.len());
+    for row in rows {
+        let mut key = Vec::with_capacity(pk_res_cols.len());
+        for &res_col in &pk_res_cols {
+            let value = row.get(res_col)?;
+            if value.is_null() {
+                return None;
+            }
+            key.push(value);
+        }
+        let encoded = serde_json::to_string(&key).ok()?;
+        if !seen_pks.insert(encoded) {
+            return None;
+        }
+    }
+    Some(EditableQueryResult {
+        metadata,
+        column_mapping,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryResponse {
@@ -619,6 +847,8 @@ pub struct QueryResponse {
     pub duration_ms: u128,
     pub truncated: bool,
     pub notices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editable: Option<EditableQueryResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -750,5 +980,142 @@ mod tests {
     fn like_wildcards_are_escaped() {
         assert_eq!(escape_like("100%_off!"), "100!%!_off!!");
         assert_eq!(escape_like("plain"), "plain");
+    }
+
+    #[test]
+    fn editable_query_sql_allows_single_reads_and_rejects_writes_and_scripts() {
+        use DatabaseEngine::{Mysql, Postgres};
+        for sql in [
+            "SELECT * FROM spaces WHERE name = 'Exploration Space'",
+            "select id, name from spaces order by id desc limit 20;",
+            "/* comment */ SELECT id, name FROM spaces WHERE id = 1",
+            "TABLE spaces",
+            "WITH active AS (SELECT * FROM spaces WHERE deleted_at IS NULL) SELECT * FROM active",
+        ] {
+            assert!(is_editable_query_sql(Postgres, sql), "{sql}");
+            assert!(is_editable_query_sql(Mysql, sql), "{sql}");
+        }
+        for sql in [
+            "DELETE FROM spaces WHERE id = 1 RETURNING *",
+            "UPDATE spaces SET name = 'x' WHERE id = 1 RETURNING *",
+            "INSERT INTO spaces (name) VALUES ('x') RETURNING *",
+            "WITH d AS (DELETE FROM spaces WHERE id = 1 RETURNING *) SELECT * FROM d",
+            "SELECT * FROM spaces; SELECT * FROM users;",
+            "SHOW search_path",
+        ] {
+            assert!(!is_editable_query_sql(Postgres, sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn editable_query_result_validates_pk_and_maps_sparse_mutations() {
+        use serde_json::json;
+        let metadata = TableMetadata {
+            schema: "public".into(),
+            table: "spaces".into(),
+            columns: vec![
+                TableColumn {
+                    name: "id".into(),
+                    data_type: "bigint".into(),
+                    nullable: false,
+                    default_value: None,
+                    ordinal: 1,
+                },
+                TableColumn {
+                    name: "external_id".into(),
+                    data_type: "text".into(),
+                    nullable: false,
+                    default_value: None,
+                    ordinal: 2,
+                },
+                TableColumn {
+                    name: "name".into(),
+                    data_type: "text".into(),
+                    nullable: false,
+                    default_value: None,
+                    ordinal: 3,
+                },
+            ],
+            primary_key: vec!["id".into()],
+            has_xmin: true,
+        };
+        // Missing PK column is rejected.
+        assert!(
+            build_editable_query_result(
+                metadata.clone(),
+                vec![Some(2)],
+                &[vec![json!("Exploration Space")]]
+            )
+            .is_none()
+        );
+        // Duplicate PK rows (e.g. 1-to-many join) are rejected.
+        assert!(
+            build_editable_query_result(
+                metadata.clone(),
+                vec![Some(0), Some(2)],
+                &[vec![json!(89), json!("A")], vec![json!(89), json!("B")]]
+            )
+            .is_none()
+        );
+        // NULL PK (e.g. LEFT JOIN) is rejected.
+        assert!(
+            build_editable_query_result(
+                metadata.clone(),
+                vec![Some(0), Some(2)],
+                &[vec![Value::Null, json!("A")]]
+            )
+            .is_none()
+        );
+        // Aliased/reordered subset with a computed column succeeds.
+        let rows = vec![vec![
+            json!("Exploration Space"),
+            json!(89),
+            json!("EXPLORATION SPACE"),
+        ]];
+        let editable =
+            build_editable_query_result(metadata, vec![Some(2), Some(0), None], &rows).unwrap();
+        assert!(editable.is_editable_result_column(0));
+        assert!(!editable.is_editable_result_column(1));
+        assert!(editable.is_primary_key_result_column(1));
+        assert!(!editable.is_editable_result_column(2));
+
+        let qcols = vec![
+            QueryColumn {
+                name: "title".into(),
+                data_type: "text".into(),
+            },
+            QueryColumn {
+                name: "space_id".into(),
+                data_type: "int8".into(),
+            },
+            QueryColumn {
+                name: "upper_title".into(),
+                data_type: "text".into(),
+            },
+        ];
+        let page = editable.synthetic_table_page(&qcols, rows.clone());
+        assert_eq!(page.metadata.primary_key, vec!["space_id"]);
+        assert_eq!(page.metadata.columns[0].name, "title");
+        assert_eq!(page.metadata.columns[1].data_type, "bigint");
+
+        let mutation = editable.to_row_mutation(
+            &rows[0],
+            &[
+                json!("Renamed Space"),
+                json!(89),
+                json!("EXPLORATION SPACE"),
+            ],
+            false,
+        );
+        assert_eq!(mutation.primary_key, vec![json!(89)]);
+        assert_eq!(
+            mutation.original,
+            vec![json!(89), Value::Null, json!("Exploration Space")]
+        );
+        assert_eq!(
+            mutation.changes,
+            vec![json!(89), Value::Null, json!("Renamed Space")]
+        );
+        assert_eq!(mutation.xmin, None);
     }
 }

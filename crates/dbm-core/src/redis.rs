@@ -2140,6 +2140,7 @@ fn value_to_query_response(
             duration_ms,
             truncated: false,
             notices: Vec::new(),
+            editable: None,
         };
     }
     // Only the SCAN family replies with a cursor; other replies of the same
@@ -2180,6 +2181,7 @@ fn value_to_query_response(
             duration_ms,
             truncated: false,
             notices: Vec::new(),
+            editable: None,
         },
         // An empty array is an empty list of values, not a missing result.
         Value::Array(items)
@@ -2263,6 +2265,7 @@ fn value_to_query_response(
             duration_ms,
             truncated: false,
             notices: Vec::new(),
+            editable: None,
         },
         other => QueryResponse {
             columns: vec![QueryColumn {
@@ -2275,6 +2278,7 @@ fn value_to_query_response(
             duration_ms,
             truncated: false,
             notices: Vec::new(),
+            editable: None,
         },
     }
 }
@@ -2294,6 +2298,7 @@ fn cursor_query_response(
             duration_ms,
             truncated: false,
             notices: Vec::new(),
+            editable: None,
         };
     };
     let cursor = parts
@@ -2375,6 +2380,7 @@ fn query_response(
         duration_ms,
         truncated,
         notices: Vec::new(),
+        editable: None,
     }
 }
 

@@ -411,10 +411,11 @@ final class GridCellView: NSView {
     /// A collapsed column shows a faint "…" instead of the value.
     var collapsed = false {
         didSet {
-            copyButton?.isHidden = collapsed || !hovering
+            copyButton?.isHidden = collapsed || (!hovering && copyButton?.isFlashingCopied != true)
             if collapsed != oldValue { needsDisplay = true }
         }
     }
+    var onCopy: (() -> Void)?
     private var isNullValue = true
     private var previewText = "NULL"
     private var hovering = false
@@ -437,6 +438,11 @@ final class GridCellView: NSView {
             guard let self else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(displayValue(self.value), forType: .string)
+            self.copyButton?.flashCopied { [weak self] in
+                guard let self else { return }
+                self.copyButton?.isHidden = self.collapsed || !self.hovering
+            }
+            self.onCopy?()
         }
         button.alphaValue = columnAction == .dimmed ? 0.38 : 1
         addSubview(button)
@@ -571,7 +577,7 @@ final class GridCellView: NSView {
         if hovering && !collapsed {
             ensureCopyButton().isHidden = false
         } else {
-            copyButton?.isHidden = true
+            copyButton?.isHidden = collapsed || copyButton?.isFlashingCopied != true
         }
     }
 
@@ -584,7 +590,7 @@ final class GridCellView: NSView {
 
     override func mouseExited(with event: NSEvent) {
         hovering = false
-        copyButton?.isHidden = true
+        copyButton?.isHidden = copyButton?.isFlashingCopied != true
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -748,6 +754,8 @@ func defaultColumnWidth(_ column: Column) -> CGFloat {
 final class ResultGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     let table = GridTableView()
     lazy var scroll = gridScroll(table)
+    var onCopyValue: (() -> Void)?
+    var onCopyRows: ((Int) -> Void)?
     private var rows: [[Any]] = []
     private var numeric: [Bool] = []
 
@@ -768,18 +776,21 @@ final class ResultGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         let selected = table.selectedRowIndexes
         let picked = selected.isEmpty ? rows : selected.compactMap { rows.indices.contains($0) ? rows[$0] : nil }
         let columns = columnNames
-        if picked.count > 200 {
-            DispatchQueue.global(qos: .userInitiated).async {
+        let count = picked.count
+        if count > 200 {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let text = Helpers.csv(columns: columns, rows: picked)
                 DispatchQueue.main.async {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(text, forType: .string)
+                    self?.onCopyRows?(count)
                 }
             }
         } else {
             let text = Helpers.csv(columns: columns, rows: picked)
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
+            onCopyRows?(count)
         }
     }
 
@@ -827,6 +838,7 @@ final class ResultGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         cell.modified = false
         cell.deleted = false
         cell.value = rows[row].indices.contains(index) ? rows[row][index] : NSNull()
+        cell.onCopy = { [weak self] in self?.onCopyValue?() }
         return cell
     }
 }

@@ -83,8 +83,12 @@ pub fn button(class: &str, icon: Option<Icon>, text: &str, tooltip: &str) -> gtk
     button
 }
 
-/// Replaces a `button`'s text, keeping its icon.
+/// Replaces a `button`'s text, keeping its icon. Skips while the button is
+/// flashing its temporary "Copied" confirmation.
 pub fn set_button_text(button: &gtk::Button, text: &str) {
+    if button.has_css_class("copied") {
+        return;
+    }
     let mut child = button.child().and_then(|content| content.first_child());
     let mut found = None;
     while let Some(widget) = child {
@@ -100,6 +104,39 @@ pub fn set_button_text(button: &gtk::Button, text: &str) {
     {
         label.set_text(text);
     }
+}
+
+/// Flashes a copy button with a green checkmark (and "Copied" when labeled)
+/// for 1.5 seconds, then runs `on_done` to restore it.
+pub fn flash_copied(
+    button: &gtk::Button,
+    has_label: bool,
+    icon_size: i32,
+    on_done: impl Fn(&gtk::Button) + 'static,
+) {
+    button.add_css_class("copied");
+    button.add_css_class("success-text");
+    button.set_child(Some(&icon_label(
+        Some(Icon::Check),
+        if has_label { "Copied" } else { "" },
+        icon_size,
+    )));
+    button.set_tooltip_text(Some("Copied"));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+        .to_string();
+    button.set_widget_name(&stamp);
+    let weak = button.downgrade();
+    gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
+        let Some(button) = weak.upgrade() else { return };
+        if button.widget_name() != stamp {
+            return;
+        }
+        button.remove_css_class("copied");
+        button.remove_css_class("success-text");
+        on_done(&button);
+    });
 }
 
 /// A primary button with a keyboard shortcut pill after its text.

@@ -34,7 +34,7 @@ pub struct Cell {
 }
 
 impl Cell {
-    pub fn new(values: Values) -> Self {
+    pub fn new(values: Values, on_copied: Rc<dyn Fn()>) -> Self {
         let root = ui::hbox(0);
         root.add_css_class("cell");
         let label = cell_label();
@@ -54,6 +54,7 @@ impl Cell {
                 });
                 copied
             },
+            on_copied,
         );
         label.set_has_tooltip(true);
         let tip_pos = pos.clone();
@@ -136,11 +137,13 @@ struct HoverCopyInner {
 pub struct HoverCopy(Rc<RefCell<HoverCopyInner>>);
 
 impl HoverCopy {
-    /// Shows the button on `root` on hover when `allowed()`; it copies `text()`.
+    /// Shows the button on `root` on hover when `allowed()`; it copies `text()`
+    /// and invokes `on_copied`.
     pub fn attach(
         root: &gtk::Box,
         allowed: impl Fn() -> bool + 'static,
         text: impl Fn() -> Option<String> + 'static,
+        on_copied: Rc<dyn Fn()>,
     ) -> Self {
         let copy = Self::default();
         let allowed = Rc::new(allowed);
@@ -152,12 +155,13 @@ impl HoverCopy {
             if inner.button.is_some() || inner.delay.is_some() {
                 return;
             }
-            let (slot2, weak2, motion2, allowed2, text2) = (
+            let (slot2, weak2, motion2, allowed2, text2, on_copied2) = (
                 slot.clone(),
                 weak.clone(),
                 motion.clone(),
                 allowed.clone(),
                 text.clone(),
+                on_copied.clone(),
             );
             let source =
                 glib::timeout_add_local_once(std::time::Duration::from_millis(80), move || {
@@ -166,7 +170,7 @@ impl HoverCopy {
                         && motion2.contains_pointer()
                         && allowed2()
                     {
-                        slot2.show(&root, text2);
+                        slot2.show(&root, text2, on_copied2);
                     }
                 });
             inner.delay = Some(source);
@@ -187,6 +191,7 @@ impl HoverCopy {
             glib::idle_add_local_once(move || {
                 if let Some(root) = weak.upgrade()
                     && !motion.contains_pointer()
+                    && !slot.is_flashing()
                 {
                     slot.hide(&root);
                 }
@@ -196,16 +201,43 @@ impl HoverCopy {
         copy
     }
 
-    fn show(&self, root: &gtk::Box, text: Rc<impl Fn() -> Option<String> + 'static>) {
+    fn is_flashing(&self) -> bool {
+        self.0
+            .borrow()
+            .button
+            .as_ref()
+            .is_some_and(|button| button.has_css_class("copied"))
+    }
+
+    fn show(
+        &self,
+        root: &gtk::Box,
+        text: Rc<impl Fn() -> Option<String> + 'static>,
+        on_copied: Rc<dyn Fn()>,
+    ) {
         if self.0.borrow().button.is_some() {
             return;
         }
         let button = ui::button("toolbar-button", Some(Icon::Copy), "", "Copy value");
         button.add_css_class("cell-copy");
         button.set_focus_on_click(false);
+        let slot = self.clone();
+        let weak_root = root.downgrade();
         button.connect_clicked(move |button| {
             if let Some(text) = text() {
                 button.clipboard().set_text(&text);
+                on_copied();
+                let slot = slot.clone();
+                let weak_root = weak_root.clone();
+                ui::flash_copied(button, false, 14, move |button| {
+                    button.set_child(Some(&ui::icon_label(Some(Icon::Copy), "", 14)));
+                    button.set_tooltip_text(Some("Copy value"));
+                    if let Some(root) = weak_root.upgrade()
+                        && !root.state_flags().contains(gtk::StateFlags::PRELIGHT)
+                    {
+                        slot.hide(&root);
+                    }
+                });
             }
         });
         root.add_css_class("copying");
@@ -334,6 +366,7 @@ pub struct ResultGrid {
     /// Borrows the value at (row, column) of the shown result in place so the
     /// grid keeps no copy of its rows.
     value: Values,
+    on_copied: Rc<dyn Fn()>,
     version: StdCell<Option<u64>>,
     /// Name and type of each column the view was built for.
     shape: RefCell<Vec<(String, String)>>,
@@ -343,7 +376,10 @@ pub struct ResultGrid {
 }
 
 impl ResultGrid {
-    pub fn new(value: impl Fn(usize, usize, &mut dyn FnMut(&Value)) -> bool + 'static) -> Self {
+    pub fn new(
+        value: impl Fn(usize, usize, &mut dyn FnMut(&Value)) -> bool + 'static,
+        on_copied: impl Fn() + 'static,
+    ) -> Self {
         let store = gtk::gio::ListStore::new::<BoxedAnyObject>();
         let selection = gtk::NoSelection::new(Some(store.clone()));
         let view = gtk::ColumnView::new(Some(selection));
@@ -360,6 +396,7 @@ impl ResultGrid {
             view,
             store,
             value: Rc::new(value),
+            on_copied: Rc::new(on_copied),
             version: StdCell::new(None),
             shape: RefCell::default(),
             numeric: RefCell::default(),
@@ -467,9 +504,10 @@ impl ResultGrid {
             let factory = gtk::SignalListItemFactory::new();
             let cells = self.cells.clone();
             let values = self.value.clone();
+            let on_copied = self.on_copied.clone();
             factory.connect_setup(move |_, item| {
                 let item = item.downcast_ref::<gtk::ListItem>().expect("list item");
-                let cell = Cell::new(values.clone());
+                let cell = Cell::new(values.clone(), on_copied.clone());
                 item.set_child(Some(&cell.root));
                 cells
                     .borrow_mut()

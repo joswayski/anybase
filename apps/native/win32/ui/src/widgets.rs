@@ -282,9 +282,22 @@ pub fn icon_button_in(
     label: Option<&str>,
     tooltip: &str,
 ) -> Response {
+    icon_button_tinted_in(ui, rect, enabled, icon, label, tooltip, None, None)
+}
+
+pub fn icon_button_tinted_in(
+    ui: &mut Ui,
+    rect: Rect,
+    enabled: bool,
+    icon: Icon,
+    label: Option<&str>,
+    tooltip: &str,
+    tint: Option<Color32>,
+    explicit_id: Option<Id>,
+) -> Response {
     let enabled = enabled && ui.is_enabled();
     let name = label.unwrap_or(tooltip);
-    let id = ui.make_id(("icon-button", tooltip, icon as u8));
+    let id = explicit_id.unwrap_or_else(|| ui.make_id(("icon-button", tooltip, icon as u8)));
     let r = ui.interact_enabled(rect, id, Sense::CLICK, enabled);
     ui.a11y_with(|| {
         let mut node = Node::new(id.0, Role::Button, name, rect);
@@ -301,6 +314,8 @@ pub fn icon_button_in(
     }
     let color = if !enabled {
         FAINT
+    } else if let Some(c) = tint {
+        c
     } else if hovered {
         TEXT
     } else {
@@ -326,6 +341,86 @@ pub fn icon_button_in(
             theme::ui(12.5),
             color,
         );
+    }
+    r
+}
+
+/// How long a copy button keeps its green "Copied" checkmark before reverting.
+const COPIED_FLASH_SECONDS: f64 = 1.5;
+
+/// Whether the copy control identified by `id` was clicked within the flash window.
+pub fn was_recently_copied(ui: &Ui, id: Id) -> bool {
+    ui.ctx
+        .data::<f64>(id.with("copied-at"))
+        .is_some_and(|at| ui.ctx.time() - at < COPIED_FLASH_SECONDS)
+}
+
+/// A toolbar copy button that flips to a green checkmark and "Copied" for
+/// [`COPIED_FLASH_SECONDS`] after being clicked, without shifting neighbors.
+pub fn copy_icon_button(
+    ui: &mut Ui,
+    enabled: bool,
+    id: Id,
+    label: Option<&str>,
+    tooltip: &str,
+) -> Response {
+    let font = theme::ui(12.5);
+    let normal_w = label.map(|l| ui.ctx.fonts.width(l, font));
+    let copied_w = label.map(|_| ui.ctx.fonts.width("Copied", font));
+    let text_w = match (normal_w, copied_w) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        _ => None,
+    };
+    let pad = if label.is_some() { 9.0 } else { 7.0 };
+    let w = pad * 2.0 + 14.0 + text_w.map_or(0.0, |w| w + 6.0);
+    let rect = ui.allocate(vec2(w, 28.0));
+    copy_icon_button_in(ui, rect, enabled, id, label, tooltip)
+}
+
+/// A fixed-rect copy button (such as a grid cell's hover Copy button) that
+/// flips to a green checkmark for [`COPIED_FLASH_SECONDS`] after a click.
+pub fn copy_icon_button_in(
+    ui: &mut Ui,
+    rect: Rect,
+    enabled: bool,
+    id: Id,
+    label: Option<&str>,
+    tooltip: &str,
+) -> Response {
+    let key = id.with("copied-at");
+    let now = ui.ctx.time();
+    let copied = ui.ctx.data::<f64>(key).is_some_and(|at| {
+        let remaining = COPIED_FLASH_SECONDS - (now - at);
+        if remaining > 0.0 {
+            ui.ctx.request_repaint_after(remaining);
+            true
+        } else {
+            false
+        }
+    });
+    let (icon, shown_label, shown_tip, tint) = if copied {
+        (
+            Icon::Check,
+            label.map(|_| "Copied"),
+            "Copied",
+            Some(SUCCESS),
+        )
+    } else {
+        (Icon::Copy, label, tooltip, None)
+    };
+    let r = icon_button_tinted_in(
+        ui,
+        rect,
+        enabled,
+        icon,
+        shown_label,
+        shown_tip,
+        tint,
+        Some(id),
+    );
+    if r.clicked {
+        ui.ctx.insert_data(key, now);
+        ui.ctx.request_repaint_after(COPIED_FLASH_SECONDS);
     }
     r
 }

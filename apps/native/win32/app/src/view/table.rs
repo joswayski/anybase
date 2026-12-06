@@ -13,7 +13,9 @@ use dbm_ui::a11y::{Node, Role};
 use dbm_ui::icons::{self, Icon};
 use dbm_ui::input::{Key, Modifiers};
 use dbm_ui::text_edit::TextEdit;
-use dbm_ui::widgets::{self, icon_button, icon_button_enabled, primary_button, secondary_button};
+use dbm_ui::widgets::{
+    self, copy_icon_button, icon_button, icon_button_enabled, primary_button, secondary_button,
+};
 use dbm_ui::{
     Color32, CursorIcon, Dir, Id, Layer, Radius, Rect, ScrollArea, Sense, Stroke, Ui, Vec2, pos2,
     theme, vec2,
@@ -35,8 +37,10 @@ enum Action {
     Reload,
     Save,
     Export,
+    SaveResult,
     /// CSV text and a description such as "3 visible rows".
     Copy(String, String),
+    CopyValue,
     Error(&'static str),
 }
 
@@ -60,12 +64,28 @@ fn editable(cx: &Cx<'_>, page: &TablePage) -> bool {
     !cx.read_only && !page.metadata.primary_key.is_empty()
 }
 
-fn editable_column(cx: &Cx<'_>, page: &TablePage, column: usize) -> bool {
-    editable(cx, page)
-        && !page
+fn is_primary_key_column(state: &TableState, page: &TablePage, column: usize) -> bool {
+    match &state.query_edit {
+        Some(edit) => edit.is_primary_key_result_column(column),
+        None => page
+            .metadata
+            .columns
+            .get(column)
+            .is_some_and(|c| page.metadata.primary_key.contains(&c.name)),
+    }
+}
+
+fn editable_column(cx: &Cx<'_>, state: &TableState, page: &TablePage, column: usize) -> bool {
+    if !editable(cx, page) {
+        return false;
+    }
+    match &state.query_edit {
+        Some(edit) => edit.is_editable_result_column(column),
+        None => !page
             .metadata
             .primary_key
-            .contains(&page.metadata.columns[column].name)
+            .contains(&page.metadata.columns[column].name),
+    }
 }
 
 /// Reloads after a filter, sort, limit, or page change. While edits are
@@ -136,12 +156,13 @@ impl Workbench {
                 Action::Save => self.save_changes(tab_id),
                 Action::Copy(text, which) => {
                     ui.ctx.copy_text(&text);
-                    self.table_notice(
-                        tab_id,
-                        Message::notice(format!("Copied {which} as CSV."), self.now),
-                    );
+                    self.show_toast(format!("Copied {which} as CSV."), true);
+                }
+                Action::CopyValue => {
+                    self.show_toast("Copied value.", true);
                 }
                 Action::Export => self.request_export(tab_id),
+                Action::SaveResult => self.save_result(tab_id),
                 Action::Error(message) => self.table_error(tab_id, message),
             }
         }
@@ -150,15 +171,37 @@ impl Workbench {
 
 fn show(ui: &mut Ui, rect: Rect, cx: &Cx<'_>, state: &mut TableState) -> Vec<Action> {
     let mut actions = Vec::new();
-    let (toolbar_rect, rest) = rect.split_top(theme::TOOLBAR_HEIGHT);
-    bar(ui, toolbar_rect, true);
-    toolbar(
-        ui,
-        toolbar_rect.inset(14.0, 0.0, 14.0, 1.0),
-        cx,
-        state,
-        &mut actions,
-    );
+    let is_query_result = state.is_query_result();
+    let mut rest = if is_query_result {
+        let mut c = ui.child(rect, Dir::Down);
+        c.spacing.y = 0.0;
+        for notice in &state.query_notices {
+            let mut row = c.child(c.available_rect().inset(14.0, 6.0, 14.0, 0.0), Dir::Down);
+            let r = row.label_wrapped(notice, theme::ui(11.5), theme::MUTED, false);
+            c.advance_past(r.expand(0.0).with_max_y(r.bottom() + 6.0));
+        }
+        let bar_rect = c.allocate_row(40.0);
+        bar(&mut c, bar_rect, true);
+        query_result_toolbar(
+            &mut c,
+            bar_rect.inset(14.0, 0.0, 14.0, 1.0),
+            cx,
+            state,
+            &mut actions,
+        );
+        c.available_rect()
+    } else {
+        let (toolbar_rect, rest) = rect.split_top(theme::TOOLBAR_HEIGHT);
+        bar(ui, toolbar_rect, true);
+        toolbar(
+            ui,
+            toolbar_rect.inset(14.0, 0.0, 14.0, 1.0),
+            cx,
+            state,
+            &mut actions,
+        );
+        rest
+    };
     let Some(page) = state.page.clone() else {
         if state.loading {
             first_load(ui, rest, cx, state);
@@ -176,26 +219,30 @@ fn show(ui: &mut Ui, rect: Rect, cx: &Cx<'_>, state: &mut TableState) -> Vec<Act
         }
         return actions;
     };
-    let filters_h = filter_panel_height(ui, cx, state, rest.width());
-    let (filters_rect, rest) = rest.split_top(filters_h);
-    bar(ui, filters_rect, true);
-    filter_panel(
-        ui,
-        filters_rect.inset(12.0, 7.0, 14.0, 7.0),
-        cx,
-        state,
-        &page,
-        &mut actions,
-    );
-    let (status_rect, mut rest) = rest.split_bottom(theme::STATUS_BAR_HEIGHT);
-    bar(ui, status_rect, false);
-    status_bar(
-        ui,
-        status_rect.inset(14.0, 0.0, 14.0, 0.0),
-        state,
-        &page,
-        &mut actions,
-    );
+    if !is_query_result {
+        let filters_h = filter_panel_height(ui, cx, state, rest.width());
+        let (filters_rect, r) = rest.split_top(filters_h);
+        rest = r;
+        bar(ui, filters_rect, true);
+        filter_panel(
+            ui,
+            filters_rect.inset(12.0, 7.0, 14.0, 7.0),
+            cx,
+            state,
+            &page,
+            &mut actions,
+        );
+        let (status_rect, r) = rest.split_bottom(theme::STATUS_BAR_HEIGHT);
+        rest = r;
+        bar(ui, status_rect, false);
+        status_bar(
+            ui,
+            status_rect.inset(14.0, 0.0, 14.0, 0.0),
+            state,
+            &page,
+            &mut actions,
+        );
+    }
     if !state.pending.is_empty() {
         let (pending_rect, r) = rest.split_bottom(theme::PENDING_BAR_HEIGHT);
         rest = r;
@@ -331,6 +378,114 @@ fn first_load(ui: &mut Ui, rect: Rect, cx: &Cx<'_>, state: &mut TableState) {
     loading_skeleton(&mut ui.child(area, Dir::Down), area);
 }
 
+/// Compact results toolbar for an editable custom SQL query result: Copy
+/// results, Save CSV, optional truncation hint, target table label, selection
+/// actions, and the row inspector toggle.
+fn query_result_toolbar(
+    ui: &mut Ui,
+    rect: Rect,
+    cx: &Cx<'_>,
+    state: &mut TableState,
+    actions: &mut Vec<Action>,
+) {
+    let mut right = ui.child(rect, Dir::Left);
+    right.spacing.x = 6.0;
+    let tip = if state.inspector_open {
+        "Hide row inspector"
+    } else {
+        "Show row inspector"
+    };
+    if widgets::toggle(&mut right, Icon::Inspector, state.inspector_open, tip).clicked {
+        state.inspector_open = !state.inspector_open;
+    }
+    let selected: Vec<usize> = state.selected.iter().copied().collect();
+    if !selected.is_empty() {
+        let trigger = widgets::menu_trigger(
+            &mut right,
+            &format!("{} selected", theme::count(selected.len() as u64)),
+            "Actions for the selected rows",
+        );
+        let mut chosen = None;
+        widgets::menu(&mut right, &trigger, 220.0, |ui| {
+            chosen = selection_menu(ui, cx, state, &selected, true);
+            chosen.is_some()
+        });
+        apply_menu(chosen, state, &selected, actions);
+    }
+    if (state.columns_resized || !state.collapsed_columns.is_empty())
+        && widgets::text_button(
+            &mut right,
+            None,
+            "Reset columns",
+            12.0,
+            "Restore every column's default width",
+        )
+        .clicked
+    {
+        state.collapsed_columns.clear();
+        state.widths.clear();
+    }
+    let left_rect = right.available_rect();
+    let mut row = right.child(left_rect, Dir::Right);
+    row.spacing.x = 6.0;
+    let enabled = !state.loading && !cx.saving && !cx.exporting;
+    let copyable = state.copyable_rows();
+    if copy_icon_button(
+        &mut row,
+        enabled && !copyable.is_empty(),
+        cx.id("query-copy"),
+        Some(&format!(
+            "Copy results ({})",
+            theme::count(copyable.len() as u64)
+        )),
+        "Copy the displayed query results to the clipboard as CSV, including column headers",
+    )
+    .clicked
+    {
+        let label = rows_label(copyable.len(), "result");
+        actions.push(Action::Copy(state.csv(copyable.into_iter()), label));
+    }
+    let saving = if cx.exporting {
+        "Saving…"
+    } else {
+        "Save CSV"
+    };
+    if icon_button_enabled(
+        &mut row,
+        enabled,
+        Icon::Download,
+        Some(saving),
+        "Save the displayed query results to a CSV file",
+    )
+    .clicked
+    {
+        actions.push(if state.pending.is_empty() {
+            Action::SaveResult
+        } else {
+            Action::Error(PENDING_EXPORT_ERROR)
+        });
+    }
+    if state.query_truncated
+        && let Some(page) = &state.page
+    {
+        row.label(
+            &format!(
+                "Showing first {} rows.",
+                theme::count(page.rows.len() as u64)
+            ),
+            theme::ui(11.5),
+            theme::MODIFIED,
+        );
+    }
+    let room = row.available_width();
+    if room > 60.0 {
+        row.add_space(4.0);
+        widgets::icon(&mut row, Icon::Table, 13.0, theme::FAINT);
+        let full = format!("{}.{}", cx.schema, cx.table);
+        let _ = row.label_truncated(&full, theme::ui(11.5), theme::MUTED);
+    }
+}
+
 fn toolbar(
     ui: &mut Ui,
     rect: Rect,
@@ -399,10 +554,10 @@ fn toolbar(
             .len()
             .saturating_sub(state.pending.values().filter(|p| p.deleted).count())
     });
-    if icon_button_enabled(
+    if copy_icon_button(
         &mut row,
         has_page && copyable_count > 0,
-        Icon::Copy,
+        cx.id("table-copy"),
         Some(&format!(
             "Copy visible ({})",
             theme::count(copyable_count as u64)
@@ -1212,6 +1367,7 @@ enum HeaderClick {
 /// Column header: key glyph, name, type, sort indicator and a collapse
 /// button on hover. Collapsed columns show a narrow strip that expands on
 /// click.
+#[allow(clippy::too_many_arguments)]
 fn header_cell(
     ui: &mut Ui,
     rect: Rect,
@@ -1220,6 +1376,7 @@ fn header_cell(
     primary_key: bool,
     sort: Option<bool>,
     collapsed: bool,
+    sortable: bool,
 ) -> Option<HeaderClick> {
     let id = ui.make_id(("header", name));
     if collapsed {
@@ -1252,12 +1409,16 @@ fn header_cell(
     let hovered = ui.rect_contains_pointer(rect);
     let button = collapse_button_rect(rect);
     let sort_rect = Rect::from_ltrb(rect.left(), rect.top(), button.left() - 4.0, rect.bottom());
-    let sort_hovered = ui.rect_contains_pointer(sort_rect);
-    let indicator = match sort {
-        Some(true) => Some((Icon::ArrowDown, theme::ACCENT_TEXT)),
-        Some(false) => Some((Icon::ArrowUp, theme::ACCENT_TEXT)),
-        None if sort_hovered => Some((Icon::Sort, Color32::from_rgb(0x5c, 0x5c, 0x62))),
-        None => None,
+    let sort_hovered = sortable && ui.rect_contains_pointer(sort_rect);
+    let indicator = if !sortable {
+        None
+    } else {
+        match sort {
+            Some(true) => Some((Icon::ArrowDown, theme::ACCENT_TEXT)),
+            Some(false) => Some((Icon::ArrowUp, theme::ACCENT_TEXT)),
+            None if sort_hovered => Some((Icon::Sort, Color32::from_rgb(0x5c, 0x5c, 0x62))),
+            None => None,
+        }
     };
     let limit = sort_rect.right() - 4.0 - if indicator.is_some() { 17.0 } else { 0.0 };
     let mut x = rect.left() + 10.0;
@@ -1307,12 +1468,16 @@ fn header_cell(
             );
         }
     }
-    let sort_click = ui
-        .interact(sort_rect, id.with("sort"), Sense::CLICK)
-        .on_hover_text(format!("Sort by {name}"));
+    let sort_clicked = if sortable {
+        ui.interact(sort_rect, id.with("sort"), Sense::CLICK)
+            .on_hover_text(format!("Sort by {name}"))
+            .clicked
+    } else {
+        false
+    };
     ui.a11y_with(|| {
         let mut node = Node::new(id.0, Role::Header, name, rect);
-        node.focusable = true;
+        node.focusable = sortable;
         node
     });
     if hovered {
@@ -1337,7 +1502,7 @@ fn header_cell(
             return Some(HeaderClick::Toggle);
         }
     }
-    sort_click.clicked.then_some(HeaderClick::Sort)
+    sort_clicked.then_some(HeaderClick::Sort)
 }
 
 #[derive(Default)]
@@ -1349,6 +1514,7 @@ struct GridEvents {
     edit: Option<(usize, usize)>,
     hovered_staged: Option<(usize, Rect)>,
     next_action: Option<usize>,
+    copied_cell: bool,
 }
 
 fn data_grid(
@@ -1377,13 +1543,15 @@ fn data_grid(
         .iter()
         .map(|c| numeric_column(&c.data_type))
         .collect();
-    let order = state.effective_order();
+    let sortable = !state.is_query_result();
+    let order = sortable.then(|| state.effective_order()).flatten();
     let action_id = cx.id("column-action");
     let action: Option<usize> = ui.ctx.data(action_id);
     let defaults: Vec<f32> = columns
         .iter()
-        .map(|c| {
-            let key = page.metadata.primary_key.contains(&c.name);
+        .enumerate()
+        .map(|(i, c)| {
+            let key = is_primary_key_column(state, page, i);
             header_fit_width(ui, &c.name, &c.data_type, key)
         })
         .collect();
@@ -1452,8 +1620,17 @@ fn data_grid(
                     .as_ref()
                     .filter(|o| o.column == c.name)
                     .map(|o| o.descending);
-                let key = page.metadata.primary_key.contains(&c.name);
-                match header_cell(ui, rect, &c.name, &c.data_type, key, sort, collapsed) {
+                let key = is_primary_key_column(st, page, column);
+                match header_cell(
+                    ui,
+                    rect,
+                    &c.name,
+                    &c.data_type,
+                    key,
+                    sort,
+                    collapsed,
+                    sortable,
+                ) {
                     Some(HeaderClick::Sort) => events.borrow_mut().sort = Some(c.name.clone()),
                     Some(HeaderClick::Toggle) => events.borrow_mut().toggle = Some(column),
                     None => {}
@@ -1510,7 +1687,7 @@ fn data_grid(
                     if x >= 0.0
                         && x < total
                         && let Some(column) = lefts.iter().rposition(|l| *l <= x)
-                        && editable_column(cx, page, column)
+                        && editable_column(cx, st, page, column)
                         && !deleted
                     {
                         e.edit = Some((index, column));
@@ -1569,16 +1746,17 @@ fn data_grid(
                         color.unwrap_or(base),
                         rect.width() - 14.0,
                     );
-                } else {
-                    grid::value_cell(
-                        ui,
-                        rect,
-                        value,
-                        color,
-                        deleted,
-                        numeric[column],
-                        pending.is_none(),
-                    );
+                } else if grid::value_cell(
+                    ui,
+                    rect,
+                    Id::new(("table-cell-copy", tab_id, cx.embedded, index, column)),
+                    value,
+                    color,
+                    deleted,
+                    numeric[column],
+                    pending.is_none(),
+                ) {
+                    events.borrow_mut().copied_cell = true;
                 }
                 if action.is_some_and(|a| a != column) {
                     ui.painter()
@@ -1601,6 +1779,9 @@ fn data_grid(
     }
     state.columns_resized = !state.widths.is_empty();
     let e = events.into_inner();
+    if e.copied_cell {
+        actions.push(Action::CopyValue);
+    }
     if let Some(index) = e.toggle
         && !state.collapsed_columns.remove(&index)
     {
@@ -2135,6 +2316,7 @@ fn inspector(ui: &mut Ui, rect: Rect, cx: &Cx<'_>, state: &mut TableState, page:
             .get(&index)
             .map_or(page.rows[index].as_slice(), |p| p.changes.as_slice());
         let drafts = &mut state.drafts;
+        let query_edit = state.query_edit.as_ref();
         let mut c = ui.child(fields, Dir::Down);
         c.set_clip(fields);
         ScrollArea::vertical(cx.id("inspector")).show(&mut c, |ui| {
@@ -2160,6 +2342,7 @@ fn inspector(ui: &mut Ui, rect: Rect, cx: &Cx<'_>, state: &mut TableState, page:
                     &mut f,
                     cx,
                     drafts,
+                    query_edit,
                     page,
                     (index, column_index),
                     values,
@@ -2199,6 +2382,7 @@ fn inspector_field(
     ui: &mut Ui,
     cx: &Cx<'_>,
     drafts: &mut std::collections::HashMap<(usize, usize), String>,
+    query_edit: Option<&dbm_core::models::EditableQueryResult>,
     page: &TablePage,
     key: (usize, usize),
     values: &[Value],
@@ -2206,7 +2390,17 @@ fn inspector_field(
 ) {
     let (index, column_index) = key;
     let column = &page.metadata.columns[column_index];
-    let is_key = page.metadata.primary_key.contains(&column.name);
+    let is_key = match query_edit {
+        Some(edit) => edit.is_primary_key_result_column(column_index),
+        None => page.metadata.primary_key.contains(&column.name),
+    };
+    let is_computed = query_edit.is_some_and(|edit| {
+        edit.column_mapping
+            .get(column_index)
+            .copied()
+            .flatten()
+            .is_none()
+    });
     let original = &page.rows[index][column_index];
     let current = values.get(column_index).unwrap_or(&Value::Null);
     let changed = !deleted && current != original;
@@ -2220,6 +2414,8 @@ fn inspector_field(
         );
         let note = if is_key {
             Some(("Primary key".to_owned(), theme::FAINT))
+        } else if is_computed {
+            Some(("Read-only".to_owned(), theme::FAINT))
         } else if changed {
             Some((
                 format!("was {}", display_prefix(original, 200)),
@@ -2251,7 +2447,11 @@ fn inspector_field(
         );
         return;
     }
-    let read_only = !editable_column(cx, page, column_index) || deleted || is_key;
+    let can_edit = match query_edit {
+        Some(edit) => editable(cx, page) && edit.is_editable_result_column(column_index),
+        None => editable(cx, page) && !is_key,
+    };
+    let read_only = !can_edit || deleted || is_key;
     let mut text = drafts
         .get(&key)
         .cloned()

@@ -21,8 +21,8 @@ use crate::icons::{self, Icon};
 use crate::messages::Slot;
 use crate::state::{
     FILTER_OPERATORS, FilterDraft, MAX_PREVIEW_ROWS, RequestKind, State, TableState, count,
-    display_prefix, editable, editable_column, filter_needs_value, large_value_size, plural,
-    stage_cell, toggle_delete, total_text,
+    display_prefix, editable, editable_column, filter_needs_value, is_primary_key_column,
+    large_value_size, plural, stage_cell, toggle_delete, total_text,
 };
 use crate::ui;
 
@@ -561,14 +561,27 @@ impl TableView {
         let handle = app.clone();
         retry.connect_clicked(move |_| handle.update(|state| state.reload_table(tab)));
         let handle = app.clone();
-        self.copy.connect_clicked(move |_| {
+        self.copy.connect_clicked(move |button| {
+            let mut is_query = false;
             handle.update(|state| {
-                let rows = state
+                let (rows, query) = state
                     .tables
                     .get(&tab)
-                    .map(TableState::copyable_rows)
+                    .map(|t| (t.copyable_rows(), t.is_query_result()))
                     .unwrap_or_default();
-                state.copy_table_rows(tab, rows, "visible");
+                is_query = query;
+                state.copy_table_rows(tab, rows, if query { "result" } else { "visible" });
+            });
+            let restore_app = handle.clone();
+            let tooltip = if is_query {
+                "Copy the displayed query results to the clipboard as CSV, including column headers"
+            } else {
+                "Copies only the current preview page"
+            };
+            ui::flash_copied(button, true, 14, move |button| {
+                button.set_child(Some(&ui::icon_label(Some(Icon::Copy), "Copy", 14)));
+                button.set_tooltip_text(Some(tooltip));
+                restore_app.queue_render();
             });
         });
         let handle = app.clone();
@@ -934,12 +947,15 @@ impl TableView {
             }
             return;
         };
+        let is_query_result = table.is_query_result();
         self.has_pending.set(!table.pending.is_empty());
         self.filters.set_sensitive(true);
-        self.filters.set_visible(true);
-        self.status.set_visible(true);
-        self.refresh_filters(table, &page);
-        self.maybe_reflow_filters();
+        self.filters.set_visible(!is_query_result);
+        self.status.set_visible(!is_query_result);
+        if !is_query_result {
+            self.refresh_filters(table, &page);
+            self.maybe_reflow_filters();
+        }
         self.refresh_grid(app, table, &page, read_only);
         let interactive = !table.loading && !saving;
         self.view.set_sensitive(interactive);
@@ -953,7 +969,9 @@ impl TableView {
             self.refresh_inspector(table, &page, read_only, interactive);
         }
         self.refresh_pending(table, read_only, saving);
-        self.refresh_status(table, &page);
+        if !is_query_result {
+            self.refresh_status(table, &page);
+        }
         self.refresh_preview(table, &page);
     }
 
@@ -1061,12 +1079,26 @@ impl TableView {
         }
         self.title
             .set_tooltip_text(Some(&format!("{schema}.{name}")));
-        let counts = table.page.as_ref().map_or_else(String::new, |page| {
-            let rows = total_text(page).unwrap_or_else(|| "—".to_owned());
-            format!("{rows} rows · {} columns", page.metadata.columns.len())
-        });
+        let is_query_result = table.is_query_result();
+        let counts = if is_query_result {
+            if table.query_truncated {
+                table.page.as_ref().map_or_else(String::new, |page| {
+                    format!("Showing first {} rows.", count(page.rows.len() as u64))
+                })
+            } else if !table.query_notices.is_empty() {
+                table.query_notices.join(" · ")
+            } else {
+                String::new()
+            }
+        } else {
+            table.page.as_ref().map_or_else(String::new, |page| {
+                let rows = total_text(page).unwrap_or_else(|| "—".to_owned());
+                format!("{rows} rows · {} columns", page.metadata.columns.len())
+            })
+        };
         set_text(&self.counts, &counts);
         let has_page = table.page.is_some() && !table.loading;
+        self.refresh.set_visible(!is_query_result);
         ui::set_button_text(
             &self.refresh,
             if table.loading {
@@ -1076,12 +1108,20 @@ impl TableView {
             },
         );
         self.refresh.set_sensitive(!table.loading);
-        ui::set_button_text(
-            &self.copy,
-            &format!("Copy visible ({})", count(table.copyable_count() as u64)),
-        );
+        let copy_label = if is_query_result {
+            format!("Copy results ({})", count(table.copyable_count() as u64))
+        } else {
+            format!("Copy visible ({})", count(table.copyable_count() as u64))
+        };
+        ui::set_button_text(&self.copy, &copy_label);
         self.copy.set_sensitive(has_page);
-        let export = if exporting {
+        let export = if is_query_result {
+            if exporting {
+                "Saving…".to_owned()
+            } else {
+                "Save CSV".to_owned()
+            }
+        } else if exporting {
             let done = table
                 .export_progress
                 .as_ref()
@@ -1097,6 +1137,11 @@ impl TableView {
             format!("Export all{total}")
         };
         ui::set_button_text(&self.export, &export);
+        self.export.set_tooltip_text(Some(if is_query_result {
+            "Save the displayed query results to a CSV file"
+        } else {
+            "Prompts for a location and exports every filtered row"
+        }));
         self.export.set_sensitive(has_page && !exporting);
         self.selected_menu.set_visible(!table.selected.is_empty());
         set_text(
@@ -1304,6 +1349,7 @@ impl TableView {
         page: &std::sync::Arc<TablePage>,
         read_only: bool,
     ) {
+        let sortable = !table.is_query_result();
         let column_key = page
             .metadata
             .columns
@@ -1311,7 +1357,7 @@ impl TableView {
             .map(|c| format!("{}:{}", c.name, c.data_type))
             .collect::<Vec<_>>()
             .join(",")
-            + &format!("|{:?}", page.metadata.primary_key);
+            + &format!("|{:?}|{sortable}", page.metadata.primary_key);
         let page_key = table.page_id;
         let style_key = format!(
             "{}|{}|{:?}|{:?}|{read_only}",
@@ -1323,7 +1369,7 @@ impl TableView {
             // GTK builds row widgets once instead of once per column change.
             let model = self.view.model();
             self.view.set_model(None::<&gtk::SelectionModel>);
-            self.build_columns(app, page);
+            self.build_columns(app, page, sortable);
             if self.page_key.get() != page_key {
                 self.page_key.set(page_key);
                 fill(&self.store, page.rows.len());
@@ -1352,7 +1398,7 @@ impl TableView {
         }
         self.show("grid");
         // Headers: key glyph, collapsed columns.
-        let order = table.effective_order();
+        let order = sortable.then(|| table.effective_order()).flatten();
         let headers_key = format!(
             "{}|{}|{:?}",
             *self.column_key.borrow(),
@@ -1374,7 +1420,7 @@ impl TableView {
                 .enumerate()
             {
                 let collapsed = table.collapsed_columns.contains(&index);
-                let key = page.metadata.primary_key.contains(&meta.name);
+                let key = is_primary_key_column(table, page, index);
                 if column.title().as_deref() != Some(meta.name.as_str()) {
                     column.set_title(Some(&meta.name));
                 }
@@ -1490,7 +1536,7 @@ impl TableView {
         }
     }
 
-    fn build_columns(self: &Rc<Self>, app: &App, page: &TablePage) {
+    fn build_columns(self: &Rc<Self>, app: &App, page: &TablePage, sortable: bool) {
         for column in self.columns.borrow_mut().drain(..) {
             self.view.remove_column(&column);
         }
@@ -1613,7 +1659,9 @@ impl TableView {
             column.set_resizable(true);
             column.set_fixed_width(default_widths[index]);
             // Sorting happens on the server; the sorter only drives headers.
-            column.set_sorter(Some(&gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal)));
+            if sortable {
+                column.set_sorter(Some(&gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal)));
+            }
             let menu = gtk::gio::Menu::new();
             menu.append(
                 Some("Collapse or expand column"),
@@ -1690,6 +1738,7 @@ impl TableView {
         let handle = app.clone();
         let at = pos.clone();
         let weak = root.downgrade();
+        let toast_app = app.clone();
         let copy = HoverCopy::attach(
             &root,
             move || {
@@ -1707,6 +1756,9 @@ impl TableView {
                     .and_then(|v| v.get(column))
                     .map(display_value)
             },
+            Rc::new(move || {
+                toast_app.update(|state| state.show_toast("Copied value.", true));
+            }),
         );
         let handle = app.clone();
         let at = pos.clone();
@@ -1912,7 +1964,14 @@ impl TableView {
         for (column_index, column) in page.metadata.columns.iter().enumerate() {
             let field = ui::vbox(5);
             field.add_css_class("inspector-field");
-            let is_key = page.metadata.primary_key.contains(&column.name);
+            let is_key = is_primary_key_column(table, page, column_index);
+            let is_computed = table.query_edit.as_ref().is_some_and(|edit| {
+                edit.column_mapping
+                    .get(column_index)
+                    .copied()
+                    .flatten()
+                    .is_none()
+            });
             let original = page
                 .rows
                 .get(index)
@@ -1926,6 +1985,9 @@ impl TableView {
             line.append(&ui::spacer());
             let was_label = if is_key {
                 line.append(&ui::label("Primary key", &["size-11", "faint"]));
+                None
+            } else if is_computed {
+                line.append(&ui::label("Read-only", &["size-11", "faint"]));
                 None
             } else {
                 let note = ui::ellipsized("", &["size-11", "modified-text"]);
@@ -1956,7 +2018,7 @@ impl TableView {
                 continue;
             }
             let structurally_editable =
-                editable_column(read_only, page, column_index) && !deleted && !is_key;
+                editable_column(read_only, table, page, column_index) && !deleted && !is_key;
             let editable_now = structurally_editable && interactive;
             let entry = gtk::Entry::new();
             entry.set_text(&editable_text(current));
@@ -2769,7 +2831,7 @@ fn begin_edit(state: &mut State, tab: u64, row: usize, column: usize) {
     let Some(page) = table.page.clone() else {
         return;
     };
-    if table.loading || saving || !editable_column(read_only, &page, column) {
+    if table.loading || saving || !editable_column(read_only, table, &page, column) {
         return;
     }
     if table.pending.get(&row).is_some_and(|p| p.deleted) {

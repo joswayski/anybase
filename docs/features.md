@@ -95,16 +95,19 @@ What the app does today, what is deliberately not built yet, and what it stores 
   the grid and staged edits. Strings
   retain line breaks, structured values copy as JSON, and null values as `NULL`.
   Copying a cell does not select or edit its row; the existing CSV actions still
-  copy rows with column headers.
+  copy rows with column headers. Copy buttons confirm the copy inline with a
+  brief check state and a toast notification.
 - A row inspector next to table grids that shows every field of the selected
   row and can stage edits or a delete for it, plus a pending-changes bar with
   Discard and Save.
 - The Graphite dark interface described in
   [docs/design-system.md](design-system.md). Its Red Hat Mono fonts are bundled
   with the app and never downloaded at runtime.
-- Inline edits and staged deletes for primary-key-backed tables. PostgreSQL
-  edits are guarded by `xmin` optimistic concurrency; MySQL edits match on the
-  primary key. Redis table views edit strings, hashes, lists, sets, and sorted
+- Inline edits and staged deletes for primary-key-backed tables and
+  single-table PostgreSQL or MySQL query results whose selected columns include
+  the table's primary key (computed or duplicated columns stay read-only).
+  PostgreSQL table-viewer edits are guarded by `xmin` optimistic concurrency;
+  MySQL and query-result edits match on the primary key. Redis table views edit strings, hashes, lists, sets, and sorted
   sets in place, and can delete keys from the key index. Values, hash fields,
   and members shown as `\x…` hex or truncated cannot be saved, so a preview
   never overwrites stored data; keys, list elements, and hash fields that only

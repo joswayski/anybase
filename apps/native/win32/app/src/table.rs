@@ -7,7 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use dbm_core::cell_values::{numeric_column, parse_cell_input};
-use dbm_core::models::{FilterCondition, FilterOperator, OrderSpec, TablePage, TablePageRequest};
+use dbm_core::models::{
+    EditableQueryResult, FilterCondition, FilterOperator, OrderSpec, QueryResponse, TablePage,
+    TablePageRequest,
+};
 use dbm_core::sql_text::{csv_document, display_value};
 use dbm_ui::theme;
 use serde_json::{Value, json};
@@ -148,6 +151,13 @@ pub struct TableState {
     pub inspector_row: Option<usize>,
     pub collapsed_columns: BTreeSet<usize>,
     pub preview: Option<PreviewCard>,
+    /// Present when this state backs an editable custom SQL query result rather
+    /// than a paginated `TablePageRequest`.
+    pub query_edit: Option<EditableQueryResult>,
+    /// Whether the backing custom SQL query hit the preview row cap.
+    pub query_truncated: bool,
+    /// Server notices attached to the backing custom SQL query result.
+    pub query_notices: Vec<String>,
 }
 
 impl Default for TableState {
@@ -181,11 +191,54 @@ impl Default for TableState {
             inspector_row: None,
             collapsed_columns: BTreeSet::new(),
             preview: None,
+            query_edit: None,
+            query_truncated: false,
+            query_notices: Vec::new(),
         }
     }
 }
 
 impl TableState {
+    /// Builds a table state directly from an editable SQL query result,
+    /// keeping column widths and inspector state when refreshing the same shape.
+    pub fn from_query_result(
+        result: &QueryResponse,
+        edit: EditableQueryResult,
+        previous: Option<&Self>,
+    ) -> Self {
+        let page = edit.synthetic_table_page(&result.columns, result.rows.clone());
+        let same_shape = previous.is_some_and(|prev| {
+            prev.query_edit.is_some()
+                && prev
+                    .page
+                    .as_ref()
+                    .is_some_and(|old| old.columns == page.columns)
+        });
+        let (widths, columns_resized, collapsed_columns, inspector_open) = match previous {
+            Some(prev) if same_shape => (
+                prev.widths.clone(),
+                prev.columns_resized,
+                prev.collapsed_columns.clone(),
+                prev.inspector_open,
+            ),
+            _ => (HashMap::new(), false, BTreeSet::new(), false),
+        };
+        Self {
+            page: Some(Arc::new(page)),
+            widths,
+            columns_resized,
+            collapsed_columns,
+            inspector_open,
+            query_edit: Some(edit),
+            query_truncated: result.truncated,
+            query_notices: result.notices.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_query_result(&self) -> bool {
+        self.query_edit.is_some()
+    }
     pub fn request(&self, profile_id: Uuid, schema: &str, table: &str) -> TablePageRequest {
         TablePageRequest {
             profile_id,

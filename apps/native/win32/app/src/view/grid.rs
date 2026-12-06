@@ -3,9 +3,8 @@
 //! overlay scrollbars on both axes.
 
 use dbm_ui::a11y::{Node, Role};
-use dbm_ui::icons::Icon;
 use dbm_ui::scroll::ScrollState;
-use dbm_ui::widgets::icon_button_in;
+use dbm_ui::widgets::{copy_icon_button_in, was_recently_copied};
 use dbm_ui::{
     Color32, CursorIcon, Dir, Id, Rect, ScrollArea, Sense, Stroke, Ui, pos2, theme, vec2,
 };
@@ -178,17 +177,19 @@ pub fn cell_text(value: &Value) -> (String, dbm_ui::Font, Color32) {
 }
 
 /// A value cell: truncated text (right aligned for numbers) with room for
-/// a Copy value button that shows while the cell is hovered. Elided text
-/// gets a tooltip when `tooltip` is set.
+/// a Copy value button that shows while the cell is hovered (and briefly stays
+/// as a green checkmark after being clicked). Returns `true` when copied.
+#[allow(clippy::too_many_arguments)]
 pub fn value_cell(
     ui: &mut Ui,
     rect: Rect,
+    copy_id: Id,
     value: &Value,
     color: Option<Color32>,
     strike: bool,
     right: bool,
     tooltip: bool,
-) {
+) -> bool {
     let (text, font, base) = cell_text(value);
     let color = color.unwrap_or(base);
     let max = (rect.width() - 46.0).max(0.0);
@@ -217,13 +218,15 @@ pub fn value_cell(
             )
             .on_hover_text(text);
     }
-    if hovered {
+    if hovered || was_recently_copied(ui, copy_id) {
         let button =
             Rect::from_center_size(rect.right_center() - vec2(18.0, 0.0), vec2(28.0, 28.0));
-        if icon_button_in(ui, button, true, Icon::Copy, None, "Copy value").clicked {
+        if copy_icon_button_in(ui, button, true, copy_id, None, "Copy value").clicked {
             ui.ctx.copy_text(&dbm_core::sql_text::display_value(value));
+            return true;
         }
     }
+    false
 }
 
 /// A plain header cell: the name, right aligned for numeric columns.

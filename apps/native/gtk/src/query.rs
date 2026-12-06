@@ -249,19 +249,25 @@ impl QueryView {
         notices.set_margin_start(14);
         notices.set_margin_end(14);
         let handle = app.clone();
-        let grid = ResultGrid::new(move |row, column, visit| {
-            let Ok(state) = handle.state.try_borrow() else {
-                return false;
-            };
-            let value = state
-                .query_results
-                .get(&tab_id)
-                .and_then(|result| result.rows.get(row))
-                .and_then(|values| values.get(column))
-                .unwrap_or(&serde_json::Value::Null);
-            visit(value);
-            true
-        });
+        let toast_app = app.clone();
+        let grid = ResultGrid::new(
+            move |row, column, visit| {
+                let Ok(state) = handle.state.try_borrow() else {
+                    return false;
+                };
+                let value = state
+                    .query_results
+                    .get(&tab_id)
+                    .and_then(|result| result.rows.get(row))
+                    .and_then(|values| values.get(column))
+                    .unwrap_or(&serde_json::Value::Null);
+                visit(value);
+                true
+            },
+            move || {
+                toast_app.update(|state| state.show_toast("Copied value.", true));
+            },
+        );
         let grid_card = ui::vbox(0);
         grid_card.add_css_class("card");
         grid_card.set_overflow(gtk::Overflow::Hidden);
@@ -420,8 +426,17 @@ impl QueryView {
             });
         });
         let handle = app.clone();
-        self.copy
-            .connect_clicked(move |_| handle.update(|state| state.copy_result(tab_id)));
+        self.copy.connect_clicked(move |button| {
+            handle.update(|state| state.copy_result(tab_id));
+            let restore_app = handle.clone();
+            ui::flash_copied(button, true, 14, move |button| {
+                button.set_child(Some(&ui::icon_label(Some(Icon::Copy), "Copy results", 14)));
+                button.set_tooltip_text(Some(
+                    "Copy the displayed query results to the clipboard as CSV, including column headers",
+                ));
+                restore_app.queue_render();
+            });
+        });
         let handle = app.clone();
         self.save
             .connect_clicked(move |_| handle.update(|state| state.save_result(tab_id)));
@@ -1103,7 +1118,7 @@ impl QueryView {
             self.show_page("placeholder");
             return;
         };
-        if tab.embedded.is_some() {
+        if tab.embedded.is_some() || state.tables.contains_key(&tab_id) {
             self.grid.clear();
             let table = self
                 .table

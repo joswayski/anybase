@@ -14,7 +14,7 @@ use dbm_ui::a11y::{Node, Role};
 use dbm_ui::icons::{self, Icon};
 use dbm_ui::input::{Key, Modifiers};
 use dbm_ui::text_edit::{EditState, LineSpan, TextEdit, layout_lines, line_of, locate};
-use dbm_ui::widgets::{icon_button, primary_button, secondary_button};
+use dbm_ui::widgets::{copy_icon_button, icon_button, primary_button, secondary_button};
 use dbm_ui::{
     Color32, CursorIcon, Dir, Id, Layer, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, Vec2, pos2,
     theme, vec2,
@@ -22,7 +22,7 @@ use dbm_ui::{
 use uuid::Uuid;
 
 use super::grid;
-use crate::messages::{self, Message};
+use crate::messages;
 use crate::state::{Completion, RequestKind, Workbench};
 
 const GUTTER_TEXT: Color32 = Color32::from_rgb(0x5c, 0x5c, 0x62);
@@ -892,12 +892,7 @@ impl Workbench {
             );
             return;
         };
-        if self
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .is_some_and(|t| t.embedded.is_some())
-        {
+        if self.tables.contains_key(&tab_id) {
             self.table_ui(ui, rect, tab_id, profile, true);
             return;
         }
@@ -930,7 +925,14 @@ impl Workbench {
             let mut row = c.child(bar, Dir::Right);
             let was_enabled = row.is_enabled();
             row.set_enabled(enabled);
-            let copy = icon_button(&mut row, Icon::Copy, Some(&format!("Copy results ({})", theme::count(rows))), "Copy the displayed query results to the clipboard as CSV, including column headers").clicked;
+            let copy = copy_icon_button(
+                &mut row,
+                enabled,
+                Id::new(("query-copy", tab_id)),
+                Some(&format!("Copy results ({})", theme::count(rows))),
+                "Copy the displayed query results to the clipboard as CSV, including column headers",
+            )
+            .clicked;
             let saving = if self.exporting(tab_id) {
                 "Saving…"
             } else {
@@ -957,12 +959,10 @@ impl Workbench {
         if copy {
             let columns: Vec<_> = result.columns.iter().map(|c| c.name.clone()).collect();
             c.ctx.copy_text(&csv_document(&columns, &result.rows));
-            self.query_errors.insert(
-                tab_id,
-                Message::notice(
-                    format!("Copied {} result rows as CSV.", theme::count(rows)),
-                    self.now,
-                ),
+            let noun = if rows == 1 { "row" } else { "rows" };
+            self.show_toast(
+                format!("Copied {} result {noun} as CSV.", theme::count(rows)),
+                true,
             );
         }
         let grid_rect = c.available_rect().inset(14.0, 0.0, 14.0, 12.0);
@@ -982,6 +982,7 @@ impl Workbench {
             widths.clear();
             widths.resize(col_count, w);
         }
+        let mut cell_copied = false;
         {
             let mut g = c.child(grid_rect, Dir::Down);
             g.set_clip(grid_rect.shrink(1.0));
@@ -996,11 +997,25 @@ impl Workbench {
                 |ui, column, r| grid::static_header(ui, r, &columns[column].name, numeric[column]),
                 |_, _, _, _| {},
                 |ui, row, column, r| {
-                    if let Some(value) = rows[row].get(column) {
-                        grid::value_cell(ui, r, value, None, false, numeric[column], true);
+                    if let Some(value) = rows[row].get(column)
+                        && grid::value_cell(
+                            ui,
+                            r,
+                            Id::new(("result-cell-copy", tab_id, row, column)),
+                            value,
+                            None,
+                            false,
+                            numeric[column],
+                            true,
+                        )
+                    {
+                        cell_copied = true;
                     }
                 },
             );
+        }
+        if cell_copied {
+            self.show_toast("Copied value.", true);
         }
         c.painter()
             .rect_stroke(grid_rect, 10.0, Stroke::new(1.0, theme::BORDER));

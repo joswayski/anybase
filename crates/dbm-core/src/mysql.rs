@@ -4,10 +4,11 @@ use std::time::{Duration, Instant};
 use crate::error::{AppError, AppResult};
 use crate::export::RowSink;
 use crate::models::{
-    COUNTED_ROWS_LIMIT, ConnectionProfile, DatabaseEngine, DatabaseRef, FilterCondition,
-    FilterOperator, MutationBatch, MutationResult, OrderSpec, QueryColumn, QueryResponse,
-    RowMutation, SchemaNode, TableColumn, TableMetadata, TablePage, TablePageRequest, TlsMode,
-    escape_like, is_mutating_sql, json_integer, json_unsigned, page_total,
+    COUNTED_ROWS_LIMIT, ConnectionProfile, DatabaseEngine, DatabaseRef, EditableQueryResult,
+    FilterCondition, FilterOperator, MutationBatch, MutationResult, OrderSpec, QueryColumn,
+    QueryResponse, RowMutation, SchemaNode, TableColumn, TableMetadata, TablePage,
+    TablePageRequest, TlsMode, build_editable_query_result, escape_like, is_editable_query_sql,
+    is_mutating_sql, json_integer, json_unsigned, page_total,
 };
 use mysql_async::consts::ColumnType;
 use mysql_async::prelude::Queryable;
@@ -354,6 +355,14 @@ impl MysqlSession {
                     .take(max_rows)
                     .map(json_row)
                     .collect::<Vec<_>>();
+                drop(workbench);
+                let editable = if !self.profile.read_only
+                    && is_editable_query_sql(DatabaseEngine::Mysql, sql)
+                {
+                    self.resolve_editable_query(&column_meta, &rows).await
+                } else {
+                    None
+                };
                 Ok(QueryResponse {
                     columns,
                     row_count: rows.len(),
@@ -362,6 +371,7 @@ impl MysqlSession {
                     duration_ms,
                     truncated,
                     notices: Vec::new(),
+                    editable,
                 })
             }
             StatementOutcome::Affected(affected_rows) => Ok(QueryResponse {
@@ -372,8 +382,48 @@ impl MysqlSession {
                 duration_ms,
                 truncated: false,
                 notices: Vec::new(),
+                editable: None,
             }),
         }
+    }
+
+    async fn resolve_editable_query(
+        &self,
+        column_meta: &[mysql_async::Column],
+        rows: &[Vec<JsonValue>],
+    ) -> Option<EditableQueryResult> {
+        let mut target: Option<(String, String)> = None;
+        for col in column_meta {
+            let schema = col.schema_str();
+            let table = col.org_table_str();
+            if schema.is_empty() || table.is_empty() {
+                continue;
+            }
+            match &target {
+                None => target = Some((schema.into_owned(), table.into_owned())),
+                Some((s, t)) if s == schema.as_ref() && t == table.as_ref() => {}
+                Some(_) => return None,
+            }
+        }
+        let (schema, table) = target?;
+        let metadata = self.table_metadata(&schema, &table).await.ok()?;
+        let mapping = column_meta
+            .iter()
+            .map(|col| {
+                let org_name = col.org_name_str();
+                if col.schema_str().as_ref() != schema
+                    || col.org_table_str().as_ref() != table
+                    || org_name.is_empty()
+                {
+                    return None;
+                }
+                metadata
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(org_name.as_ref()))
+            })
+            .collect();
+        build_editable_query_result(metadata, mapping, rows)
     }
 
     pub async fn apply_mutations(&self, batch: &MutationBatch) -> AppResult<MutationResult> {

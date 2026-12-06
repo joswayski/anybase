@@ -20,6 +20,44 @@ final class GButton: NSButton {
     var tint: NSColor? { didSet { if tint != oldValue { needsDisplay = true } } }
     private var hovering = false
     private var tracking: NSTrackingArea?
+    private var copiedTimer: Timer?
+    private var savedCopyState: (title: String, icon: Icon?, tint: NSColor?, toolTip: String?)?
+
+    var isFlashingCopied: Bool { copiedTimer != nil }
+
+    /// Updates the button's normal title without clobbering an active "Copied" flash.
+    func setCopyTitle(_ next: String) {
+        if savedCopyState != nil {
+            savedCopyState?.title = next
+        } else if title != next {
+            title = next
+        }
+    }
+
+    /// Briefly flips this button to a green checkmark (and "Copied" when
+    /// labeled) for 1.5 seconds, then restores its previous appearance.
+    func flashCopied(onDone: (() -> Void)? = nil) {
+        if savedCopyState == nil {
+            savedCopyState = (title, icon, tint, toolTip)
+        }
+        copiedTimer?.invalidate()
+        icon = .check
+        tint = Graphite.success
+        if !title.isEmpty { title = "Copied" }
+        toolTip = "Copied"
+        copiedTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.copiedTimer = nil
+            if let saved = self.savedCopyState {
+                self.savedCopyState = nil
+                self.title = saved.title
+                self.icon = saved.icon
+                self.tint = saved.tint
+                self.toolTip = saved.toolTip
+            }
+            onDone?()
+        }
+    }
 
     init(_ title: String = "", icon: Icon? = nil, style: Style = .secondary, shortcut: String? = nil,
          tooltip: String? = nil, handler: (() -> Void)? = nil) {
