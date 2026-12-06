@@ -255,8 +255,8 @@ image.
 
 ## Release highlights
 
-`scripts/release-highlights.mjs` asks Gemini for up to five short,
-user-facing highlights, using Caper's and Captures' editorial prompt and Gemini
+`scripts/release-highlights.mjs` asks Claude (Gemini when no Anthropic key is
+set) for up to five short, user-facing highlights, using Caper's and Captures' editorial prompt and Gemini
 request configuration. It reads the first-parent commits since the previous
 release tag, keeping only desktop app sources (`apps/native/macos`,
 `apps/native/bridge`, `apps/native/win32`, `apps/native/gtk`,
@@ -287,6 +287,19 @@ with nothing user-facing has an empty list. Missing credentials, provider
 errors, or rejected output leave this release out and keep the commit-based
 notes; they never fail the release.
 
+Set the repository Actions secret `ANTHROPIC_API_KEY` (it prompts privately), an
+Anthropic Console API key, to write the highlights with `claude-opus-5-5` at
+`medium` effort:
+
+```sh
+gh secret set ANTHROPIC_API_KEY --repo joswayski/anybase
+```
+
+Optional repository variables `DBM_RELEASE_NOTES_CLAUDE_MODEL` and
+`DBM_RELEASE_NOTES_CLAUDE_EFFORT` (`low`, `medium`, `high`, `xhigh` or `max`)
+override them. When Claude fails, such as when its credits run out, or its
+answer fails validation, Gemini gets the same prompt.
+
 Set the repository Actions secret `GEMINI_API_KEY` (it prompts privately), a
 Gemini API key from Google AI Studio whose project uses the paid tier:
 
@@ -300,14 +313,14 @@ override `gemini-4-hydrogen` and `medium`.
 
 The optional repository secret `OPENROUTER_API_KEY`
 (`gh secret set OPENROUTER_API_KEY --repo joswayski/dbm`) adds a fallback: when
-Gemini fails, such as when its credits run out, or its answer fails validation,
+Claude and Gemini fail, such as when its credits run out, or its answer fails validation,
 the same prompt goes to free OpenRouter models (`particle-ai/particle-1:free`,
 `nvidia/nemotron-3.5-super-vl:free`, `baidu/ernie-5.5-flash-preview:free`,
 `openrouter/free`) in order with the same schema and checks. The variable
 `DBM_RELEASE_NOTES_FALLBACK_MODEL` overrides that list with one or a
 comma-separated list of OpenRouter model IDs whose providers support structured
-outputs. Generation sends filtered source diffs and commit messages to Google
-(or OpenRouter on fallback), never connection profiles, history, or data, and
+outputs. Generation sends filtered source diffs and commit messages to Anthropic
+(Google or OpenRouter on fallback), never connection profiles, history, or data, and
 the apps make no request for it.
 
 Development builds never check for updates. Debug builds can test the updater
