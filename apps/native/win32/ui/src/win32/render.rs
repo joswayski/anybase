@@ -99,19 +99,17 @@ impl Text {
             let loader = dwrite.CreateInMemoryFontFileLoader()?;
             dwrite.RegisterFontFileLoader(&loader)?;
             let fonts = (|| -> Result<IDWriteFontCollection1> {
-                unsafe {
-                    let builder = dwrite.CreateFontSetBuilder()?;
-                    for data in RED_HAT_MONO {
-                        let file = loader.CreateInMemoryFontFileReference(
-                            &dwrite,
-                            data.as_ptr().cast(),
-                            data.len() as u32,
-                            None,
-                        )?;
-                        builder.AddFontFile(&file)?;
-                    }
-                    dwrite.CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)
+                let builder = dwrite.CreateFontSetBuilder()?;
+                for data in RED_HAT_MONO {
+                    let file = loader.CreateInMemoryFontFileReference(
+                        &dwrite,
+                        data.as_ptr().cast(),
+                        data.len() as u32,
+                        None,
+                    )?;
+                    builder.AddFontFile(&file)?;
                 }
+                dwrite.CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)
             })();
             let fonts = match fonts {
                 Ok(fonts) => fonts,
