@@ -865,7 +865,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
               !state.pending.isEmpty, !saving.contains(tab.id) else { return }
         let batch: [String: Any] = [
             "profileId": tab.profileID, "database": database, "schema": target.schema, "table": target.table,
-            "mutations": state.pending.keys.sorted().compactMap { key in
+            "mutations": state.pending.keys.sorted().compactMap { key -> [String: Any]? in
                 guard let pending = state.pending[key] else { return nil }
                 return state.queryEdit?.mutationJSON(pending: pending) ?? pending.json
             },
