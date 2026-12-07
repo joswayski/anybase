@@ -438,7 +438,7 @@ fn query_result_toolbar(
             "Copy results ({})",
             theme::count(copyable.len() as u64)
         )),
-        "Copy the displayed query results to the clipboard as CSV, including column headers",
+        "Copy results as CSV with headers",
     )
     .clicked
     {
@@ -539,7 +539,7 @@ fn toolbar(
         has_page && !cx.exporting,
         Icon::Download,
         Some(&export_label),
-        "Prompts for a location and exports every filtered row",
+        "Export every row that matches the filters",
     )
     .clicked
     {
@@ -562,7 +562,7 @@ fn toolbar(
             "Copy visible ({})",
             theme::count(copyable_count as u64)
         )),
-        "Copies only the current preview page",
+        "Copy this page as CSV",
     )
     .clicked
     {

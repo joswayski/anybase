@@ -176,13 +176,13 @@ impl TableView {
             "toolbar-button",
             Some(Icon::Copy),
             "Copy visible",
-            "Copies only the current preview page",
+            "Copy this page as CSV",
         );
         let export = ui::button(
             "toolbar-button",
             Some(Icon::Download),
             "Export all",
-            "Prompts for a location and exports every filtered row",
+            "Export every row that matches the filters",
         );
         let selected_label = gtk::Label::new(None);
         let selected_content = ui::hbox(5);
@@ -574,9 +574,9 @@ impl TableView {
             });
             let restore_app = handle.clone();
             let tooltip = if is_query {
-                "Copy the displayed query results to the clipboard as CSV, including column headers"
+                "Copy results as CSV with headers"
             } else {
-                "Copies only the current preview page"
+                "Copy this page as CSV"
             };
             ui::flash_copied(button, true, 14, move |button| {
                 button.set_child(Some(&ui::icon_label(Some(Icon::Copy), "Copy", 14)));
@@ -1140,7 +1140,7 @@ impl TableView {
         self.export.set_tooltip_text(Some(if is_query_result {
             "Save the displayed query results to a CSV file"
         } else {
-            "Prompts for a location and exports every filtered row"
+            "Export every row that matches the filters"
         }));
         self.export.set_sensitive(has_page && !exporting);
         self.selected_menu.set_visible(!table.selected.is_empty());

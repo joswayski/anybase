@@ -218,7 +218,7 @@ fn demo_sessions_answer_from_the_fixture_and_refuse_writes() {
         reply["error"]
             .as_str()
             .unwrap()
-            .contains("saving is disabled")
+            .contains("Saving is off in the demo")
     );
     unsafe { dbm_bridge_session_free(session) };
 }

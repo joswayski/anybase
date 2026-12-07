@@ -37,7 +37,7 @@ class BridgeClient(private val context: Context, private val io: CoroutineDispat
         handle = if (demo) {
             check(BuildConfig.ALLOW_DEMO) { "Demo mode is debug-only" }; NativeBridge.createDemo()
         } else NativeBridge.create(File(context.filesDir, "dbm-mobile.sqlite3").absolutePath.encodeToByteArray())
-        check(handle != 0L) { "Unable to create bridge session" }
+        check(handle != 0L) { "Anybase couldn't start. Reopen it to try again." }
     }
 
     @OptIn(ExperimentalSerializationApi::class)
@@ -45,9 +45,9 @@ class BridgeClient(private val context: Context, private val io: CoroutineDispat
         val current = handle
         check(current != 0L) { "Session is closed" }
         val reply = NativeBridge.call(current, request.toString().encodeToByteArray())
-            ?: error("Bridge returned no response")
+            ?: error("The request stopped unexpectedly.")
         val envelope = json.decodeFromStream(BridgeEnvelope.serializer(valueSerializer), ByteArrayInputStream(reply))
-        if (!envelope.ok) error(envelope.error ?: "Bridge call failed")
+        if (!envelope.ok) error(envelope.error ?: "The request failed unexpectedly.")
         return envelope.value
     }
 
@@ -56,7 +56,7 @@ class BridgeClient(private val context: Context, private val io: CoroutineDispat
     }
 
     @PublishedApi internal suspend fun <T> callAndDecode(request: JsonObject, valueSerializer: KSerializer<T>): T = withContext(io) {
-        callSync(request, valueSerializer) ?: error("Bridge returned no value")
+        callSync(request, valueSerializer) ?: error("The request failed unexpectedly.")
     }
 
     internal suspend inline fun <reified T> decode(request: JsonObject): T = callAndDecode(request, serializer<T>())

@@ -510,7 +510,7 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
     private let resultGrid = ResultGrid()
     private let resultCard = PanelView(fill: Graphite.bg)
     private lazy var copyButton = GButton("Copy results", icon: .copy, style: .toolbar,
-        tooltip: "Copy the displayed query results to the clipboard as CSV, including column headers") { [weak self] in self?.copyVisible() }
+        tooltip: "Copy results as CSV with headers") { [weak self] in self?.copyVisible() }
     private lazy var exportButton = GButton("Save CSV", icon: .download, style: .toolbar,
         tooltip: "Save the displayed query results to a CSV file") { [weak self] in
         guard let self else { return }
@@ -598,8 +598,8 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
 
         if engine == .redis { historyEmpty.stringValue = "Run a command to start history." }
         hint.stringValue = engine == .redis
-            ? "The outlined command or selection will run · Command+Enter · Preview limit: 10,000 rows"
-            : "The outlined statement or selected SQL will run · Command+Enter · Preview limit: 10,000 rows"
+            ? "Command+Enter runs the outlined command or selection. Results show up to 10,000 rows."
+            : "Command+Enter runs the outlined statement or selection. Results show up to 10,000 rows."
         let editorCard = PanelView(fill: Graphite.bg)
         editorCard.radius = 10
         editorCard.outline = Graphite.border
@@ -769,7 +769,7 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
         refreshButton.title = running == "refresh" ? "Refreshing…" : "Refresh"
         refreshButton.isEnabled = running == nil && !exporting && tab.lastExecuted != nil && !(embeddedPane?.tab.dirty ?? false)
         refreshButton.toolTip = tab.lastExecuted != nil
-            ? "Re-run the last executed statement for fresh results" : "Run a statement first to enable refresh"
+            ? "Run the last statement again" : "Run a statement first to enable refresh"
         copyButton.isEnabled = running == nil && !exporting
         exportButton.isEnabled = running == nil && !exporting
         exportButton.title = exporting ? "Saving…" : "Save CSV"

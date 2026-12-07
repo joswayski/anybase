@@ -59,7 +59,6 @@
   --accent-strong: #3b78c7;
   --accent-text: #7db6ff;
   --accent-soft: rgba(76, 154, 255, 0.14);
-  --modified: #f0b14c;
 }
 
 @theme {
@@ -82,13 +81,11 @@
   --color-accent-strong: var(--accent-strong);
   --color-accent-text: var(--accent-text);
   --color-accent-soft: var(--accent-soft);
-  --color-modified: var(--modified);
 }
 
 @layer base {
   body {
     @apply m-0 min-h-dvh bg-canvas font-sans text-ink antialiased;
-    background-image: radial-gradient(ellipse 80% 40% at 50% -14%, rgba(76, 154, 255, 0.08), transparent 60%);
   }
 
   ::selection {
@@ -145,7 +142,7 @@
   }
 
   .section-label {
-    @apply font-mono text-[0.6875rem] font-normal tracking-[0.12em] text-accent-text uppercase;
+    @apply text-sm font-semibold text-ink-strong;
   }
 
   .download-button {

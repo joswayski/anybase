@@ -426,7 +426,7 @@ impl Workbench {
                     Some(Icon::Refresh),
                     label,
                     11.5,
-                    "Reload the schema tree",
+                    "Refresh the schema",
                 )
                 .clicked;
             });

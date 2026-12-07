@@ -389,7 +389,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         guard profileIsClean(profile.id) else { return }
         let alert = NSAlert()
         alert.messageText = "Delete connection “\(profile.name)”?"
-        alert.informativeText = "Saved password and query history for this profile will be removed."
+        alert.informativeText = "Its saved password and query history will be removed."
         alert.addButton(withTitle: "Delete")
         alert.addButton(withTitle: "Cancel")
         alert.alertStyle = .warning
@@ -1198,7 +1198,7 @@ final class SnapshotDriver {
             ("10-messages", { [app] in
                 app.openTable(postgres, schema: "public", table: "orders")
                 app.activeTab?.tableState?.message = .exported(URL(fileURLWithPath: "/tmp/public.orders.csv"), rows: 500)
-                app.showError("Demo fixture: saving is disabled.")
+                app.showError("Saving is off in the demo.")
                 app.refresh()
             }),
             ("11-query-error", { [app] in

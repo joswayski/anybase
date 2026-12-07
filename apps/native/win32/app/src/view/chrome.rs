@@ -38,12 +38,11 @@ impl Workbench {
             self.update_control(&mut row);
         }
         if self.demo {
-            let text = "Demo fixture · not a live connection";
+            let text = "Demo";
             let w = row.ctx.fonts.width(text, theme::ui(11.0)) + 12.0;
             let r = row.allocate(vec2(w, 20.0));
-            widgets::chip_in(&mut row, r, text, theme::MODIFIED).on_hover_text(
-                "Isolated deterministic data; profiles and edits are not persisted.",
-            );
+            widgets::chip_in(&mut row, r, text, theme::MODIFIED)
+                .on_hover_text("Sample data. Connections and edits aren't saved.");
         }
         if let Some(label) = self.activity() {
             widgets::spinner(&mut row, 14.0);

@@ -19,12 +19,12 @@ final class Bridge {
 
     private func initialize() throws -> OpaquePointer {
         if stopped {
-            throw BridgeFailure(message: "Database bridge is closed. Reopen Anybase.")
+            throw BridgeFailure(message: "Anybase needs to be reopened.")
         }
         if let session { return session }
         if demo {
             guard let created = dbm_bridge_demo_session_create() else {
-                throw BridgeFailure(message: "The demo fixture could not start.")
+                throw BridgeFailure(message: "The demo couldn't start.")
             }
             session = created
             return created
@@ -32,7 +32,7 @@ final class Bridge {
         var errorPointer: UnsafeMutablePointer<CChar>?
         guard let created = dbm_bridge_session_create(&errorPointer) else {
             let message = errorPointer.map { String(cString: $0) }
-                ?? "The database bridge could not be initialized."
+                ?? "Anybase couldn't start. Reopen it to try again."
             dbm_bridge_response_free(errorPointer)
             throw BridgeFailure(message: message)
         }
@@ -57,7 +57,7 @@ final class Bridge {
             do {
                 let data = try JSONSerialization.data(withJSONObject: request)
                 guard data.count <= 1_048_576 else {
-                    throw BridgeFailure(message: "Request exceeds the native bridge's 1 MiB limit.")
+                    throw BridgeFailure(message: "This request is too large. The limit is 1 MiB.")
                 }
                 let activeSession = try initialize()
                 let pointer = data.withUnsafeBytes { bytes in
@@ -86,13 +86,13 @@ final class Bridge {
 
     private static func decode(_ pointer: UnsafeMutablePointer<CChar>?) throws -> Result<Any, Error> {
         guard let pointer else {
-            throw BridgeFailure(message: "The database bridge returned no response. A submitted write may have completed; check before retrying.")
+            throw BridgeFailure(message: "The request stopped unexpectedly. A submitted write may have completed; check before retrying.")
         }
         defer { dbm_bridge_response_free(pointer) }
         let data = Data(bytesNoCopy: pointer, count: strlen(pointer), deallocator: .none)
         guard let reply = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) as? [String: Any],
               let ok = reply["ok"] as? Bool else {
-            throw BridgeFailure(message: "Invalid database bridge response.")
+            throw BridgeFailure(message: "The request failed unexpectedly.")
         }
         if ok { return .success(reply["value"] ?? NSNull()) }
         return .failure(BridgeFailure(message: reply["error"] as? String ?? "Database operation failed."))

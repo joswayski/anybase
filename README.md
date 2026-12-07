@@ -26,9 +26,7 @@ available for [early-access testing](#mobile-status).
 
 ## Features
 
-- Released desktop apps are native: AppKit on macOS, Win32 (Direct2D) on
-  Windows, and GTK 4 on Linux, with bundled Red Hat Mono typography for UI, SQL,
-  and data.
+- Native desktop apps: AppKit on macOS, Win32 on Windows, and GTK 4 on Linux.
 - Browse databases, schemas, tables, and Redis keys, with filters, sorting, and
   CSV export.
 - Edit rows safely: changes are staged, previewed, and saved together.
@@ -39,8 +37,7 @@ available for [early-access testing](#mobile-status).
 - Remembered database selections and per-connection **Open on startup** settings.
 - Your connections, history, and data stay on your machine: no telemetry,
   accounts, or sync.
-- Updates show what's new. Release highlights are written when a release is
-  built, from source changes only; the app never sends anything to write them.
+- Updates install in the app and show what changed.
 
 See [docs/features.md](docs/features.md) for the full feature list and what is
 planned.

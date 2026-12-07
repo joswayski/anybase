@@ -521,7 +521,7 @@ impl Workbench {
         self.pending_requests.insert(id, meta);
         if self.worker.tx.send(Work { id, command }).is_err() {
             self.pending_requests.remove(&id);
-            self.show_error("Database worker stopped.");
+            self.show_error("Anybase stopped responding. Reopen it to continue.");
         }
     }
 

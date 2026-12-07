@@ -45,7 +45,7 @@ final class Bridge: @unchecked Sendable {
                 } catch { return finish(.failure(error), completion) }
             }
             guard session != nil else {
-                let message = error.map { String(cString: $0) } ?? "The local database session could not start."
+                let message = error.map { String(cString: $0) } ?? "Anybase couldn't start. Reopen it to try again."
                 dbm_bridge_response_free(error)
                 return finish(.failure(BridgeError.message(message)), completion)
             }
@@ -87,11 +87,11 @@ final class Bridge: @unchecked Sendable {
     }
 
     private static func decode(_ pointer: UnsafeMutablePointer<CChar>?) throws -> Any {
-        guard let pointer else { throw BridgeError.message("The database core returned no response.") }
+        guard let pointer else { throw BridgeError.message("The request stopped unexpectedly.") }
         defer { dbm_bridge_response_free(pointer) }
         let response = Data(bytesNoCopy: pointer, count: strlen(pointer), deallocator: .none)
         guard let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else {
-            throw BridgeError.message("The database core returned an invalid response.")
+            throw BridgeError.message("The request failed unexpectedly.")
         }
         if object["ok"] as? Bool == true { return object["value"] ?? NSNull() }
         throw BridgeError.message(object["error"] as? String ?? "Database request failed.")

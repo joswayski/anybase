@@ -540,7 +540,7 @@ final class TopBar: PanelView {
     private let target = label("", font: Graphite.mono(11), color: Graphite.faint)
     private let readOnly = Chip("Read-only", color: Graphite.muted)
     private let empty = label("No active connection", font: Graphite.ui(13), color: Graphite.muted)
-    private let demoChip = Chip("Demo fixture · not a live connection", color: Graphite.modified)
+    private let demoChip = Chip("Demo", color: Graphite.modified)
     /// `.update-control`: shown only on channel builds.
     let updateButton = GButton("", style: .secondary)
     private let updateStatus = label("", font: Graphite.ui(11), color: Graphite.muted)
@@ -552,7 +552,7 @@ final class TopBar: PanelView {
         dot.widthAnchor.constraint(equalToConstant: 8).isActive = true
         dot.heightAnchor.constraint(equalToConstant: 8).isActive = true
         demoChip.isHidden = !demo
-        demoChip.toolTip = "Isolated deterministic data; profiles and edits are not persisted."
+        demoChip.toolTip = "Sample data. Connections and edits aren't saved."
         updateButton.minHeight = 22
         updateButton.labelFont = Graphite.ui(12)
         updateButton.isHidden = true

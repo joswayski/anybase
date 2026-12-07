@@ -231,7 +231,7 @@ impl Workbench {
                 "Refresh"
             };
             let tip = if tab.last_executed.is_some() {
-                "Re-run the last executed statement for fresh results"
+                "Run the last statement again"
             } else {
                 "Run a statement first to enable refresh"
             };
@@ -351,9 +351,9 @@ impl Workbench {
                 Stroke::new(1.0, theme::HAIRLINE),
             );
             let text = if redis {
-                "The outlined command or selection will run · Ctrl+Enter · Preview limit: 10,000 rows"
+                "Ctrl+Enter runs the outlined command or selection. Results show up to 10,000 rows."
             } else {
-                "The outlined statement or selected SQL will run · Ctrl+Enter · Preview limit: 10,000 rows"
+                "Ctrl+Enter runs the outlined statement or selection. Results show up to 10,000 rows."
             };
             p.text_truncated(
                 hint.left() + 10.0,
@@ -930,7 +930,7 @@ impl Workbench {
                 enabled,
                 Id::new(("query-copy", tab_id)),
                 Some(&format!("Copy results ({})", theme::count(rows))),
-                "Copy the displayed query results to the clipboard as CSV, including column headers",
+                "Copy results as CSV with headers",
             )
             .clicked;
             let saving = if self.exporting(tab_id) {

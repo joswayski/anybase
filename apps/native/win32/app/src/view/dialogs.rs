@@ -161,7 +161,7 @@ impl Workbench {
         }
         let error = error.clone();
         let out = modal(ui, "Update failed", 440.0, |ui| {
-            dialog_title(ui, None, "The update couldn’t install");
+            dialog_title(ui, "The update couldn’t install");
             ui.label_wrapped(&error, theme::ui(12.5), theme::SECONDARY, false);
             ui.add_space(12.0);
             ui.label_wrapped(
@@ -202,8 +202,8 @@ impl Workbench {
             let name = self.profile(id).map(|p| p.name.clone()).unwrap_or_default();
             let busy = self.metas().any(|m| m.label == "Deleting connection");
             let out = modal(ui, "Delete connection", 420.0, |ui| {
-                dialog_title(ui, None, &format!("Delete connection “{name}”?"));
-                ui.label_wrapped("Saved password and query history for this profile will be removed. The database itself is not changed.", theme::ui(12.5), theme::SECONDARY, false);
+                dialog_title(ui, &format!("Delete connection “{name}”?"));
+                ui.label_wrapped("Its saved password and query history will be removed. The database itself is not changed.", theme::ui(12.5), theme::SECONDARY, false);
                 ui.add_space(14.0);
                 confirm_buttons(ui, danger_button("Delete"), "Cancel", !busy)
             });
@@ -223,7 +223,7 @@ impl Workbench {
         if let Some(confirm) = &self.confirm_query {
             let preview: String = confirm.sql.chars().take(400).collect();
             let out = modal(ui, "Run destructive query", 480.0, |ui| {
-                dialog_title(ui, None, "Run this query?");
+                dialog_title(ui, "Run this query?");
                 ui.label_wrapped(
                     "This query may change or remove many rows.",
                     theme::ui(12.5),
@@ -326,7 +326,7 @@ impl Workbench {
         if let Some(tab_id) = self.confirm_export {
             let total = self.tables.get(&tab_id).and_then(TableState::total_text);
             let out = modal(ui, "Large export", 420.0, |ui| {
-                dialog_title(ui, None, "Export a large table?");
+                dialog_title(ui, "Export a large table?");
                 ui.label_wrapped(
                     &large_export_message(total.as_deref()),
                     theme::ui(12.5),
@@ -358,7 +358,7 @@ impl Workbench {
         let mut retry = false;
         let state = &self.updates.whats_new;
         let out = modal(ui, "What’s new", 460.0, |ui| {
-            dialog_title(ui, None, "What’s new");
+            dialog_title(ui, "What’s new");
             match state {
                 WhatsNew::Loading => {
                     ui.horizontal(20.0, |ui| {
@@ -446,7 +446,6 @@ impl Workbench {
             let w = ui.available_width();
             dialog_title(
                 ui,
-                Some(&engine_label(form.engine).to_uppercase()),
                 if form.id.is_some() {
                     "Edit connection"
                 } else {
@@ -796,10 +795,10 @@ impl Workbench {
             widgets::checkbox(
                 ui,
                 &mut form.read_only,
-                "Read-only profile (blocks GUI edits and mutations)",
+                "Read-only (blocks edits and writes)",
             );
             widgets::checkbox(ui, &mut form.open_on_startup, "Open on startup")
-                .on_hover_text("Connect to this profile's saved database when Anybase launches.");
+                .on_hover_text("Reconnect to this database when Anybase opens.");
             ui.replace_enabled(was_enabled);
             if let Some((kind, message)) = &form.feedback {
                 ui.add_space(8.0);
@@ -831,10 +830,6 @@ impl Workbench {
                     },
                 );
             }
-            ui.add_space(8.0);
-            ui.frame(dbm_ui::Frame::new().fill(Color32::from_white_alpha(10)).radius(7.0).inner_margin(dbm_ui::Margin::symmetric(12.0, 10.0)), |ui| {
-                ui.label_wrapped("Passwords are stored in your operating system credential manager and are never written to Anybase's profile database.", theme::ui(11.5), theme::FAINT, false);
-            });
         });
         // Escape and a backdrop click belong to the delete confirmation while
         // it is open over this editor; they cancel it, not the editor.

@@ -17,7 +17,7 @@ use crate::models::{
 };
 use crate::sql_text::{display_value, resolve_full_table_select};
 
-pub const SAVE_REFUSED: &str = "Demo fixture: saving is disabled. Staged edits have been retained.";
+pub const SAVE_REFUSED: &str = "Saving is off in the demo. Your staged edits are still here.";
 
 pub struct DemoStore {
     profiles: Vec<ConnectionProfile>,

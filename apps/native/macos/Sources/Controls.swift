@@ -277,14 +277,6 @@ func sectionLabel(_ text: String) -> NSTextField {
     label(text, font: Graphite.ui(11, .semibold), color: Graphite.muted)
 }
 
-func eyebrow(_ text: String) -> NSTextField {
-    let field = label(text, font: Graphite.ui(10.5, .semibold), color: Graphite.faint)
-    field.attributedStringValue = NSAttributedString(string: text, attributes: [
-        .font: Graphite.ui(10.5, .semibold), .foregroundColor: Graphite.faint, .kern: 0.6,
-    ])
-    return field
-}
-
 /// Text field cell with Graphite bezel, padding, and vertically centered text.
 final class GTextFieldCell: NSTextFieldCell {
     private final class StyleOverrides {

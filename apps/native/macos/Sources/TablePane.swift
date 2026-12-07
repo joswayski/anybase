@@ -36,9 +36,9 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
     private lazy var refreshButton = GButton("Refresh", icon: .refresh, style: .toolbar,
                                              tooltip: "Reload the current page with the same filters and sort") { [weak self] in self?.refresh() }
     private lazy var copyButton = GButton("Copy visible", icon: .copy, style: .toolbar,
-                                          tooltip: "Copies only the current preview page") { [weak self] in self?.copyVisible() }
+                                          tooltip: "Copy this page as CSV") { [weak self] in self?.copyVisible() }
     private lazy var exportButton = GButton("Export all", icon: .download, style: .toolbar,
-                                            tooltip: "Prompts for a location and exports every filtered row") { [weak self] in self?.export() }
+                                            tooltip: "Export every row that matches the filters") { [weak self] in self?.export() }
     private lazy var selectionButton: GButton = {
         let button = GButton("", icon: .chevronDown, style: .toolbar, tooltip: "Actions for the selected rows") { [weak self] in self?.showSelectionMenu() }
         button.iconTrailing = true
@@ -308,10 +308,10 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         } else if exporting {
             let done = host?.exportProgress(tab) ?? 0
             exportButton.title = "Exporting \(formatCount(done))\(page?.total.map { " / \(formatCount($0))" } ?? "")…"
-            exportButton.toolTip = "Prompts for a location and exports every filtered row"
+            exportButton.toolTip = "Export every row that matches the filters"
         } else {
             exportButton.title = "Export all\(page?.total.map { " (\(formatCount($0)))" } ?? "")"
-            exportButton.toolTip = "Prompts for a location and exports every filtered row"
+            exportButton.toolTip = "Export every row that matches the filters"
         }
         exportButton.isEnabled = page != nil && !state.loading && !exporting
     }
@@ -342,8 +342,8 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         let copyPrefix = isQueryResult ? "Copy results" : "Copy visible"
         copyButton.setCopyTitle("\(copyPrefix) (\(formatCount(state.copyableRowCount)))")
         copyButton.toolTip = isQueryResult
-            ? "Copy the displayed query results to the clipboard as CSV, including column headers"
-            : "Copies only the current preview page"
+            ? "Copy results as CSV with headers"
+            : "Copy this page as CSV"
         copyButton.isEnabled = page != nil && !state.loading
         updateExportProgress()
         filtersPanel.isHidden = isQueryResult

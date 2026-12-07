@@ -285,7 +285,7 @@ impl Workspace {
             "text-button",
             Some(Icon::Refresh),
             "Refresh",
-            "Reload the schema tree",
+            "Refresh the schema",
         );
         schema_header.append(&schema_label);
         schema_header.append(&refresh);

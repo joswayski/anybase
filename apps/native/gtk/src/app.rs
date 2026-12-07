@@ -283,7 +283,7 @@ impl App {
                         }
                         Err(_) => {
                             app.update(|state| {
-                                state.result_copied(tab, Err("The CSV writer stopped.".into()))
+                                state.result_copied(tab, Err("Couldn't copy the results.".into()))
                             });
                         }
                     }
@@ -313,7 +313,7 @@ impl App {
                                 .map(|rows| Some((path, rows)))
                         })
                         .await
-                        .unwrap_or_else(|_| Err("The CSV writer stopped.".into()));
+                        .unwrap_or_else(|_| Err("The export stopped unexpectedly.".into()));
                         app.update(|state| state.result_saved(tab, written));
                     });
                 });
@@ -1103,12 +1103,10 @@ fn build_topbar() -> Topbar {
     none.set_hexpand(true);
     let spinner = gtk::Spinner::new();
     let busy = ui::label("", &["muted"]);
-    let demo = gtk::Label::new(Some("Demo fixture · not a live connection"));
+    let demo = gtk::Label::new(Some("Demo"));
     demo.add_css_class("demo-chip");
     demo.set_valign(gtk::Align::Center);
-    demo.set_tooltip_text(Some(
-        "Isolated deterministic data; profiles and edits are not persisted.",
-    ));
+    demo.set_tooltip_text(Some("Sample data. Connections and edits aren't saved."));
     let updates = ui::hbox(8);
     root.append(&identity);
     root.append(&none);

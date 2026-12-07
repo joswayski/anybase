@@ -103,7 +103,7 @@ impl QueryView {
             "secondary-button",
             Some(Icon::Refresh),
             "Refresh",
-            "Re-run the last executed statement for fresh results",
+            "Run the last statement again",
         );
         let run = ui::primary_with_shortcut(Icon::Play, "Run statement", "Ctrl+Enter");
         run.set_tooltip_text(Some(if redis {
@@ -153,9 +153,9 @@ impl QueryView {
         scroller.set_vexpand(true);
         let hint = ui::label(
             if redis {
-                "The outlined command or selection will run · Ctrl+Enter · Preview limit: 10,000 rows"
+                "Ctrl+Enter runs the outlined command or selection. Results show up to 10,000 rows."
             } else {
-                "The outlined statement or selected SQL will run · Ctrl+Enter · Preview limit: 10,000 rows"
+                "Ctrl+Enter runs the outlined statement or selection. Results show up to 10,000 rows."
             },
             &["editor-hint"],
         );
@@ -228,7 +228,7 @@ impl QueryView {
             "toolbar-button",
             Some(Icon::Copy),
             "Copy results",
-            "Copy the displayed query results to the clipboard as CSV, including column headers",
+            "Copy results as CSV with headers",
         );
         let save = ui::button(
             "toolbar-button",
@@ -431,9 +431,7 @@ impl QueryView {
             let restore_app = handle.clone();
             ui::flash_copied(button, true, 14, move |button| {
                 button.set_child(Some(&ui::icon_label(Some(Icon::Copy), "Copy results", 14)));
-                button.set_tooltip_text(Some(
-                    "Copy the displayed query results to the clipboard as CSV, including column headers",
-                ));
+                button.set_tooltip_text(Some("Copy results as CSV with headers"));
                 restore_app.queue_render();
             });
         });
@@ -1018,7 +1016,7 @@ impl QueryView {
         );
         self.refresh
             .set_tooltip_text(Some(if tab.last_executed.is_some() {
-                "Re-run the last executed statement for fresh results"
+                "Run the last statement again"
             } else {
                 "Run a statement first to enable refresh"
             }));

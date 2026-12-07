@@ -65,7 +65,7 @@ final class ConnectionsViewController: UIViewController {
         list.arrangedSubviews.forEach { $0.removeFromSuperview() }
         if model.profiles.isEmpty {
             let empty = vstack([symbol("externaldrive"), label("No connections"),
-                                label("Add a read-only TLS connection to begin.", size: 11, color: Graphite.faint)], spacing: 8, alignment: .center)
+                                label("Add a connection to get started.", size: 11, color: Graphite.faint)], spacing: 8, alignment: .center)
             list.addArrangedSubview(empty.padded(.init(top: 70, left: 0, bottom: 0, right: 0)))
         }
         for profile in model.profiles { list.addArrangedSubview(row(profile)) }
@@ -119,7 +119,6 @@ final class ProfileFormViewController: UIViewController, UITextFieldDelegate {
     let model: AppModel
     private var draft: ProfileDraft
     private var renderer: ModelRenderer?
-    private let engineTitle = label(size: 10, bold: true, color: Graphite.muted)
     private let engine = UISegmentedControl(items: Engine.allCases.map(\.title))
     private let name = GraphiteTextField(placeholder: "Connection name", identifier: "name")
     private let colorField = GraphiteTextField(placeholder: "#RRGGBB", size: 11)
@@ -153,7 +152,7 @@ final class ProfileFormViewController: UIViewController, UITextFieldDelegate {
         let cancel = button(nil, image: "xmark", size: 15) { [weak self] in self?.close() }
         cancel.accessibilityLabel = "Cancel"; cancel.size(44, 44)
         let title = label(draft.id == nil ? "New connection" : "Edit connection", size: 17, bold: true)
-        let header = hstack([vstack([engineTitle, title], spacing: 2, alignment: .leading), spacer(), cancel])
+        let header = hstack([title, spacer(), cancel])
             .padded(.init(top: 0, left: 16, bottom: 0, right: 16))
         header.backgroundColor = Graphite.chrome; header.size(nil, 60); header.bottomBorder()
 
@@ -195,16 +194,13 @@ final class ProfileFormViewController: UIViewController, UITextFieldDelegate {
         hostRow.arrangedSubviews[1].size(105, nil)
         let userRow = hstack([field(usernameLabel, username), field(databaseLabel, database)], spacing: 10, alignment: .top)
         userRow.distribution = .fillEqually
-        let notice = hstack([symbol("lock.shield"), vstack([label("Read only · TLS required · System CA", size: 11),
-            label("Password is cleared on disconnect, background, and dismissal.", size: 11, color: Graphite.faint)], spacing: 2)], spacing: 8)
-        (notice.arrangedSubviews[1] as? UIStackView)?.arrangedSubviews.forEach { ($0 as? UILabel)?.numberOfLines = 0 }
-        let noticeBox = notice.padded(.init(top: 12, left: 12, bottom: 12, right: 12))
-        noticeBox.backgroundColor = Graphite.control; noticeBox.layer.cornerRadius = 6
+        let notice = label("Connections are read-only and need TLS with a certificate your phone trusts.", size: 11, color: Graphite.faint)
+        notice.numberOfLines = 0
         status.accessibilityIdentifier = "form-status"; status.numberOfLines = 0; status.isHidden = true
 
         let form = vstack([field("Connection URL · paste to fill the fields", urlRow), field("Database engine", engine), field("Name", name),
                            field("Connection color", vstack([swatchScroll, colorField], spacing: 5)),
-                           hostRow, userRow, field("Password · session only", password), noticeBox, status], spacing: 13)
+                           hostRow, userRow, field("Password", password), notice, status], spacing: 13)
         scroll.alwaysBounceVertical = true; scroll.keyboardDismissMode = .interactive
         scroll.addSubview(form); form.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -305,7 +301,6 @@ final class ProfileFormViewController: UIViewController, UITextFieldDelegate {
     /// Copies the draft into the controls (after an engine or color change).
     private func fill() {
         engine.selectedSegmentIndex = Engine.allCases.firstIndex(of: draft.engine) ?? 0
-        engineTitle.text = draft.engine.title.uppercased()
         usernameLabel.text = draft.engine == .redis ? "Username (optional)" : "Username"
         databaseLabel.text = draft.engine == .redis ? "Database number" : "Database"
         name.text = draft.name; colorField.text = draft.color; host.text = draft.host; port.text = String(draft.port)

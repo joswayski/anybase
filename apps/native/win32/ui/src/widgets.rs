@@ -999,11 +999,8 @@ pub fn modal_with_footer<R>(
     }
 }
 
-/// The dialog's eyebrow and title.
-pub fn dialog_title(ui: &mut Ui, eyebrow: Option<&str>, title: &str) {
-    if let Some(e) = eyebrow {
-        ui.label(e, theme::bold(10.5), FAINT);
-    }
+/// The dialog's title.
+pub fn dialog_title(ui: &mut Ui, title: &str) {
     ui.label_wrapped(title, theme::bold(17.0), TEXT_STRONG, false);
     ui.add_space(10.0);
 }

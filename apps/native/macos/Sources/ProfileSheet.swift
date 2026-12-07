@@ -85,7 +85,6 @@ final class ProfileSheet: NSWindowController {
     private let onLoadURL: ([String: Any], @escaping (Result<Any, Error>) -> Void) -> Void
     private let onDelete: (() -> Void)?
 
-    private let eyebrowLabel = eyebrow("")
     private let engineSegment = EngineSegment()
     private let urlField = GTextField("", mono: true)
     private let importURLField = GTextField("", placeholder: "Paste a connection URL", mono: true)
@@ -100,7 +99,7 @@ final class ProfileSheet: NSWindowController {
     private lazy var passwordButton = GButton("Show", style: .secondary) { [weak self] in self?.togglePassword() }
     private let tlsPopup = GPopUp(items: ["Preferred", "Required", "Disabled"])
     private let caField = GTextField("", placeholder: "/path/to/root-ca.pem")
-    private let readOnlyBox = NSButton(checkboxWithTitle: "Read-only profile (blocks GUI edits and mutations)", target: nil, action: nil)
+    private let readOnlyBox = NSButton(checkboxWithTitle: "Read-only (blocks edits and writes)", target: nil, action: nil)
     private let openOnStartupBox = NSButton(checkboxWithTitle: "Open on startup", target: nil, action: nil)
     private let usernameLabel = label("", font: Graphite.ui(12), color: Graphite.muted)
     private let databaseLabel = label("", font: Graphite.ui(12), color: Graphite.muted)
@@ -163,7 +162,7 @@ final class ProfileSheet: NSWindowController {
         guard let content = window?.contentView else { return }
         let title = label(original == nil ? "New connection" : "Edit connection", font: Graphite.ui(17, .semibold), color: Graphite.textStrong)
         let close = GButton("", icon: .close, style: .icon, tooltip: "Close") { [weak self] in self?.dismiss() }
-        let header = hstack([vstack([eyebrowLabel, title], spacing: 3), spacer(), close])
+        let header = hstack([title, spacer(), close])
         header.alignment = .top
 
         engineSegment.onSelect = { [weak self] engine in self?.setEngine(engine) }
@@ -239,7 +238,7 @@ final class ProfileSheet: NSWindowController {
 
         readOnlyBox.attributedTitle = NSAttributedString(string: readOnlyBox.title, attributes: [.font: Graphite.ui(12.5), .foregroundColor: Graphite.text])
         openOnStartupBox.attributedTitle = NSAttributedString(string: openOnStartupBox.title, attributes: [.font: Graphite.ui(12.5), .foregroundColor: Graphite.text])
-        openOnStartupBox.toolTip = "Connect to this profile's saved database when Anybase launches."
+        openOnStartupBox.toolTip = "Reconnect to this database when Anybase opens."
         feedback.maximumNumberOfLines = 6
         feedback.lineBreakMode = .byWordWrapping
         feedback.preferredMaxLayoutWidth = 494
@@ -247,11 +246,6 @@ final class ProfileSheet: NSWindowController {
         feedbackBox.radius = 7
         feedbackBox.pin(feedback, insets: NSEdgeInsets(top: 9, left: 12, bottom: 9, right: 12))
         feedbackBox.isHidden = true
-        let note = label("Passwords are stored in your operating system credential manager and are never written to Anybase's profile database.",
-                         font: Graphite.ui(11.5), color: Graphite.faint)
-        note.maximumNumberOfLines = 2
-        note.lineBreakMode = .byWordWrapping
-        note.preferredMaxLayoutWidth = 520
 
         var actions: [NSView] = []
         if onDelete != nil {
@@ -270,7 +264,7 @@ final class ProfileSheet: NSWindowController {
             pair(labeledField(usernameLabel, usernameField), labeledField(databaseLabel, databaseField)),
             pair(field("Password", passwordRow), field("TLS", tlsPopup)),
             field("CA certificate path (optional)", caField),
-            readOnlyBox, openOnStartupBox, feedbackBox, note, hstack(actions, spacing: 8),
+            readOnlyBox, openOnStartupBox, feedbackBox, hstack(actions, spacing: 8),
         ], spacing: 12)
         form.setCustomSpacing(16, after: header)
         for view in form.arrangedSubviews where !(view === readOnlyBox) && !(view === openOnStartupBox) {
@@ -283,7 +277,6 @@ final class ProfileSheet: NSWindowController {
     }
 
     private func fill() {
-        eyebrowLabel.stringValue = engine.label.uppercased()
         engineSegment.selectedEngine = engine
         urlField.placeholderAttributedString = NSAttributedString(string: engine.urlPlaceholder, attributes: [.font: Graphite.ui(12.5), .foregroundColor: Graphite.faint])
         nameField.stringValue = original?.name ?? engine.presetName
@@ -309,7 +302,6 @@ final class ProfileSheet: NSWindowController {
         databaseLabel.stringValue = redis ? "Database index" : "Database"
         usernameField.setPlaceholder(redis ? "default" : "")
         databaseField.setPlaceholder(redis ? "0" : "")
-        eyebrowLabel.stringValue = engine.label.uppercased()
         urlField.placeholderAttributedString = NSAttributedString(string: engine.urlPlaceholder, attributes: [.font: Graphite.ui(12.5), .foregroundColor: Graphite.faint])
     }
 

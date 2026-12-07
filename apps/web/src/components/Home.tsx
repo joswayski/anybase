@@ -29,7 +29,6 @@ import {
   HashIcon,
   LinuxIcon,
   MailIcon,
-  WarningIcon,
   WindowsIcon,
   XIcon,
 } from "./icons";
@@ -96,7 +95,7 @@ export function Home({ latestChanges, builtAt }: HomeProps) {
         <ul className="mt-6 space-y-3">
           {FEATURES.map((feature) => (
             <li key={feature} className="flex gap-3 text-sm leading-relaxed text-ink-secondary">
-              <span aria-hidden="true" className="mt-[0.55rem] h-1 w-1 shrink-0 rounded-full bg-accent" />
+              <span aria-hidden="true" className="mt-[0.55rem] h-1 w-1 shrink-0 rounded-full bg-ink-faint" />
               {feature}
             </li>
           ))}
@@ -249,15 +248,9 @@ function DownloadAction({ platform, mobile }: { platform: DownloadId | null | un
   if (!download) {
     return (
       <>
-        <div role="note" className="border-l-[3px] border-modified py-1 pl-4">
-          <p className="flex items-center gap-2 text-sm font-semibold text-modified">
-            <WarningIcon className="h-4 w-4 shrink-0" />
-            Desktop app
-          </p>
-          <p className="mt-2 text-sm leading-relaxed text-ink-secondary">
-            {PRODUCT_NAME} runs on macOS, Windows, and Linux. Open this page on your computer to download it.
-          </p>
-        </div>
+        <p className="text-sm leading-relaxed text-ink-secondary">
+          {PRODUCT_NAME} runs on macOS, Windows, and Linux. Open this page on your computer to download it.
+        </p>
         <div className="mt-6">
           <SourceButton />
         </div>

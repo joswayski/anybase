@@ -312,11 +312,8 @@ pub fn build(app: &App, state: &State) -> Option<gtk::Widget> {
     Some(backdrop.upcast())
 }
 
-fn title(text: &str, eyebrow: Option<&str>) -> gtk::Box {
+fn title(text: &str) -> gtk::Box {
     let column = ui::vbox(2);
-    if let Some(eyebrow) = eyebrow {
-        column.append(&ui::label(eyebrow, &["eyebrow"]));
-    }
     let label = ui::label(text, &["bold", "size-17", "strong"]);
     label.set_wrap(true);
     column.append(&label);
@@ -350,9 +347,9 @@ fn delete_dialog(app: &App, state: &State, id: uuid::Uuid) -> gtk::Box {
         .unwrap_or_default();
     let busy = state.requests().any(|m| m.label == "Deleting connection");
     let content = ui::vbox(0);
-    content.append(&title(&format!("Delete connection “{name}”?"), None));
+    content.append(&title(&format!("Delete connection “{name}”?")));
     content.append(&body(
-        "Saved password and query history for this profile will be removed. The database itself is not changed.",
+        "Its saved password and query history will be removed. The database itself is not changed.",
         &["secondary"],
     ));
     let cancel = ui::button("secondary-button", None, "Cancel", "");
@@ -368,7 +365,7 @@ fn delete_dialog(app: &App, state: &State, id: uuid::Uuid) -> gtk::Box {
 
 fn query_dialog(app: &App, sql: &str) -> gtk::Box {
     let content = ui::vbox(0);
-    content.append(&title("Run this query?", None));
+    content.append(&title("Run this query?"));
     content.append(&body(
         "This query may change or remove many rows.",
         &["secondary"],
@@ -389,7 +386,7 @@ fn query_dialog(app: &App, sql: &str) -> gtk::Box {
 
 fn export_dialog(app: &App, total: Option<&str>) -> gtk::Box {
     let content = ui::vbox(0);
-    content.append(&title("Export a large table?", None));
+    content.append(&title("Export a large table?"));
     content.append(&body(&large_export_message(total), &["secondary"]));
     let cancel = ui::button("secondary-button", None, "Cancel", "");
     let handle = app.clone();
@@ -448,7 +445,7 @@ fn update_failure(state: &State) -> Option<&str> {
 /// latest release by hand when the in-place update can't finish.
 fn update_failed_dialog(app: &App, error: &str) -> gtk::Box {
     let content = ui::vbox(2);
-    content.append(&title("The update couldn’t install", None));
+    content.append(&title("The update couldn’t install"));
     content.append(&body(error, &["secondary"]));
     let hint = body(
         "Try again, or download the latest version from anyba.se and install it over this one. Your connections and history stay.",
@@ -486,7 +483,7 @@ const RESTORE_NOTE: &str =
 
 fn update_dialog(app: &App, update: &dbm_update::Available, tabs_open: bool) -> gtk::Box {
     let content = ui::vbox(2);
-    let heading = title("Update available", None);
+    let heading = title("Update available");
     heading.set_margin_bottom(0);
     content.append(&heading);
     content.append(&version_line(&update.version));
@@ -531,7 +528,7 @@ fn update_dialog(app: &App, update: &dbm_update::Available, tabs_open: bool) -> 
 
 fn whats_new_dialog(app: &App, whats_new: &WhatsNew) -> gtk::Box {
     let content = ui::vbox(2);
-    content.append(&title("What’s new", None));
+    content.append(&title("What’s new"));
     match whats_new {
         WhatsNew::Loading => {
             let row = ui::hbox(8);
@@ -684,14 +681,11 @@ fn form_dialog(app: &App, state: &State, form: &ProfileForm) -> gtk::Box {
     let redis = form.engine == DatabaseEngine::Redis;
     let content = ui::vbox(8);
     let header = ui::hbox(8);
-    let heading = title(
-        if form.id.is_some() {
-            "Edit connection"
-        } else {
-            "New connection"
-        },
-        Some(&engine_label(form.engine).to_uppercase()),
-    );
+    let heading = title(if form.id.is_some() {
+        "Edit connection"
+    } else {
+        "New connection"
+    });
     heading.set_hexpand(true);
     header.append(&heading);
     let close = ui::button("toolbar-button", Some(Icon::Close), "", "Close");
@@ -1001,8 +995,7 @@ fn form_dialog(app: &App, state: &State, form: &ProfileForm) -> gtk::Box {
         |f, v| f.ca_cert_path = v,
     );
     fields.append(&labeled("CA certificate path (optional)", &ca));
-    let read_only =
-        gtk::CheckButton::with_label("Read-only profile (blocks GUI edits and mutations)");
+    let read_only = gtk::CheckButton::with_label("Read-only (blocks edits and writes)");
     read_only.set_active(form.read_only);
     let handle = app.clone();
     read_only.connect_toggled(move |check| {
@@ -1014,9 +1007,7 @@ fn form_dialog(app: &App, state: &State, form: &ProfileForm) -> gtk::Box {
         });
     });
     let startup = gtk::CheckButton::with_label("Open on startup");
-    startup.set_tooltip_text(Some(
-        "Connect to this profile's saved database when Anybase launches.",
-    ));
+    startup.set_tooltip_text(Some("Reconnect to this database when Anybase opens."));
     startup.set_active(form.open_on_startup);
     let handle = app.clone();
     startup.connect_toggled(move |check| {
@@ -1042,10 +1033,6 @@ fn form_dialog(app: &App, state: &State, form: &ProfileForm) -> gtk::Box {
         feedback.set_visible(false);
     }
     content.append(&feedback);
-    content.append(&body(
-        "Passwords are stored in your operating system credential manager and are never written to Anybase's profile database.",
-        &["note"],
-    ));
     let actions = ui::hbox(8);
     actions.set_margin_top(8);
     let delete = form.id.is_some().then(|| {
