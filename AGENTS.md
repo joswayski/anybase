@@ -44,6 +44,12 @@
 - Connection identity is multi-color: each profile has its own color for sidebar, tabs, and main-pane theming. Do not force a single accent across all connections.
 - Establish hierarchy with typography, spacing, and dense-but-readable layout before adding color. Prefer restrained shadows, small corner radii, and concise UI copy.
 - Preserve accessible contrast on dark surfaces. State colors keep stable meanings: `--modified` for staged edits, `--danger` for staged deletes and destructive actions, `--success` for success (and future inserts).
+- For any UI or copy work (apps, website, README, store text), follow [LLM UI Smells](https://gist.github.com/birep/bb865b2799d3f86d55fde62d7911afbb): every flourish must communicate state or hierarchy, or it goes. In particular:
+  - No eyebrows: no small uppercase or letter-spaced labels above titles or sections; the heading says what it is.
+  - Write about the user's task, not how the app works inside: no bridge, worker, fixture, core, or "profile database" in user-facing text, and no stack details in features copy.
+  - Badges and chips only for exceptional or non-default state (Read-only, Demo, errors), never for the normal state; animate only for work in progress.
+  - No gradients, glows, or blurred background blobs; no emoji in UI, headings, or buttons; no boxes around content that spacing or a divider can separate.
+  - Plain, literal copy: no marketing verbs (elevate, supercharge, seamless, powerful), no hint that repeats its control, no settings strung together as a label ("Read only · TLS required · System CA"), and no disabled button labeled with an instruction.
 
 ## Product behavior to preserve
 
