@@ -15,6 +15,10 @@ case "$PLATFORM" in
 esac
 command -v cargo >/dev/null && command -v swift >/dev/null && command -v xcodebuild >/dev/null
 rustup target add "$rust_target"
+# Match project.yml. Without it rustc links the bridge's dylib for iOS 10, older
+# than the C code cc builds for aws-lc-sys, and device builds fail to link
+# (___chkstk_darwin).
+export IPHONEOS_DEPLOYMENT_TARGET=17.0
 cargo build --manifest-path "$REPO/apps/native/bridge/Cargo.toml" --locked --release --no-default-features --target "$rust_target"
 mkdir -p "$ROOT/.build/$PLATFORM"
 cp "$REPO/target/$rust_target/release/libdbm_native_bridge.a" "$ROOT/.build/$PLATFORM/"
