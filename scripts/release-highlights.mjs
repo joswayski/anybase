@@ -40,9 +40,9 @@ apps supported by the supplied evidence. Long diffs may be cut short
 unshown implementation.
 Each commit lists the desktop apps its files belong to: the macOS app, the
 Windows app, and the Linux app. Shared code alone does not prove every app
-exposes a feature. Say "on macOS", "on Windows" or "on Linux" (or name two of
-them) when a change is specific to some of them. The mobile apps are not part of this release.
-Each app only shows its own highlights, so list in platforms the desktop apps
+exposes a feature. The mobile apps are not part of this release.
+Each app only shows its own highlights, so never name a platform in a title or
+body ("on macOS", "on Windows"): list in platforms the desktop apps
 where you would actually see the change: all three only when it reaches every
 app, and never an app none of the cited commits reach. Keep a change that only
 some apps get in its own highlight instead of bundling it with changes for
@@ -56,6 +56,11 @@ Group related changes into at most five highlights total; zero is valid.
 Omit maintenance, dependencies, tests, documentation, release tooling and
 implementation details.
 Never invent capabilities, benchmarks, guarantees or numeric performance claims.
+Never put %, ms or fps after a number or write "x faster" or "times faster",
+even for a real setting like a zoom level or a timeout: the host throws out the
+whole release when one appears. Say it in words instead, such as "zoom in up
+to eight times". Never mention commits, commit IDs, pull requests or version
+numbers.
 Plain text only: no HTML, Markdown or control characters. Supply title, body,
 platforms and full evidence commit SHAs only; the host assigns all release
 metadata.`;

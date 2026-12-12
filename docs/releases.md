@@ -262,8 +262,8 @@ release tag, keeping only desktop app sources (`apps/native/macos`,
 `apps/native/bridge`, `apps/native/win32`, `apps/native/gtk`,
 `apps/native/desktop`, `apps/native/windows`, and `crates/`; tests, fixtures,
 mobile, website, docs, and secret-looking paths are excluded), and tells the
-model which app each change reaches so it can say "on macOS", "on Windows" or
-"on Linux". Each highlight is tagged with the desktop apps that show it, and
+model which app each change reaches. Each highlight is tagged with the desktop
+apps that show it instead of naming them in its text, and
 every app it names must be one a cited commit reaches. The last three releases' highlights are
 included so they are not repeated. Requests are capped at 400,000 characters by
 shortening diffs evenly and marking them truncated; commit metadata is always
