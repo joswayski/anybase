@@ -17,12 +17,11 @@ const TAB_TOP: Radius = Radius::top(7.0);
 
 impl Workbench {
     pub(super) fn top_bar(&mut self, ui: &mut Ui, rect: Rect) {
-        let profile = self
+        let profile_id = self
             .active_tab
             .and_then(|id| self.tabs.iter().find(|t| t.id == id))
             .map(|t| t.profile_id)
-            .or(self.active_profile)
-            .and_then(|id| self.profile(id).cloned());
+            .or(self.active_profile);
         ui.painter().rect_filled(rect, 0.0, theme::CHROME);
         ui.painter().hline(
             rect.left()..=rect.right(),
@@ -52,7 +51,7 @@ impl Workbench {
         let left = row.available_rect();
         let mut id_row = row.child(left, Dir::Right);
         id_row.spacing.x = 9.0;
-        let Some(profile) = profile else {
+        let Some(profile) = profile_id.and_then(|id| self.profile(id)) else {
             id_row.label("No active connection", theme::ui(12.5), theme::MUTED);
             return;
         };

@@ -76,6 +76,7 @@ pub struct QueryView {
     needs_highlight: Cell<bool>,
     highlight_timer: RefCell<Option<gtk::glib::SourceId>>,
     buffer_revision: Cell<u64>,
+    buffer_is_ascii: Cell<bool>,
     cached_target: RefCell<Option<CachedTarget>>,
     last_active_line: Cell<Option<i32>>,
     last_active_range: Cell<Option<(i32, i32)>>,
@@ -375,6 +376,7 @@ impl QueryView {
             last_active_line: Cell::new(None),
             last_active_range: Cell::new(None),
             last_line_count: Cell::new(0),
+            buffer_is_ascii: Cell::new(true),
             gutter_layout: RefCell::new(None),
         });
         view.connect(app, &scroller);
@@ -452,6 +454,7 @@ impl QueryView {
             if view.last_line_count.replace(line_count) != line_count {
                 view.gutter.queue_draw();
             }
+            view.buffer_is_ascii.set(text.is_ascii());
             let (from, to) = view.selection_bytes(&text);
             let typed = !view.writing.get();
             if typed {
@@ -584,6 +587,7 @@ impl QueryView {
     /// Replaces the editor text (a new tab or a history pick).
     pub fn set_text(&self, text: &str) {
         self.writing.set(true);
+        self.buffer_is_ascii.set(text.is_ascii());
         self.has_line_tag.set(false);
         self.has_stmt_tag.set(false);
         self.last_active_line.set(None);
@@ -619,9 +623,10 @@ impl QueryView {
     fn selection_bytes(&self, text: &str) -> (usize, usize) {
         let insert = self.buffer.iter_at_mark(&self.buffer.get_insert());
         let bound = self.buffer.iter_at_mark(&self.buffer.selection_bound());
+        let ascii = self.buffer_is_ascii.get();
         (
-            char_to_byte(text, bound.offset() as usize),
-            char_to_byte(text, insert.offset() as usize),
+            char_to_byte_hint(text, bound.offset() as usize, ascii),
+            char_to_byte_hint(text, insert.offset() as usize, ascii),
         )
     }
 
@@ -677,6 +682,8 @@ impl QueryView {
             {
                 if do_highlight {
                     view.cancel_highlight_timer();
+                    view.last_active_line.set(None);
+                    view.last_active_range.set(None);
                     if tab.sql.len() > LARGE_BUFFER_HIGHLIGHT_BYTES {
                         let weak2 = Rc::downgrade(&view);
                         let handle2 = handle.clone();
@@ -689,15 +696,19 @@ impl QueryView {
                                     && let Some(tab) = state.tab(view.tab_id)
                                 {
                                     view.highlight(&tab.sql);
+                                    let active_target = view.mark_active(
+                                        &tab.sql,
+                                        tab.selection.0,
+                                        tab.selection.1,
+                                    );
+                                    view.refresh_run_controls(&state, active_target.as_ref());
                                 }
                             },
                         );
                         *view.highlight_timer.borrow_mut() = Some(source);
-                    } else {
-                        view.highlight(&tab.sql);
+                        return;
                     }
-                    view.last_active_line.set(None);
-                    view.last_active_range.set(None);
+                    view.highlight(&tab.sql);
                 }
                 let active_target = view.mark_active(&tab.sql, tab.selection.0, tab.selection.1);
                 view.refresh_run_controls(&state, active_target.as_ref());
@@ -710,7 +721,7 @@ impl QueryView {
         for tag in &self.tags.kinds {
             self.buffer.remove_tag(tag, &start, &end);
         }
-        let ascii = text.is_ascii();
+        let ascii = self.buffer_is_ascii.get();
         let mut iter = self.buffer.start_iter();
         let mut byte_pos = 0usize;
         for token in highlight(self.engine, text) {
@@ -724,7 +735,7 @@ impl QueryView {
             let token_from = token.from.min(text.len());
             let token_to = token.to.min(text.len());
             if token_from < byte_pos {
-                iter.set_offset(byte_to_char(text, token_from) as i32);
+                iter.set_offset(byte_to_char_hint(text, token_from, ascii) as i32);
                 byte_pos = token_from;
             } else if token_from > byte_pos {
                 let delta = if ascii {
@@ -778,11 +789,12 @@ impl QueryView {
             self.has_line_tag.set(true);
             self.last_active_line.set(Some(line_num));
         }
+        let ascii = self.buffer_is_ascii.get();
         let target = self.cached_target(text, from, to);
         let active_range = (from == to).then_some(target.as_ref()).flatten().map(|t| {
             (
-                byte_to_char(text, t.from.min(text.len())) as i32,
-                byte_to_char(text, t.to.min(text.len())) as i32,
+                byte_to_char_hint(text, t.from.min(text.len()), ascii) as i32,
+                byte_to_char_hint(text, t.to.min(text.len()), ascii) as i32,
             )
         });
         if self.last_active_range.get() != active_range {
@@ -957,8 +969,9 @@ impl QueryView {
         if start > to || !text.is_char_boundary(start) {
             return;
         }
-        let from_off = byte_to_char(&text, start) as i32;
-        let end_off = byte_to_char(&text, to) as i32;
+        let ascii = self.buffer_is_ascii.get();
+        let from_off = byte_to_char_hint(&text, start, ascii) as i32;
+        let end_off = byte_to_char_hint(&text, to, ascii) as i32;
         let mut from = self.buffer.iter_at_offset(from_off);
         let mut end = self.buffer.iter_at_offset(end_off);
         self.writing.set(true);
@@ -1159,10 +1172,12 @@ impl QueryView {
         );
         ui::set_button_text(&self.save, if exporting { "Saving…" } else { "Save CSV" });
         self.truncated.set_visible(result.truncated);
-        set_text(
-            &self.truncated,
-            &format!("Showing first {} rows.", count(result.rows.len() as u64)),
-        );
+        if result.truncated {
+            set_text(
+                &self.truncated,
+                &format!("Showing first {} rows.", count(result.rows.len() as u64)),
+            );
+        }
         let notices = result.notices.join("\n");
         if *self.notices_signature.borrow() != notices {
             ui::clear(&self.notices);
@@ -1284,26 +1299,36 @@ pub fn target(state: &State, tab_id: u64) -> Option<dbm_core::sql_text::Executio
     )
 }
 
-/// Maps a UTF-8 byte offset onto a GTK character offset without allocating a
-/// full offset table.
-fn byte_to_char(text: &str, byte_offset: usize) -> usize {
+fn byte_to_char_hint(text: &str, byte_offset: usize, ascii: bool) -> usize {
     let clamped = byte_offset.min(text.len());
-    if text.is_ascii() {
+    if ascii {
         clamped
     } else {
         text[..text.floor_char_boundary(clamped)].chars().count()
     }
 }
 
-/// Maps a GTK character offset onto a UTF-8 byte offset.
-fn char_to_byte(text: &str, char_offset: usize) -> usize {
-    if text.is_ascii() {
+fn char_to_byte_hint(text: &str, char_offset: usize, ascii: bool) -> usize {
+    if ascii {
         char_offset.min(text.len())
     } else {
         text.char_indices()
             .nth(char_offset)
             .map_or(text.len(), |(i, _)| i)
     }
+}
+
+/// Maps a UTF-8 byte offset onto a GTK character offset without allocating a
+/// full offset table.
+#[cfg(test)]
+fn byte_to_char(text: &str, byte_offset: usize) -> usize {
+    byte_to_char_hint(text, byte_offset, text.is_ascii())
+}
+
+/// Maps a GTK character offset onto a UTF-8 byte offset.
+#[cfg(test)]
+fn char_to_byte(text: &str, char_offset: usize) -> usize {
+    char_to_byte_hint(text, char_offset, text.is_ascii())
 }
 
 #[cfg(test)]

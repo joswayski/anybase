@@ -363,7 +363,9 @@ impl<'t> TextEdit<'t> {
             && editable
         {
             sync_edit(ui, id, &mut vs, |st| {
-                push_undo(st, self.text);
+                if !password {
+                    push_undo(st, self.text);
+                }
                 *self.text = value;
                 st.set_caret(self.text.len());
                 st.lines_rev = None;
@@ -445,7 +447,7 @@ impl<'t> TextEdit<'t> {
                             };
                             if !t.is_empty() {
                                 sync_edit(ui, id, &mut vs, |st| {
-                                    insert(self.text, st, &t);
+                                    insert(self.text, st, &t, !password);
                                     st.lines_rev = None;
                                     st.widest = None;
                                 });
@@ -573,28 +575,41 @@ impl<'t> TextEdit<'t> {
                 &owned_layout
             }
         };
-        // The wheel scrolls a multi-line field (the SQL editor). Measure the
-        // widest line only when a wheel event arrived and the cached width is
-        // missing.
-        if self.multiline && response.hovered && ui.ctx.wheel() != Vec2::ZERO {
-            let widest = cached_widest.unwrap_or_else(|| {
-                let w = lines
-                    .iter()
-                    .map(|l| ui.ctx.fonts.width(&shown[l.start..l.end], font))
-                    .fold(0.0, f32::max);
-                if !password && effective_rev.is_some() {
-                    store_widest_cache = Some(w);
+        // The wheel scrolls a multi-line field (the SQL editor). Only scan
+        // every line for the widest width when horizontal scrolling is active.
+        if self.multiline && response.hovered {
+            let wheel = ui.ctx.wheel();
+            if wheel != Vec2::ZERO {
+                let inner = rect.shrink2(self.margin);
+                let content_y = lines.len() as f32 * lh;
+                let can_v = content_y > inner.height();
+                let vertical_only =
+                    wheel.x == 0.0 && !ui.ctx.modifiers().shift && vs.scroll.x == 0.0;
+                if vertical_only && can_v {
+                    let d = ui.ctx.take_wheel(false, true);
+                    vs.scroll.y =
+                        (vs.scroll.y - d.y).clamp(0.0, (content_y - inner.height()).max(0.0));
+                } else {
+                    let widest = cached_widest.unwrap_or_else(|| {
+                        let w = lines
+                            .iter()
+                            .map(|l| ui.ctx.fonts.width(&shown[l.start..l.end], font))
+                            .fold(0.0, f32::max);
+                        if !password && effective_rev.is_some() {
+                            store_widest_cache = Some(w);
+                        }
+                        w
+                    });
+                    let content_x = widest + 8.0;
+                    let can_h = content_x > inner.width();
+                    if can_h || can_v {
+                        let d = ui.ctx.take_wheel(can_h, can_v);
+                        vs.scroll.x =
+                            (vs.scroll.x - d.x).clamp(0.0, (content_x - inner.width()).max(0.0));
+                        vs.scroll.y =
+                            (vs.scroll.y - d.y).clamp(0.0, (content_y - inner.height()).max(0.0));
+                    }
                 }
-                w
-            });
-            let content = vec2(widest + 8.0, lines.len() as f32 * lh);
-            let inner = rect.shrink2(self.margin);
-            let can_h = content.x > inner.width();
-            let can_v = content.y > inner.height();
-            if can_h || can_v {
-                let d = ui.ctx.take_wheel(can_h, can_v);
-                vs.scroll.x = (vs.scroll.x - d.x).clamp(0.0, (content.x - inner.width()).max(0.0));
-                vs.scroll.y = (vs.scroll.y - d.y).clamp(0.0, (content.y - inner.height()).max(0.0));
             }
         }
         let fonts = &ui.ctx.fonts;
@@ -677,7 +692,7 @@ impl<'t> TextEdit<'t> {
         {
             let mut p = ui.painter_at(clip);
             let fonts = p.fonts();
-            // Selection (only visible lines need measurement and rects).
+            // Selection (only visible lines and horizontal window need measurement).
             let (a, b) = order(vs.selection);
             if a != b && (focused || !self.interactive || self.read_only) {
                 let (a, b) = (
@@ -690,21 +705,50 @@ impl<'t> TextEdit<'t> {
                     if s > e || (s == e && !(a <= line.end && b > line.end)) {
                         continue;
                     }
-                    let x0 = fonts.width(&shown[line.start..s], font);
-                    let mut x1 = x0 + fonts.width(&shown[s..e], font);
-                    if b > line.end {
+                    let line_text = &shown[line.start..line.end];
+                    let (vs_idx, ve_idx, sx) =
+                        fonts.visible_range(line_text, font, vis_min_x, vis_max_x);
+                    let vis_start = line.start + vs_idx;
+                    let vis_end = line.start + ve_idx;
+                    if e < vis_start {
+                        continue;
+                    }
+                    let x0 = if s <= vis_start {
+                        sx.min(vis_min_x)
+                    } else if s >= vis_end {
+                        sx + fonts.width(&line_text[vs_idx..ve_idx], font)
+                    } else {
+                        sx + fonts.width(&shown[vis_start..s], font)
+                    };
+                    let mut x1 = if e <= vis_start {
+                        x0
+                    } else if e >= vis_end {
+                        let base = sx + fonts.width(&line_text[vs_idx..ve_idx], font);
+                        if e > vis_end {
+                            base.max(vis_max_x)
+                        } else {
+                            base
+                        }
+                    } else {
+                        let from = s.max(vis_start);
+                        let from_x = if s <= vis_start { sx } else { x0 };
+                        from_x + fonts.width(&shown[from..e], font)
+                    };
+                    if b > line.end && line.end <= vis_end {
                         x1 += font.size * 0.4;
                     }
-                    p.rect_filled(
-                        Rect::from_ltrb(
-                            origin.x + x0,
-                            origin.y + i as f32 * lh,
-                            origin.x + x1,
-                            origin.y + (i + 1) as f32 * lh,
-                        ),
-                        0.0,
-                        Color32::from_rgba_unmultiplied(76, 154, 255, 64),
-                    );
+                    if x1 > x0 {
+                        p.rect_filled(
+                            Rect::from_ltrb(
+                                origin.x + x0,
+                                origin.y + i as f32 * lh,
+                                origin.x + x1,
+                                origin.y + (i + 1) as f32 * lh,
+                            ),
+                            0.0,
+                            Color32::from_rgba_unmultiplied(76, 154, 255, 64),
+                        );
+                    }
                 }
             }
             if shown.is_empty() && !self.hint.is_empty() {
@@ -973,7 +1017,9 @@ impl<'t> TextEdit<'t> {
                         s
                     };
                     sync_edit(ui, id, vs, |st| {
-                        push_undo(st, text);
+                        if !self.password {
+                            push_undo(st, text);
+                        }
                         replace_selection(text, st, &s);
                     });
                     return KeyResult::Handled(true);
@@ -1035,13 +1081,17 @@ impl<'t> TextEdit<'t> {
                         return KeyResult::Handled(false);
                     }
                     sync_edit(ui, id, vs, |st| {
-                        push_undo(st, text);
+                        if !self.password {
+                            push_undo(st, text);
+                        }
                         st.selection = (from, a);
                         replace_selection(text, st, "");
                     });
                 } else {
                     sync_edit(ui, id, vs, |st| {
-                        push_undo(st, text);
+                        if !self.password {
+                            push_undo(st, text);
+                        }
                         replace_selection(text, st, "");
                     });
                 }
@@ -1059,13 +1109,17 @@ impl<'t> TextEdit<'t> {
                         return KeyResult::Handled(false);
                     }
                     sync_edit(ui, id, vs, |st| {
-                        push_undo(st, text);
+                        if !self.password {
+                            push_undo(st, text);
+                        }
                         st.selection = (a, to);
                         replace_selection(text, st, "");
                     });
                 } else {
                     sync_edit(ui, id, vs, |st| {
-                        push_undo(st, text);
+                        if !self.password {
+                            push_undo(st, text);
+                        }
                         replace_selection(text, st, "");
                     });
                 }
@@ -1078,7 +1132,9 @@ impl<'t> TextEdit<'t> {
                     .chars()
                     .take_while(|c| *c == ' ' || *c == '\t')
                     .collect();
-                sync_edit(ui, id, vs, |st| insert(text, st, &format!("\n{indent}")));
+                sync_edit(ui, id, vs, |st| {
+                    insert(text, st, &format!("\n{indent}"), !self.password)
+                });
                 return KeyResult::Handled(true);
             }
             Key::Tab if self.multiline && !m.ctrl && editable => {
@@ -1089,7 +1145,7 @@ impl<'t> TextEdit<'t> {
                     let changed = sync_edit(ui, id, vs, |st| indent_lines(text, st, m.shift));
                     return KeyResult::Handled(changed);
                 }
-                sync_edit(ui, id, vs, |st| insert(text, st, "  "));
+                sync_edit(ui, id, vs, |st| insert(text, st, "  ", !self.password));
                 return KeyResult::Handled(true);
             }
             Key::Enter if !self.multiline && !m.ctrl => return KeyResult::Submit,
@@ -1271,11 +1327,13 @@ fn push_undo(st: &mut EditState, text: &str) {
 const UNDO_STEPS: usize = 200;
 const UNDO_BYTES: usize = 16 << 20;
 
-fn insert(text: &mut String, st: &mut EditState, s: &str) {
+fn insert(text: &mut String, st: &mut EditState, s: &str, record_undo: bool) {
     // Typing coalesces into one undo step per word.
-    let boundary = s.chars().any(|c| c.is_whitespace()) || st.selection.0 != st.selection.1;
-    if boundary || st.undo.is_empty() {
-        push_undo(st, text);
+    if record_undo {
+        let boundary = s.chars().any(|c| c.is_whitespace()) || st.selection.0 != st.selection.1;
+        if boundary || st.undo.is_empty() {
+            push_undo(st, text);
+        }
     }
     replace_selection(text, st, s);
 }

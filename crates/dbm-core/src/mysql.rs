@@ -173,7 +173,8 @@ impl MysqlSession {
     ) -> AppResult<TablePage> {
         // One pooled connection serves the metadata, the page, and the count.
         let mut conn = self.conn().await?;
-        let metadata = load_table_metadata(&mut conn, &request.schema, &request.table).await?;
+        let (metadata, table_rows_estimate) =
+            load_table_metadata_with_estimate(&mut conn, &request.schema, &request.table).await?;
         let limit = request.limit.clamp(1, MAX_PAGE_SIZE);
         let offset = request.offset;
         let selected_columns = metadata
@@ -241,19 +242,12 @@ impl MysqlSession {
             .take(usize::try_from(limit).unwrap_or_default())
             .map(json_row)
             .collect::<Vec<_>>();
-        // Past the limit, an unfiltered table shows the engine's row estimate.
+        // Past the limit, an unfiltered table shows the engine's row estimate
+        // already fetched alongside metadata.
         let estimate = if counted.is_some_and(|counted| counted > counted_limit)
             && request.filters.is_empty()
         {
-            conn.exec_first::<Value, _, _>(
-                "SELECT TABLE_ROWS FROM information_schema.TABLES
-                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
-                (&request.schema, &request.table),
-            )
-            .await
-            .ok()
-            .flatten()
-            .and_then(value_as_u64)
+            table_rows_estimate
         } else {
             None
         };
@@ -707,14 +701,26 @@ async fn load_table_metadata(
     schema: &str,
     table: &str,
 ) -> AppResult<TableMetadata> {
+    load_table_metadata_with_estimate(conn, schema, table)
+        .await
+        .map(|(metadata, _)| metadata)
+}
+
+async fn load_table_metadata_with_estimate(
+    conn: &mut Conn,
+    schema: &str,
+    table: &str,
+) -> AppResult<(TableMetadata, Option<u64>)> {
     let rows: Vec<Row> = conn
         .exec(
             "SELECT c.ORDINAL_POSITION, c.COLUMN_NAME, c.COLUMN_TYPE, c.IS_NULLABLE,
-                    c.COLUMN_DEFAULT, s.SEQ_IN_INDEX
+                    c.COLUMN_DEFAULT, s.SEQ_IN_INDEX, t.TABLE_ROWS
              FROM information_schema.COLUMNS c
              LEFT JOIN information_schema.STATISTICS s
                ON s.TABLE_SCHEMA = ? AND s.TABLE_NAME = ? AND s.INDEX_NAME = 'PRIMARY'
               AND s.COLUMN_NAME = c.COLUMN_NAME
+             LEFT JOIN information_schema.TABLES t
+               ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
              WHERE c.TABLE_SCHEMA = ? AND c.TABLE_NAME = ?
              ORDER BY c.ORDINAL_POSITION",
             (schema, table, schema, table),
@@ -725,6 +731,7 @@ async fn load_table_metadata(
             "table {schema}.{table} was not found"
         )));
     }
+    let table_rows = rows[0].as_ref(6).cloned().and_then(value_as_u64);
     let mut primary_key = Vec::new();
     let columns = rows
         .into_iter()
@@ -744,13 +751,16 @@ async fn load_table_metadata(
         })
         .collect::<Vec<_>>();
     primary_key.sort();
-    Ok(TableMetadata {
-        schema: schema.to_owned(),
-        table: table.to_owned(),
-        columns,
-        primary_key: primary_key.into_iter().map(|(_, name)| name).collect(),
-        has_xmin: false,
-    })
+    Ok((
+        TableMetadata {
+            schema: schema.to_owned(),
+            table: table.to_owned(),
+            columns,
+            primary_key: primary_key.into_iter().map(|(_, name)| name).collect(),
+            has_xmin: false,
+        },
+        table_rows,
+    ))
 }
 
 async fn current_database(conn: &mut Conn, fallback: &str) -> AppResult<String> {

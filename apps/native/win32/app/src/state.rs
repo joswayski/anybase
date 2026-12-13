@@ -358,6 +358,63 @@ pub struct Toast {
     pub success: bool,
 }
 
+/// A query history entry with its local time label, single-line summary, and
+/// widget id precomputed once when history arrives instead of every frame.
+pub struct HistoryItem {
+    pub entry: QueryHistoryEntry,
+    pub time_label: String,
+    pub one_line: String,
+    pub id: dbm_ui::Id,
+}
+
+impl HistoryItem {
+    pub fn from_entry(entry: QueryHistoryEntry) -> Self {
+        let time_label = entry
+            .executed_at
+            .with_timezone(&chrono::Local)
+            .format("%-I:%M:%S %p")
+            .to_string();
+        let one_line = collapse_one_line(&entry.sql);
+        let id = dbm_ui::Id::new(("history", entry.executed_at.timestamp_micros(), &entry.sql));
+        Self {
+            entry,
+            time_label,
+            one_line,
+            id,
+        }
+    }
+}
+
+fn collapse_one_line(s: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let mut out = String::with_capacity(s.len().min(MAX_CHARS));
+    let mut in_ws = true;
+    let mut count = 0;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                count += 1;
+                in_ws = true;
+                if count >= MAX_CHARS {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+            count += 1;
+            in_ws = false;
+            if count >= MAX_CHARS {
+                break;
+            }
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
 pub struct Workbench {
     pub wake: dbm_desktop::Wake,
     pub worker: Worker,
@@ -378,7 +435,7 @@ pub struct Workbench {
     pub focus_editor: Option<u64>,
     pub active_profile: Option<Uuid>,
     pub query_results: HashMap<u64, Arc<QueryResponse>>,
-    pub histories: HashMap<(Uuid, String), Vec<QueryHistoryEntry>>,
+    pub histories: HashMap<(Uuid, String), Vec<HistoryItem>>,
     pub tables: HashMap<u64, TableState>,
     pub next_id: u64,
     pub pending_requests: HashMap<RequestId, RequestMeta>,
@@ -567,12 +624,14 @@ impl Workbench {
         }
         // Start each waiting request whose connection is free. A connection's
         // requests stay in order: one still waiting holds back those after it.
-        let mut busy: HashSet<Lane> = self.pending_requests.values().map(|m| m.lane).collect();
-        for next in std::mem::take(&mut self.queued) {
-            if busy.insert(next.meta.lane) {
-                self.submit(next.command, next.meta);
-            } else {
-                self.queued.push_back(next);
+        if !self.queued.is_empty() {
+            let mut busy: HashSet<Lane> = self.pending_requests.values().map(|m| m.lane).collect();
+            for next in std::mem::take(&mut self.queued) {
+                if busy.insert(next.meta.lane) {
+                    self.submit(next.command, next.meta);
+                } else {
+                    self.queued.push_back(next);
+                }
             }
         }
         self.export_chosen();
@@ -749,7 +808,8 @@ impl Workbench {
             }
             Payload::Query(result) => self.query_finished(target, result),
             Payload::History(id, database, entries) => {
-                self.histories.insert((id, database), entries);
+                let items = entries.into_iter().map(HistoryItem::from_entry).collect();
+                self.histories.insert((id, database), items);
             }
             Payload::Table(page) => {
                 let embedded = target.is_some_and(|tab| {
@@ -910,7 +970,7 @@ impl Workbench {
         );
     }
 
-    fn query_finished(&mut self, target: Option<u64>, result: QueryResponse) {
+    fn query_finished(&mut self, target: Option<u64>, mut result: QueryResponse) {
         let Some(tab_id) = target else { return };
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
             return;
@@ -924,10 +984,10 @@ impl Workbench {
             .as_deref()
             .and_then(|sql| resolve_full_table_select(sql, tree));
         let embedded = tab.embedded.is_some();
-        let editable = (!embedded).then(|| result.editable.clone()).flatten();
-        self.query_results.insert(tab_id, Arc::new(result));
+        let editable = (!embedded).then(|| result.editable.take()).flatten();
         let previous = self.tables.remove(&tab_id);
         if embedded {
+            self.query_results.insert(tab_id, Arc::new(result));
             let state = match self.restoring_pages.remove(&tab_id) {
                 Some(page) => self.restored_table(tab_id, page),
                 None => self.new_table_state(),
@@ -935,8 +995,11 @@ impl Workbench {
             self.tables.insert(tab_id, state);
             self.load_table(tab_id);
         } else if let Some(edit) = editable {
-            let result = &self.query_results[&tab_id];
-            let mut state = TableState::from_query_result(result, edit, previous.as_ref());
+            // Move the rows straight into the editable table page so we never
+            // clone up to 10k rows or retain a second copy in query_results.
+            let rows = std::mem::take(&mut result.rows);
+            let mut state = TableState::from_query_result(&result, rows, edit, previous.as_ref());
+            self.query_results.insert(tab_id, Arc::new(result));
             if let Some(page) = self.restoring_pages.remove(&tab_id)
                 && !page.pending.is_empty()
             {
@@ -966,6 +1029,8 @@ impl Workbench {
                 }
             }
             self.tables.insert(tab_id, state);
+        } else {
+            self.query_results.insert(tab_id, Arc::new(result));
         }
         self.queue_history(Some(tab_id));
     }
@@ -1628,6 +1693,16 @@ impl Workbench {
         let Some(result) = self.query_results.get(&tab_id).cloned() else {
             return;
         };
+        let source = if let Some(page) = self
+            .tables
+            .get(&tab_id)
+            .filter(|s| s.is_query_result())
+            .and_then(|s| s.page.clone())
+        {
+            crate::platform::ResultExportSource::Page(page)
+        } else {
+            crate::platform::ResultExportSource::Query(result.clone())
+        };
         let title = self
             .tabs
             .iter()
@@ -1640,7 +1715,7 @@ impl Workbench {
         match crate::platform::save_result_csv(
             file_name,
             columns,
-            result,
+            source,
             self.wake.clone(),
             move |outcome| {
                 let _ = done.send((tab_id, outcome));

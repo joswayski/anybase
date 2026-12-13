@@ -36,11 +36,17 @@ pub fn pick_export_path(
         .map(drop)
 }
 
+/// Source of already-loaded rows for CSV export without re-running the query.
+pub enum ResultExportSource {
+    Query(std::sync::Arc<dbm_core::models::QueryResponse>),
+    Page(std::sync::Arc<dbm_core::models::TablePage>),
+}
+
 /// Saves already-loaded query rows as CSV without replaying the query.
 pub fn save_result_csv(
     file_name: String,
     columns: Vec<String>,
-    result: std::sync::Arc<dbm_core::models::QueryResponse>,
+    source: ResultExportSource,
     wake: dbm_desktop::Wake,
     done: impl FnOnce(ResultExport) + Send + 'static,
 ) -> std::io::Result<()> {
@@ -49,7 +55,11 @@ pub fn save_result_csv(
         .spawn(move || {
             let outcome = ask(&file_name)
                 .map(|path| {
-                    let rows = dbm_core::export::export_result_csv(&path, &columns, &result.rows)?;
+                    let rows = match &source {
+                        ResultExportSource::Query(result) => &result.rows,
+                        ResultExportSource::Page(page) => &page.rows,
+                    };
+                    let rows = dbm_core::export::export_result_csv(&path, &columns, rows)?;
                     Ok((path, rows))
                 })
                 .transpose();

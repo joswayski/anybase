@@ -11,9 +11,9 @@ use dbm_core::models::{
     EditableQueryResult, FilterCondition, FilterOperator, OrderSpec, QueryResponse, TablePage,
     TablePageRequest,
 };
-use dbm_core::sql_text::{csv_document, display_value};
+use dbm_core::sql_text::{csv_document_rows, display_value};
 use dbm_ui::theme;
-use serde_json::{Value, json};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::messages::Message;
@@ -126,6 +126,10 @@ pub struct TableState {
     pub columns_resized: bool,
     /// Column widths dragged away from their defaults, by index.
     pub widths: HashMap<usize, f32>,
+    /// Cached per-column default widths for the current page.
+    pub default_widths: Vec<f32>,
+    /// Cached per-column numeric flags for the current page.
+    pub numeric_columns: Vec<bool>,
     pub export_progress: Option<Arc<AtomicU64>>,
     pub page_index: u32,
     pub limit: u32,
@@ -172,6 +176,8 @@ impl Default for TableState {
             message: None,
             columns_resized: false,
             widths: HashMap::new(),
+            default_widths: Vec::new(),
+            numeric_columns: Vec::new(),
             export_progress: None,
             page_index: 0,
             limit: MAX_PREVIEW_ROWS,
@@ -200,13 +206,15 @@ impl Default for TableState {
 
 impl TableState {
     /// Builds a table state directly from an editable SQL query result,
-    /// keeping column widths and inspector state when refreshing the same shape.
+    /// taking ownership of its rows without cloning and keeping column widths
+    /// and inspector state when refreshing the same shape.
     pub fn from_query_result(
         result: &QueryResponse,
+        rows: Vec<Vec<Value>>,
         edit: EditableQueryResult,
         previous: Option<&Self>,
     ) -> Self {
-        let page = edit.synthetic_table_page(&result.columns, result.rows.clone());
+        let page = edit.synthetic_table_page(&result.columns, rows);
         let same_shape = previous.is_some_and(|prev| {
             prev.query_edit.is_some()
                 && prev
@@ -262,12 +270,12 @@ impl TableState {
         }
         // Another page, sort or filter starts at its first row; a refresh
         // of the same rows keeps the place.
-        let rows = |r: &TablePageRequest| (r.offset, r.limit, json!(r.filters), json!(r.order_by));
-        if self
-            .loaded
-            .as_ref()
-            .is_some_and(|old| rows(old) != rows(&request))
-        {
+        if self.loaded.as_ref().is_some_and(|old| {
+            old.offset != request.offset
+                || old.limit != request.limit
+                || old.filters != request.filters
+                || old.order_by != request.order_by
+        }) {
             self.scroll_top = true;
         }
         self.loaded = Some(request);
@@ -275,6 +283,8 @@ impl TableState {
         self.anchor = None;
         self.drafts.clear();
         self.editing = None;
+        self.default_widths.clear();
+        self.numeric_columns.clear();
         self.page = Some(Arc::new(page));
     }
 
@@ -329,17 +339,21 @@ impl TableState {
             .iter()
             .map(|c| c.name.clone())
             .collect();
-        let values: Vec<Vec<Value>> = rows
-            .filter_map(|i| {
+        let (lower, upper) = rows.size_hint();
+        let row_hint = upper.unwrap_or(lower).min(page.rows.len());
+        csv_document_rows(
+            &columns,
+            rows.filter_map(|i| {
                 let row = page.rows.get(i)?;
                 Some(
                     self.pending
                         .get(&i)
-                        .map_or_else(|| row.clone(), |p| p.changes.clone()),
+                        .map_or(row.as_slice(), |p| p.changes.as_slice())
+                        .iter(),
                 )
-            })
-            .collect();
-        csv_document(&columns, &values)
+            }),
+            row_hint,
+        )
     }
 
     pub fn copyable_rows(&self) -> Vec<usize> {
@@ -591,6 +605,7 @@ pub fn rows_label(count: usize, which: &str) -> String {
 pub mod tests {
     use super::*;
     use dbm_core::demo::table_page as demo_page;
+    use serde_json::json;
 
     pub fn page() -> TablePage {
         demo_page(&TablePageRequest {

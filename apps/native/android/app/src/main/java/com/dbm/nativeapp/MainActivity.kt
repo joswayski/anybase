@@ -14,6 +14,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
@@ -52,6 +53,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
@@ -97,6 +99,8 @@ private val MonoFont = UiFont
 private val FieldUiStyle = TextStyle(Text, 13.sp, fontFamily = UiFont)
 private val FieldMonoStyle = TextStyle(Text, 13.sp, fontFamily = MonoFont)
 private val EditorStyle = TextStyle(Text, 12.sp, fontFamily = MonoFont)
+private val HeaderCellStyle = TextStyle(Text, 11.sp, fontFamily = MonoFont)
+private val BodyCellStyle = TextStyle(Text, 12.sp, fontFamily = MonoFont)
 private val HeaderCellModifier = Modifier.width(160.dp).height(34.dp).padding(horizontal = 8.dp, vertical = 7.dp)
 private val BodyCellModifier = Modifier.width(160.dp).height(32.dp).padding(horizontal = 8.dp, vertical = 7.dp)
 private val AppColorScheme = darkColorScheme(background = Bg, surface = Chrome, primary = Accent, onPrimary = Color.White, onSurface = Text, error = Danger)
@@ -244,7 +248,16 @@ private fun engineTitle(value: String) = when(value) { "postgres" -> "PostgreSQL
     var databaseMenu by remember { mutableStateOf(false) }; val s = vm.state
     val activeId = s.active?.id
     val orderedProfiles = remember(s.profiles, activeId) { s.profiles.sortedBy { it.id != activeId } }
-    val visibleSchema = remember(s.tree, filter, collapsed) { flattenSchema(s.tree, filter, collapsed) }
+    var debouncedFilter by remember(activeId, s.database) { mutableStateOf(filter) }
+    LaunchedEffect(filter, activeId, s.database) {
+        if (filter.isEmpty()) {
+            debouncedFilter = ""
+        } else {
+            delay(100)
+            debouncedFilter = filter
+        }
+    }
+    val visibleSchema = remember(s.tree, debouncedFilter, collapsed) { flattenSchema(s.tree, debouncedFilter, collapsed) }
     Column(modifier.fillMaxHeight().background(Sidebar).border(0.5.dp, Border)) {
         Row(Modifier.height(48.dp).fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) { DbIcon(Icon.Database, Accent); Spacer(Modifier.width(8.dp)); Text("Anybase", color = TextStrong, fontWeight = FontWeight.SemiBold) }
         LazyColumn(Modifier.weight(1f).testTag("schema")) {
@@ -296,14 +309,18 @@ private fun engineTitle(value: String) = when(value) { "postgres" -> "PostgreSQL
 }
 
 @Composable private fun QueryEditorSection(vm: DbmViewModel, engine: String?, busy: Boolean, canRefresh: Boolean) {
-    val sql = vm.sql
+    val canRun by remember(vm) { derivedStateOf { vm.sql.isNotBlank() } }
     Row(Modifier.fillMaxWidth().height(42.dp).background(Chrome).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(if(engine == "redis") "Command" else "SQL editor", color = Secondary, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
         SecondaryButton("Refresh", Icon.Refresh, Modifier.testTag("refresh-query"), !busy && canRefresh, action = vm::refreshQuery)
         Spacer(Modifier.width(6.dp))
-        PrimaryButton("Run", Icon.Play, Modifier.testTag("run"), !busy && sql.isNotBlank(), vm::query)
+        PrimaryButton("Run", Icon.Play, Modifier.testTag("run"), !busy && canRun, vm::query)
     }
-    GEditor(sql, vm::updateSql, Modifier.fillMaxWidth().height(150.dp).testTag("editor"))
+    QueryEditorInput(vm)
+}
+
+@Composable private fun QueryEditorInput(vm: DbmViewModel) {
+    GEditor(vm.sql, vm::updateSql, Modifier.fillMaxWidth().height(150.dp).testTag("editor"))
 }
 
 @Composable private fun QueryPane(vm: DbmViewModel) { val s = vm.state
@@ -343,10 +360,20 @@ private fun engineTitle(value: String) = when(value) { "postgres" -> "PostgreSQL
         }
     }
 }
-@Composable private fun Cell(value: String, header: Boolean) { Text(value, color = Text, fontFamily = MonoFont, fontSize = if(header) 11.sp else 12.sp, modifier = if(header) HeaderCellModifier else BodyCellModifier, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+@Composable private fun Cell(value: String, header: Boolean) { BasicText(value, style = if(header) HeaderCellStyle else BodyCellStyle, modifier = if(header) HeaderCellModifier else BodyCellModifier, maxLines = 1, overflow = TextOverflow.Ellipsis) }
 
-@Composable private fun GField(label: String, value: String, modifier: Modifier = Modifier, password: Boolean = false, tag: String? = null, keyboardType: KeyboardType = KeyboardType.Text, fieldModifier: Modifier = Modifier, onGo: (() -> Unit)? = null, changed: (String) -> Unit) { Column(modifier) { Label(label); TextField(value, changed, singleLine = true, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = if(password) KeyboardType.Password else keyboardType, imeAction = if(onGo != null) ImeAction.Go else ImeAction.Default), keyboardActions = KeyboardActions(onGo = { onGo?.invoke() }), visualTransformation = if(password) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None, textStyle = if(label == "Port" || label == "Custom") FieldMonoStyle else FieldUiStyle, colors = TextFieldDefaults.colors(focusedContainerColor = Control, unfocusedContainerColor = Control, focusedIndicatorColor = Accent, unfocusedIndicatorColor = BorderStrong, cursorColor = Accent), shape = Shape6, modifier = fieldModifier.fillMaxWidth().height(48.dp).then(if(tag != null) Modifier.testTag(tag) else Modifier)) } }
-@Composable private fun GEditor(value: String, changed: (String) -> Unit, modifier: Modifier) { TextField(value, changed, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false), textStyle = EditorStyle, colors = TextFieldDefaults.colors(focusedContainerColor = Bg, unfocusedContainerColor = Bg, focusedIndicatorColor = Accent, unfocusedIndicatorColor = Border, cursorColor = Accent), shape = Shape0, modifier = modifier) }
+@Composable private fun GField(label: String, value: String, modifier: Modifier = Modifier, password: Boolean = false, tag: String? = null, keyboardType: KeyboardType = KeyboardType.Text, fieldModifier: Modifier = Modifier, onGo: (() -> Unit)? = null, changed: (String) -> Unit) {
+    val fieldColors = TextFieldDefaults.colors(focusedContainerColor = Control, unfocusedContainerColor = Control, focusedIndicatorColor = Accent, unfocusedIndicatorColor = BorderStrong, cursorColor = Accent)
+    val resolvedColors = remember(fieldColors) { fieldColors }
+    val keyboardOptions = remember(password, keyboardType, onGo != null) { KeyboardOptions(autoCorrectEnabled = false, keyboardType = if(password) KeyboardType.Password else keyboardType, imeAction = if(onGo != null) ImeAction.Go else ImeAction.Default) }
+    Column(modifier) { Label(label); TextField(value, changed, singleLine = true, keyboardOptions = keyboardOptions, keyboardActions = KeyboardActions(onGo = { onGo?.invoke() }), visualTransformation = if(password) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None, textStyle = if(label == "Port" || label == "Custom") FieldMonoStyle else FieldUiStyle, colors = resolvedColors, shape = Shape6, modifier = fieldModifier.fillMaxWidth().height(48.dp).then(if(tag != null) Modifier.testTag(tag) else Modifier)) }
+}
+@Composable private fun GEditor(value: String, changed: (String) -> Unit, modifier: Modifier) {
+    val editorColors = TextFieldDefaults.colors(focusedContainerColor = Bg, unfocusedContainerColor = Bg, focusedIndicatorColor = Accent, unfocusedIndicatorColor = Border, cursorColor = Accent)
+    val resolvedColors = remember(editorColors) { editorColors }
+    val keyboardOptions = remember { KeyboardOptions(autoCorrectEnabled = false) }
+    TextField(value, changed, keyboardOptions = keyboardOptions, textStyle = EditorStyle, colors = resolvedColors, shape = Shape0, modifier = modifier)
+}
 @Composable private fun Label(value: String) { Text(value, color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 5.dp)) }
 @Composable private fun Feedback(value: String, color: Color) { Text(value, Modifier.fillMaxWidth().background(color.copy(alpha = .1f), Shape7).border(1.dp, color.copy(alpha = .45f), Shape7).padding(10.dp), color = color, fontSize = 12.sp) }
 @Composable private fun Dot(color: Color, large: Boolean) { Canvas(Modifier.size(if(large) 20.dp else 9.dp)) { drawCircle(color) } }

@@ -52,6 +52,27 @@ thread_local! {
     static LINES: RefCell<Option<(LinesKey, Rc<[LineSpan]>)>> = const { RefCell::new(None) };
 }
 
+pub(super) fn evict_tab_caches(tab_id: u64) {
+    SPANS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.as_ref().is_some_and(|(key, _)| key.0 == tab_id) {
+            *cache = None;
+        }
+    });
+    TARGET.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.as_ref().is_some_and(|entry| entry.key.0 == tab_id) {
+            *cache = None;
+        }
+    });
+    LINES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.as_ref().is_some_and(|(key, _)| key.0 == tab_id) {
+            *cache = None;
+        }
+    });
+}
+
 fn cached_execution_target(
     tab_id: u64,
     engine: DatabaseEngine,
@@ -129,36 +150,6 @@ fn cached_lines(tab_id: u64, revision: u64, text: &str) -> Rc<[LineSpan]> {
         *cache = Some((key, Rc::clone(&lines)));
         lines
     })
-}
-
-fn one_line(s: &str) -> String {
-    const MAX_CHARS: usize = 200;
-    let mut out = String::with_capacity(s.len().min(MAX_CHARS));
-    let mut in_ws = true;
-    let mut count = 0;
-    for ch in s.chars() {
-        if ch.is_whitespace() {
-            if !in_ws {
-                out.push(' ');
-                count += 1;
-                in_ws = true;
-                if count >= MAX_CHARS {
-                    break;
-                }
-            }
-        } else {
-            out.push(ch);
-            count += 1;
-            in_ws = false;
-            if count >= MAX_CHARS {
-                break;
-            }
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
 }
 
 impl Workbench {
@@ -833,16 +824,11 @@ impl Workbench {
             48.0,
             entries.len(),
             |ui, rows| {
-                for entry in &entries[rows] {
-                    let time = entry
-                        .executed_at
-                        .with_timezone(&chrono::Local)
-                        .format("%-I:%M:%S %p")
-                        .to_string();
+                for item in &entries[rows] {
+                    let entry = &item.entry;
                     let outer = ui.allocate_row(48.0);
                     let rect = outer.shrink2(vec2(4.0, 0.0));
-                    let id =
-                        ui.make_id(("history", entry.executed_at.timestamp_micros(), &entry.sql));
+                    let id = item.id;
                     let response = ui.interact(rect, id, Sense::CLICK).on_hover_text_with(|| {
                         format!("{} ms\n\n{}", entry.duration_ms, entry.sql)
                     });
@@ -875,7 +861,7 @@ impl Workbench {
                     p.text_truncated(
                         text_left,
                         rect.top() + 9.0 + font.line_height() / 2.0,
-                        &one_line(&entry.sql),
+                        &item.one_line,
                         font,
                         if hovered {
                             theme::TEXT
@@ -886,7 +872,7 @@ impl Workbench {
                     );
                     p.text(
                         pos2(text_left, rect.top() + 29.0),
-                        time,
+                        &item.time_label,
                         theme::ui(11.0),
                         theme::FAINT,
                     );

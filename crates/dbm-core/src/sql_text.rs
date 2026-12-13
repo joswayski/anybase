@@ -1248,6 +1248,18 @@ fn is_sql_keyword(word: &[u8]) -> bool {
         .is_ok_and(|candidate| SQL_KEYWORDS.binary_search(&candidate).is_ok())
 }
 
+fn contains_case_insensitive(haystack: &str, lower_needle: &str, needle_is_ascii: bool) -> bool {
+    if needle_is_ascii && haystack.is_ascii() {
+        let needle = lower_needle.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+    } else {
+        haystack.to_lowercase().contains(lower_needle)
+    }
+}
+
 /// Keeps nodes whose name contains `query` (case-insensitive) plus the
 /// branches that lead to them. A matching branch keeps all of its children.
 pub fn filter_schema_nodes(nodes: &[SchemaNode], query: &str) -> Vec<SchemaNode> {
@@ -1255,14 +1267,15 @@ pub fn filter_schema_nodes(nodes: &[SchemaNode], query: &str) -> Vec<SchemaNode>
     if query.is_empty() {
         return nodes.to_vec();
     }
-    fn visit(nodes: &[SchemaNode], query: &str) -> Vec<SchemaNode> {
+    let query_is_ascii = query.is_ascii();
+    fn visit(nodes: &[SchemaNode], query: &str, query_is_ascii: bool) -> Vec<SchemaNode> {
         nodes
             .iter()
             .filter_map(|node| {
-                if node.name.to_lowercase().contains(query) {
+                if contains_case_insensitive(&node.name, query, query_is_ascii) {
                     return Some(node.clone());
                 }
-                let children = visit(&node.children, query);
+                let children = visit(&node.children, query, query_is_ascii);
                 (!children.is_empty()).then(|| SchemaNode {
                     name: node.name.clone(),
                     kind: node.kind.clone(),
@@ -1273,7 +1286,7 @@ pub fn filter_schema_nodes(nodes: &[SchemaNode], query: &str) -> Vec<SchemaNode>
             })
             .collect()
     }
-    visit(nodes, &query)
+    visit(nodes, &query, query_is_ascii)
 }
 
 /// Converts a UTF-16 code unit offset (as `NSString`/`NSRange` use) to a
@@ -1560,11 +1573,21 @@ pub fn csv_line<'a>(values: impl IntoIterator<Item = &'a Value>) -> String {
 
 /// A header plus rows, newline-separated, as the desktop app copies them.
 pub fn csv_document(columns: &[String], rows: &[Vec<Value>]) -> String {
-    let mut out = Vec::with_capacity((rows.len() + 1) * columns.len().max(1) * 12);
+    csv_document_rows(columns, rows.iter().map(|row| row.iter()), rows.len())
+}
+
+/// Like [`csv_document`], but accepts any iterator of borrowed row cell
+/// iterators so callers with sparse staged edits avoid cloning every row.
+pub fn csv_document_rows<'a, R, I>(columns: &[String], rows: I, row_hint: usize) -> String
+where
+    I: IntoIterator<Item = R>,
+    R: IntoIterator<Item = &'a Value>,
+{
+    let mut out = Vec::with_capacity((row_hint + 1) * columns.len().max(1) * 12);
     let _ = write_csv_header(&mut out, columns);
     for row in rows {
         out.push(b'\n');
-        let _ = write_csv_line(&mut out, row.iter().take(columns.len()));
+        let _ = write_csv_line(&mut out, row.into_iter().take(columns.len()));
     }
     String::from_utf8(out).expect("CSV output is valid UTF-8")
 }

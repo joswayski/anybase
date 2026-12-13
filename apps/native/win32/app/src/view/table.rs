@@ -1554,23 +1554,28 @@ fn data_grid(
         );
         return;
     }
-    let numeric: Vec<bool> = columns
-        .iter()
-        .map(|c| numeric_column(&c.data_type))
-        .collect();
+    if state.numeric_columns.len() != columns.len() {
+        state.numeric_columns = columns
+            .iter()
+            .map(|c| numeric_column(&c.data_type))
+            .collect();
+    }
+    if state.default_widths.len() != columns.len() {
+        state.default_widths = columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let key = is_primary_key_column(state, page, i);
+                header_fit_width(ui, &c.name, &c.data_type, key)
+            })
+            .collect();
+    }
     let sortable = !state.is_query_result();
     let order = sortable.then(|| state.effective_order()).flatten();
     let action_id = cx.id("column-action");
     let action: Option<usize> = ui.ctx.data(action_id);
-    let defaults: Vec<f32> = columns
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let key = is_primary_key_column(state, page, i);
-            header_fit_width(ui, &c.name, &c.data_type, key)
-        })
-        .collect();
-    let mut widths: Vec<f32> = defaults
+    let mut widths: Vec<f32> = state
+        .default_widths
         .iter()
         .enumerate()
         .map(|(i, default)| {
@@ -1756,7 +1761,7 @@ fn data_grid(
                     value,
                     color,
                     deleted,
-                    numeric[column],
+                    st.numeric_columns[column],
                     pending.is_none(),
                 ) {
                     events.borrow_mut().copied_cell = true;
@@ -1776,7 +1781,7 @@ fn data_grid(
     }
     // Widths dragged this frame persist; collapsed columns keep theirs.
     for (i, w) in widths.iter().enumerate() {
-        if !state.collapsed_columns.contains(&i) && (*w - defaults[i]).abs() > 0.5 {
+        if !state.collapsed_columns.contains(&i) && (*w - state.default_widths[i]).abs() > 0.5 {
             state.widths.insert(i, *w);
         }
     }

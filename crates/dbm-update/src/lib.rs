@@ -348,33 +348,37 @@ pub fn day_label(timestamp: &str) -> Option<String> {
         .then(|| format!("{name} {day}, {year}"))
 }
 
-fn tls_config() -> std::sync::Arc<rustls::ClientConfig> {
+fn tls_config() -> ureq::tls::TlsConfig {
     let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in rustls_native_certs::load_native_certs().certs {
-        let _ = roots.add(cert);
-    }
-    if roots.is_empty() {
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    }
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("default TLS protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    std::sync::Arc::new(config)
+    let native_certs: Vec<ureq::tls::Certificate<'static>> =
+        rustls_native_certs::load_native_certs()
+            .certs
+            .into_iter()
+            .map(|cert| ureq::tls::Certificate::from_der(cert.as_ref()).to_owned())
+            .collect();
+    let roots = if native_certs.is_empty() {
+        ureq::tls::RootCerts::WebPki
+    } else {
+        ureq::tls::RootCerts::new_with_certs(&native_certs)
+    };
+    ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(provider)
+        .root_certs(roots)
+        .build()
 }
 
 fn agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
+        ureq::Agent::config_builder()
             .tls_config(tls_config())
-            .timeout_connect(Duration::from_secs(15))
-            .timeout_read(Duration::from_secs(60))
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_per_read(Some(Duration::from_secs(60)))
             .user_agent(concat!("dbm-native/", env!("CARGO_PKG_VERSION")))
             .build()
+            .into()
     })
 }
 
@@ -399,7 +403,8 @@ fn fetch_manifest() -> Result<Manifest, String> {
         .get(&debug_override("DBM_UPDATE_MANIFEST", MANIFEST_URL))
         .call()
         .map_err(|error| format!("Couldn't reach the update channel: {error}"))?
-        .into_string()
+        .into_body()
+        .read_to_string()
         .map_err(|error| format!("Couldn't read the update manifest: {error}"))?;
     serde_json::from_str::<Manifest>(&body)
         .map(|manifest| manifest.for_os(os()))
@@ -653,7 +658,9 @@ fn fetch(url: &str, limit: u64) -> Result<Vec<u8>, String> {
         .call()
         .map_err(|error| format!("Couldn't download the update: {error}"))?;
     let declared = response
-        .header("Content-Length")
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
     if declared.is_some_and(|len| len > limit) {
         return Err("The update is larger than expected; it was not installed.".into());
@@ -664,6 +671,7 @@ fn fetch(url: &str, limit: u64) -> Result<Vec<u8>, String> {
         .min(1024 * 1024);
     let mut data = Vec::with_capacity(capacity);
     response
+        .into_body()
         .into_reader()
         .take(limit + 1)
         .read_to_end(&mut data)
@@ -714,7 +722,9 @@ fn fetch_verified_to_file(
         .call()
         .map_err(|error| format!("Couldn't download the update: {error}"))?;
     let declared = response
-        .header("Content-Length")
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
     if declared.is_some_and(|len| len > limit) {
         return Err("The update is larger than expected; it was not installed.".into());
@@ -731,7 +741,7 @@ fn fetch_verified_to_file(
         let file = std::fs::File::create(&temp_path)
             .map_err(|error| format!("Couldn't save the update: {error}"))?;
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
-        let mut reader = response.into_reader().take(limit + 1);
+        let mut reader = response.into_body().into_reader().take(limit + 1);
         let mut buf = vec![0u8; 64 * 1024];
         let mut total = 0u64;
         loop {

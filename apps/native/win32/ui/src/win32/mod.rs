@@ -194,6 +194,7 @@ pub(crate) struct State {
     frame_log: Option<(PathBuf, f64, u64)>,
     last_list: Option<DisplayList>,
     last_ime_rect: Option<Rect>,
+    last_mouse_lp: Option<LPARAM>,
 }
 
 thread_local! {
@@ -336,6 +337,7 @@ pub fn run(options: Options, make: impl FnOnce(Waker) -> Box<dyn App>) -> Result
                 frame_log: std::env::var_os("DBM_FRAME_LOG").map(|p| (PathBuf::from(p), 0.0, 0)),
                 last_list: None,
                 last_ime_rect: None,
+                last_mouse_lp: None,
             })
         });
         // The first frame renders before the window shows, so it never
@@ -491,16 +493,19 @@ impl State {
             let out = self.ctx.end_frame();
             let rerun = out.rerun;
             let close = out.close;
-            if let Some(prev) = output.replace(out) {
-                self.ctx.recycle_list(prev.list);
-            }
             if close_requested && pass == 0 && close {
+                self.ctx.recycle_list(out.list);
                 self.close();
                 return;
             }
-            if !rerun {
-                break;
+            if rerun && pass + 1 < 4 {
+                self.ctx.recycle_list(out.list);
+                continue;
             }
+            if let Some(prev) = output.replace(out) {
+                self.ctx.recycle_list(prev.list);
+            }
+            break;
         }
         let Some(out) = output else { return };
         let changed = self.last_list.as_ref() != Some(&out.list);
@@ -849,14 +854,18 @@ unsafe fn handle(s: &mut State, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRES
                     if let Some(r) = &mut s.renderer {
                         r.park();
                     }
-                    s.last_list = None;
+                    if let Some(old) = s.last_list.take() {
+                        s.ctx.recycle_list(old);
+                    }
                 } else if w > 0 && h > 0 {
                     s.minimized = false;
                     s.size_px = (w, h);
                     if let Some(r) = &mut s.renderer {
                         r.resize(w, h);
                     }
-                    s.last_list = None;
+                    if let Some(old) = s.last_list.take() {
+                        s.ctx.recycle_list(old);
+                    }
                     // Resizing runs a modal loop: draw now without waiting for VSync.
                     s.frame_with_sync(false);
                 }
@@ -886,7 +895,9 @@ unsafe fn handle(s: &mut State, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRES
                         r.resize(w as u32, h as u32);
                     }
                 }
-                s.last_list = None;
+                if let Some(old) = s.last_list.take() {
+                    s.ctx.recycle_list(old);
+                }
                 s.frame_with_sync(false);
                 Some(LRESULT(0))
             }
@@ -923,12 +934,17 @@ unsafe fn handle(s: &mut State, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRES
                     let _ = TrackMouseEvent(&mut tme);
                     s.tracking = true;
                 }
+                if s.last_mouse_lp == Some(lp) {
+                    return Some(LRESULT(0));
+                }
+                s.last_mouse_lp = Some(lp);
                 let p = s.dip(lp);
                 s.push(Event::PointerMoved(p));
                 Some(LRESULT(0))
             }
             WM_MOUSELEAVE => {
                 s.tracking = false;
+                s.last_mouse_lp = None;
                 s.push(Event::PointerGone);
                 Some(LRESULT(0))
             }

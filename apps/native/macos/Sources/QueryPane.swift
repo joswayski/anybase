@@ -19,18 +19,35 @@ final class SQLTextView: NSTextView {
     private var completing = false
     private var cachedCompletion: (range: NSRange, items: [String])?
     private var lastCurrentLineRect: NSRect?
-    private var cachedTargetKey: (engine: Engine, text: String, selection: NSRange)?
+    private var editVersion: UInt64 = 0
+    private var cachedTargetKey: (engine: Engine, editVersion: UInt64, selection: NSRange)?
     private var cachedTarget: Helpers.Target?
     private var highlightWorkItem: DispatchWorkItem?
     private var targetWorkItem: DispatchWorkItem?
     private var highlightGeneration: UInt64 = 0
     private var targetGeneration: UInt64 = 0
+    private let generationLock = NSLock()
+    private var latestHighlightGeneration: UInt64 = 0
+    private var latestTargetGeneration: UInt64 = 0
     private static let analysisQueue = DispatchQueue(label: "dbm.native.sql.analysis", qos: .userInitiated)
     private static let asyncThreshold = 4096
     private static let currentLineFill = NSColor(white: 1, alpha: 0.025)
     private static let activeBandFill = Graphite.accent.withAlphaComponent(0.05)
     private static let activeBandRule = Graphite.accent.withAlphaComponent(0.2)
     private static let activeBandEdge = Graphite.accent.withAlphaComponent(0.5)
+
+    private var rawNSString: NSString {
+        textStorage?.mutableString ?? (string as NSString)
+    }
+
+    func bumpEditVersion() {
+        editVersion &+= 1
+    }
+
+    override func didChangeText() {
+        editVersion &+= 1
+        super.didChangeText()
+    }
 
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -45,7 +62,7 @@ final class SQLTextView: NSTextView {
         super.keyDown(with: event)
         if let characters = event.characters, characters.count == 1, characters.first!.isLetter, flags.isDisjoint(with: [.command, .control]) {
             let range = rangeForUserCompletion
-            let prefix = range.location == NSNotFound ? "" : (string as NSString).substring(with: range)
+            let prefix = range.location == NSNotFound ? "" : rawNSString.substring(with: range)
             // Only open the list when something matches, so typing never beeps.
             if range.length >= 2, !completing {
                 let items = Helpers.completions(engine: engine, prefix: prefix)
@@ -70,7 +87,7 @@ final class SQLTextView: NSTextView {
             super.insertText(insertString, replacementRange: replacementRange)
             return
         }
-        let text = string as NSString
+        let text = rawNSString
         let selection = selectedRange()
         let end = NSMaxRange(selection)
         let next = end < text.length ? text.substring(with: NSRange(location: end, length: 1)) : ""
@@ -101,7 +118,7 @@ final class SQLTextView: NSTextView {
     /// Backspace inside an empty pair removes both halves.
     override func deleteBackward(_ sender: Any?) {
         let selection = selectedRange()
-        let text = string as NSString
+        let text = rawNSString
         if selection.length == 0, selection.location > 0, selection.location < text.length {
             let previous = text.substring(with: NSRange(location: selection.location - 1, length: 1))
             let next = text.substring(with: NSRange(location: selection.location, length: 1))
@@ -118,7 +135,7 @@ final class SQLTextView: NSTextView {
     /// Command+/ toggles `-- ` line comments on the selected lines.
     @objc func toggleComment(_ sender: Any?) {
         guard engine != .redis else { return }
-        let text = string as NSString
+        let text = rawNSString
         let selection = selectedRange()
         let lines = text.lineRange(for: selection)
         let block = text.substring(with: lines)
@@ -167,10 +184,10 @@ final class SQLTextView: NSTextView {
     /// The line holding the insertion point, in view coordinates.
     var currentLineRect: NSRect? {
         guard let layoutManager else { return nil }
-        let text = string as NSString
+        let text = rawNSString
         let location = min(selectedRange().location, text.length)
         let origin = textContainerOrigin
-        if location == text.length, text.length == 0 || text.hasSuffix("\n") {
+        if location == text.length, text.length == 0 || text.character(at: text.length - 1) == 0x0a {
             let extra = layoutManager.extraLineFragmentRect
             guard !extra.isEmpty else { return nil }
             return NSRect(x: 0, y: extra.minY + origin.y, width: bounds.width, height: extra.height)
@@ -185,7 +202,7 @@ final class SQLTextView: NSTextView {
         if let cached = cachedCompletion, NSEqualRanges(cached.range, charRange) {
             return cached.items
         }
-        return Helpers.completions(engine: engine, prefix: (string as NSString).substring(with: charRange))
+        return Helpers.completions(engine: engine, prefix: rawNSString.substring(with: charRange))
     }
 
     func scheduleRehighlight() {
@@ -209,6 +226,9 @@ final class SQLTextView: NSTextView {
         guard let storage = textStorage, let layoutManager else { return }
         highlightGeneration &+= 1
         let generation = highlightGeneration
+        generationLock.lock()
+        latestHighlightGeneration = generation
+        generationLock.unlock()
         let currentEngine = engine
         let text = string
         let length = storage.length
@@ -217,6 +237,11 @@ final class SQLTextView: NSTextView {
             return
         }
         Self.analysisQueue.async { [weak self] in
+            guard let self else { return }
+            self.generationLock.lock()
+            let current = self.latestHighlightGeneration
+            self.generationLock.unlock()
+            guard current == generation else { return }
             let tokens = Helpers.highlight(engine: currentEngine, text: text)
             DispatchQueue.main.async {
                 guard let self, self.highlightGeneration == generation,
@@ -247,9 +272,9 @@ final class SQLTextView: NSTextView {
     /// Large documents analyze asynchronously unless `synchronous` is true.
     @discardableResult
     func updateActiveStatement(synchronous: Bool = false) -> Helpers.Target? {
-        let currentText = string
         let currentSelection = selectedRange()
-        if let key = cachedTargetKey, key.engine == engine, key.selection == currentSelection, key.text == currentText {
+        let currentVersion = editVersion
+        if let key = cachedTargetKey, key.engine == engine, key.editVersion == currentVersion, key.selection == currentSelection {
             applyActiveRange(from: cachedTarget)
             return cachedTarget
         }
@@ -257,10 +282,14 @@ final class SQLTextView: NSTextView {
         targetWorkItem = nil
         targetGeneration &+= 1
         let generation = targetGeneration
+        generationLock.lock()
+        latestTargetGeneration = generation
+        generationLock.unlock()
         let currentEngine = engine
-        if synchronous || (currentText as NSString).length <= Self.asyncThreshold {
-            let target = Helpers.executionTarget(engine: currentEngine, text: currentText, selection: currentSelection)
-            cachedTargetKey = (currentEngine, currentText, currentSelection)
+        let length = textStorage?.length ?? (string as NSString).length
+        if synchronous || length <= Self.asyncThreshold {
+            let target = Helpers.executionTarget(engine: currentEngine, text: string, selection: currentSelection)
+            cachedTargetKey = (currentEngine, currentVersion, currentSelection)
             cachedTarget = target
             applyActiveRange(from: target)
             return target
@@ -268,11 +297,17 @@ final class SQLTextView: NSTextView {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.targetGeneration == generation else { return }
             self.targetWorkItem = nil
+            let textSnapshot = self.string
             Self.analysisQueue.async { [weak self] in
-                let target = Helpers.executionTarget(engine: currentEngine, text: currentText, selection: currentSelection)
+                guard let self else { return }
+                self.generationLock.lock()
+                let current = self.latestTargetGeneration
+                self.generationLock.unlock()
+                guard current == generation else { return }
+                let target = Helpers.executionTarget(engine: currentEngine, text: textSnapshot, selection: currentSelection)
                 DispatchQueue.main.async {
                     guard let self, self.targetGeneration == generation else { return }
-                    self.cachedTargetKey = (currentEngine, currentText, currentSelection)
+                    self.cachedTargetKey = (currentEngine, currentVersion, currentSelection)
                     self.cachedTarget = target
                     self.applyActiveRange(from: target)
                     self.onActiveStatementUpdated?()
@@ -295,7 +330,7 @@ final class SQLTextView: NSTextView {
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
         // `.cm-activeLine`.
-        if let line = currentLineRect {
+        if let line = currentLineRect, rect.intersects(line) {
             Self.currentLineFill.setFill()
             line.fill()
         }
@@ -308,6 +343,7 @@ final class SQLTextView: NSTextView {
         let union = first.union(last)
         let origin = textContainerOrigin
         let band = NSRect(x: 0, y: union.minY + origin.y, width: bounds.width, height: union.height)
+        guard rect.intersects(band) else { return }
         // `.cm-active-sql-line`: a faint band, a left bar, and hairlines above
         // and below the statement.
         Self.activeBandFill.setFill()
@@ -389,7 +425,7 @@ final class LineNumberRuler: NSRulerView {
             Self.activeLineFill.setFill()
             NSRect(x: 0, y: top, width: bounds.width - 1, height: line.height).fill()
         }
-        let text = editor.string as NSString
+        let text: NSString = editor.textStorage?.mutableString ?? (editor.string as NSString)
         let visible = editor.visibleRect
         let glyphs = layoutManager.glyphRange(forBoundingRect: visible, in: container)
         let characters = layoutManager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
@@ -409,7 +445,7 @@ final class LineNumberRuler: NSRulerView {
             line += 1
             index = NSMaxRange(lineRange)
         }
-        if text.length == 0 || (text.hasSuffix("\n") && NSMaxRange(characters) >= text.length) {
+        if text.length == 0 || (text.character(at: text.length - 1) == 0x0a && NSMaxRange(characters) >= text.length) {
             draw(line, layoutManager.extraLineFragmentRect.isEmpty
                  ? NSRect(x: 0, y: 0, width: 0, height: 17) : layoutManager.extraLineFragmentRect)
         }
@@ -763,25 +799,28 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
         let target = editor.updateActiveStatement()
         let engine = host?.engine(of: tab) ?? .postgres
         let exporting = host?.isExporting(tab) ?? false
-        runButton.title = running == "run" ? "Running…"
+        let nextRunTitle = running == "run" ? "Running…"
             : target?.selection == true ? "Run selection" : engine == .redis ? "Run command" : "Run statement"
+        if runButton.title != nextRunTitle { runButton.title = nextRunTitle }
         runButton.isEnabled = running == nil && !exporting && target != nil
         selectionRunButton.isHidden = target?.selection != true
         selectionRunButton.isEnabled = running == nil && !exporting
     }
 
     func reload() {
-        titleLabel.stringValue = tab.title
+        if titleLabel.stringValue != tab.title { titleLabel.stringValue = tab.title }
         let running = host?.isRunning(tab)
         let exporting = host?.isExporting(tab) ?? false
         updateEditorActions()
-        refreshButton.title = running == "refresh" ? "Refreshing…" : "Refresh"
+        let nextRefreshTitle = running == "refresh" ? "Refreshing…" : "Refresh"
+        if refreshButton.title != nextRefreshTitle { refreshButton.title = nextRefreshTitle }
         refreshButton.isEnabled = running == nil && !exporting && tab.lastExecuted != nil && !(embeddedPane?.tab.dirty ?? false)
         refreshButton.toolTip = tab.lastExecuted != nil
             ? "Run the last statement again" : "Run a statement first to enable refresh"
         copyButton.isEnabled = running == nil && !exporting
         exportButton.isEnabled = running == nil && !exporting
-        exportButton.title = exporting ? "Saving…" : "Save CSV"
+        let nextExportTitle = exporting ? "Saving…" : "Save CSV"
+        if exportButton.title != nextExportTitle { exportButton.title = nextExportTitle }
         reloadHistory()
         reloadResult()
     }
@@ -885,6 +924,7 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
 
     private func load(sql: String) {
         editor.string = sql
+        editor.bumpEditVersion()
         tab.sql = sql
         (editorScroll.verticalRulerView as? LineNumberRuler)?.invalidateLineCache()
         editor.rehighlight()

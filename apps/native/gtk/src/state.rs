@@ -17,7 +17,7 @@ use dbm_core::models::{
     SaveProfileInput, SchemaNode, TablePage, TablePageRequest, TlsMode, WorkspaceInfo,
 };
 use dbm_core::sql_text::{
-    csv_document, describe_schema_refresh, requires_confirmation, resolve_full_table_select,
+    csv_document_rows, describe_schema_refresh, requires_confirmation, resolve_full_table_select,
     safe_file_name,
 };
 use dbm_desktop::worker::{Command, ExportRequest, Lane, Payload, RequestId, Work, Worker};
@@ -656,17 +656,21 @@ impl TableState {
             .iter()
             .map(|c| c.name.clone())
             .collect();
-        let values: Vec<Vec<Value>> = rows
-            .filter_map(|i| {
+        let (lower, upper) = rows.size_hint();
+        let row_hint = upper.unwrap_or(lower).min(page.rows.len());
+        csv_document_rows(
+            &columns,
+            rows.filter_map(|i| {
                 let row = page.rows.get(i)?;
                 Some(
                     self.pending
                         .get(&i)
-                        .map_or_else(|| row.clone(), |p| p.changes.clone()),
+                        .map_or(row.as_slice(), |p| p.changes.as_slice())
+                        .iter(),
                 )
-            })
-            .collect();
-        csv_document(&columns, &values)
+            }),
+            row_hint,
+        )
     }
 
     pub fn copyable_rows(&self) -> Vec<usize> {

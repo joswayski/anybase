@@ -24,8 +24,7 @@ rustls.workspace = true
 rustls-native-certs.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
-webpki-roots.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 
 # Rebuilt AppImages: reading the installed image's squashfs and writing a new one.
 [target.'cfg(target_os = "linux")'.dependencies]

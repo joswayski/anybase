@@ -33,6 +33,8 @@ pub struct View {
     tab_counts: HashMap<u64, (usize, usize)>,
     /// Connected profiles drawn last frame; disconnecting cleans up their UI state.
     profile_ids: Vec<Uuid>,
+    /// Whether the connection profile dialog was open on the previous frame.
+    had_profile_form: bool,
 }
 
 impl View {
@@ -44,6 +46,7 @@ impl View {
             tab_ids: Vec::new(),
             tab_counts: HashMap::new(),
             profile_ids: Vec::new(),
+            had_profile_form: false,
         };
         view.app.sidebar_collapsed = view.store.get(store::SIDEBAR_COLLAPSED) == Some("true");
         if let Some(w) = view
@@ -143,6 +146,7 @@ impl View {
             for &closed in self.tab_ids.iter().filter(|id| !open.contains(id)) {
                 let (max_cols, max_filters) = self.tab_counts.remove(&closed).unwrap_or((0, 0));
                 ui.ctx.remove_data(Id::new(("sql-editor", closed)));
+                query::evict_tab_caches(closed);
                 ui.ctx.remove_data(Id::new(("result-widths", closed)));
                 ui.ctx
                     .remove_data(Id::new(("result", closed)).with("scroll"));
@@ -200,12 +204,33 @@ impl View {
             {
                 ui.ctx.remove_data(Id::new(("history-scroll", closed)));
                 ui.ctx.remove_data(Id::new(("schema-filter", closed)));
+                sidebar::evict_profile_cache(closed);
                 let db_id = Id::new(("db", closed));
                 ui.ctx.remove_data(db_id.with("height"));
                 ui.ctx.remove_data(db_id.with("scroll"));
             }
             self.profile_ids = app.workspaces.keys().copied().collect();
         }
+        let has_profile_form = app.profile_form.is_some();
+        if self.had_profile_form && !has_profile_form {
+            for name in [
+                "profile-url-preview",
+                "profile-import-url",
+                "profile-name",
+                "profile-host",
+                "profile-port",
+                "profile-user",
+                "profile-db",
+                "profile-password",
+                "profile-ca",
+            ] {
+                ui.ctx.remove_data(Id::new(name));
+            }
+            let tls_id = Id::new("profile-tls");
+            ui.ctx.remove_data(tls_id.with("height"));
+            ui.ctx.remove_data(tls_id.with("scroll"));
+        }
+        self.had_profile_form = has_profile_form;
         self.persist(ui.ctx.primary_down());
     }
 

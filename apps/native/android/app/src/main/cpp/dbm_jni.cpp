@@ -165,7 +165,8 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_dbm_nativeapp_NativeBridge_call
         if (size < 0) return nullptr;
         uint8_t stack[1024];
         std::vector<uint8_t> heap;
-        BufferScrubber scrubber{stack, sizeof(stack), &heap};
+        const size_t stackLen = size <= static_cast<jsize>(sizeof(stack)) ? static_cast<size_t>(size) : 0;
+        BufferScrubber scrubber{stack, stackLen, &heap};
         uint8_t *buf = stack;
         if (size > static_cast<jsize>(sizeof(stack))) {
             heap.resize(static_cast<size_t>(size));

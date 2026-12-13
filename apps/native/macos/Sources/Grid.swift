@@ -407,7 +407,7 @@ final class GridCellView: NSView {
     var value: Any = NSNull() {
         didSet {
             isNullValue = value is NSNull
-            previewText = Self.makePreview(value)
+            previewText = nil
             needsDisplay = true
         }
     }
@@ -423,7 +423,7 @@ final class GridCellView: NSView {
     }
     var onCopy: (() -> Void)?
     private var isNullValue = true
-    private var previewText = "NULL"
+    private var previewText: String?
     private var hovering = false
     /// While a header's collapse/expand control is hovered, other columns
     /// dim and the target column is washed, as `.column-action-*` does.
@@ -570,33 +570,20 @@ final class GridCellView: NSView {
     override func prepareForReuse() {
         super.prepareForReuse()
         hovering = false
+        previewText = nil
+        copyButton?.cancelCopyFlash()
         copyButton?.isHidden = true
         columnAction = .none
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.filter { $0.owner === self }.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
-                                       owner: self, userInfo: nil))
-        hovering = window.map { visibleRect.contains(convert($0.mouseLocationOutsideOfEventStream, from: nil)) } ?? false
+    func setHovered(_ next: Bool) {
+        guard hovering != next else { return }
+        hovering = next
         if hovering && !collapsed {
             ensureCopyButton().isHidden = false
         } else {
             copyButton?.isHidden = collapsed || copyButton?.isFlashingCopied != true
         }
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        hovering = true
-        if !collapsed {
-            ensureCopyButton().isHidden = false
-        }
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        hovering = false
-        copyButton?.isHidden = copyButton?.isFlashingCopied != true
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -616,11 +603,16 @@ final class GridCellView: NSView {
             dots.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2))
             return
         }
+        let preview = previewText ?? {
+            let computed = Self.makePreview(value)
+            previewText = computed
+            return computed
+        }()
         let bits = (deleted ? 16 : 0) | (isNullValue ? 8 : 0) | (modified ? 4 : 0) | (rightAligned ? 2 : 0) | (dimmed ? 1 : 0)
         let height = Graphite.mono12LineHeight
-        (previewText as NSString).draw(with: NSRect(x: 10, y: (bounds.height - height) / 2, width: bounds.width - 46, height: height),
-                                       options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-                                       attributes: Self.cellAttributes[bits])
+        (preview as NSString).draw(with: NSRect(x: 10, y: (bounds.height - height) / 2, width: bounds.width - 46, height: height),
+                                   options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                                   attributes: Self.cellAttributes[bits])
     }
 
     override func accessibilityRole() -> NSAccessibility.Role? { .cell }
@@ -640,6 +632,7 @@ final class GridTableView: NSTableView {
     /// The row under the pointer, or nil when it leaves the grid.
     var onHoverRow: ((Int?) -> Void)?
     private var hoveredRow: Int?
+    private var hoveredCell: (row: Int, col: Int)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -677,13 +670,21 @@ final class GridTableView: NSTableView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         trackingAreas.filter { $0.owner === self }.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
                                        owner: self, userInfo: nil))
     }
 
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
-        let row = self.row(at: convert(event.locationInWindow, from: nil))
+        let point = convert(event.locationInWindow, from: nil)
+        let row = self.row(at: point)
+        let col = self.column(at: point)
+        let nextCell: (row: Int, col: Int)? = (row >= 0 && col >= 0) ? (row, col) : nil
+        if hoveredCell?.row != nextCell?.row || hoveredCell?.col != nextCell?.col {
+            setHoveredCell(hoveredCell, false)
+            hoveredCell = nextCell
+            setHoveredCell(nextCell, true)
+        }
         let hovered = row >= 0 ? row : nil
         guard hovered != hoveredRow else { return }
         setHovered(hoveredRow, false)
@@ -694,9 +695,16 @@ final class GridTableView: NSTableView {
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
+        setHoveredCell(hoveredCell, false)
+        hoveredCell = nil
         setHovered(hoveredRow, false)
         hoveredRow = nil
         onHoverRow?(nil)
+    }
+
+    private func setHoveredCell(_ cell: (row: Int, col: Int)?, _ hovered: Bool) {
+        guard let cell, cell.row >= 0, cell.row < numberOfRows, cell.col >= 0, cell.col < numberOfColumns else { return }
+        (view(atColumn: cell.col, row: cell.row, makeIfNecessary: false) as? GridCellView)?.setHovered(hovered)
     }
 
     private func setHovered(_ row: Int?, _ hovered: Bool) {

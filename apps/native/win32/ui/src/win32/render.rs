@@ -502,7 +502,7 @@ impl Renderer {
         };
         unsafe {
             self.dc.SetTarget(&bmp);
-            self.draw(list, scale, clear);
+            self.draw(list, self.size, scale, clear);
             let result = self.dc.EndDraw(None, None);
             self.dc.SetTarget(None);
             if result.is_err() {
@@ -518,8 +518,10 @@ impl Renderer {
         Ok(())
     }
 
-    unsafe fn draw(&self, list: &DisplayList, scale: f32, clear: Color32) {
+    unsafe fn draw(&self, list: &DisplayList, viewport_px: (u32, u32), scale: f32, clear: Color32) {
         let dc = &self.dc;
+        let vw = viewport_px.0 as f32 / scale.max(0.01);
+        let vh = viewport_px.1 as f32 / scale.max(0.01);
         unsafe {
             dc.SetDpi(96.0 * scale, 96.0 * scale);
             dc.BeginDraw();
@@ -527,15 +529,26 @@ impl Renderer {
             dc.Clear(Some(&color(clear)));
             let mut clip: Option<Rect> = None;
             for item in list.iter() {
-                if clip != Some(item.clip) {
+                let needed = if item.clip.min.x <= 0.0
+                    && item.clip.min.y <= 0.0
+                    && item.clip.max.x >= vw
+                    && item.clip.max.y >= vh
+                {
+                    None
+                } else {
+                    Some(item.clip)
+                };
+                if clip != needed {
                     if clip.is_some() {
                         dc.PopAxisAlignedClip();
                     }
-                    let c = item.clip.intersect(Rect::from_ltrb(-1e5, -1e5, 1e5, 1e5));
-                    dc.PushAxisAlignedClip(&rectf(c), D2D1_ANTIALIAS_MODE_ALIASED);
-                    clip = Some(item.clip);
+                    if let Some(c) = needed {
+                        let c = c.intersect(Rect::from_ltrb(-1e5, -1e5, 1e5, 1e5));
+                        dc.PushAxisAlignedClip(&rectf(c), D2D1_ANTIALIAS_MODE_ALIASED);
+                    }
+                    clip = needed;
                 }
-                self.shape(&item.shape);
+                self.shape(list, &item.shape);
             }
             if clip.is_some() {
                 dc.PopAxisAlignedClip();
@@ -548,7 +561,7 @@ impl Renderer {
         &self.brush
     }
 
-    unsafe fn shape(&self, shape: &Shape) {
+    unsafe fn shape(&self, list: &DisplayList, shape: &Shape) {
         let dc = &self.dc;
         unsafe {
             match shape {
@@ -661,7 +674,10 @@ impl Renderer {
                     underline,
                     strikethrough,
                 } => {
-                    if let Ok(layout) = self.text.layout(text, *font, *underline, *strikethrough) {
+                    if let Ok(layout) =
+                        self.text
+                            .layout(list.text(*text), *font, *underline, *strikethrough)
+                    {
                         dc.DrawTextLayout(
                             pt(*pos),
                             &layout,
@@ -855,7 +871,7 @@ impl Renderer {
             let size = D2D_SIZE_U { width, height };
             let target = self.dc.CreateBitmap(size, None, 0, &props)?;
             self.dc.SetTarget(&target);
-            self.draw(list, scale, clear);
+            self.draw(list, (width, height), scale, clear);
             self.dc.EndDraw(None, None)?;
             self.dc.SetTarget(None);
             let cpu_props = D2D1_BITMAP_PROPERTIES1 {

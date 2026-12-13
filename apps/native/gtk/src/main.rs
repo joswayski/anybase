@@ -71,10 +71,26 @@ fn main() -> gtk::glib::ExitCode {
 /// icon only from themed sizes, so an unthemed `dbm.png` would be ignored.
 fn icon_directory() -> Option<std::path::PathBuf> {
     const ICON: &[u8] = include_bytes!("../../icons/icon.png");
+    const fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let mut i = 0;
+        while i < bytes.len() {
+            hash ^= bytes[i] as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            i += 1;
+        }
+        hash
+    }
     let root = fonts::cache_directory()?.join("icons");
     let directory = root.join("hicolor/512x512/apps");
     let path = directory.join("dbm.png");
-    if std::fs::read(&path).ok().as_deref() != Some(ICON) {
+    let stamp = directory.join(".dbm.png.stamp");
+    let expected_stamp = format!("{:016x}", fnv1a(ICON));
+    let up_to_date = std::fs::read_to_string(&stamp).ok().as_deref() == Some(&expected_stamp)
+        && std::fs::metadata(&path)
+            .map(|m| m.len() == ICON.len() as u64)
+            .unwrap_or(false);
+    if !up_to_date && std::fs::read(&path).ok().as_deref() != Some(ICON) {
         std::fs::create_dir_all(&directory).ok()?;
         let staged = directory.join(format!("dbm.{}.png.tmp", std::process::id()));
         if std::fs::write(&staged, ICON).is_err() {
@@ -85,6 +101,9 @@ fn icon_directory() -> Option<std::path::PathBuf> {
             let _ = std::fs::remove_file(&staged);
             return None;
         }
+    }
+    if !up_to_date {
+        let _ = std::fs::write(&stamp, expected_stamp);
     }
     Some(root)
 }

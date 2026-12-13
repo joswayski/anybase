@@ -59,6 +59,19 @@ final class GButton: NSButton {
         }
     }
 
+    /// Immediately cancels any active copied checkmark flash (used on cell reuse).
+    func cancelCopyFlash() {
+        copiedTimer?.invalidate()
+        copiedTimer = nil
+        if let saved = savedCopyState {
+            savedCopyState = nil
+            title = saved.title
+            icon = saved.icon
+            tint = saved.tint
+            toolTip = saved.toolTip
+        }
+    }
+
     init(_ title: String = "", icon: Icon? = nil, style: Style = .secondary, shortcut: String? = nil,
          tooltip: String? = nil, handler: (() -> Void)? = nil) {
         self.style = style

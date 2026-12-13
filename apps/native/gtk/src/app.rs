@@ -660,16 +660,15 @@ impl App {
     }
 
     fn render_css(&self, state: &State) {
-        // Every palette swatch and the form's custom color need a class too.
+        // Every saved profile and palette swatch needs a color class. The
+        // profile dialog's custom color button paints itself directly, so
+        // dragging its color picker does not reload display-wide CSS.
         let mut unique = std::collections::BTreeSet::new();
         for profile in &state.profiles {
             unique.insert(crate::state::color_of(profile));
         }
         for color in crate::state::CONNECTION_COLORS {
             unique.insert(color);
-        }
-        if let Some(form) = &state.profile_form {
-            unique.insert(form.color.as_str());
         }
         let mut signature = String::with_capacity(unique.len() * 8);
         for (i, color) in unique.iter().enumerate() {
@@ -906,10 +905,12 @@ impl App {
             }
             keep
         });
-        for tab in &state.tabs {
-            if views.contains_key(&tab.id) {
-                continue;
-            }
+        // Lazily create the active tab's widget tree on first activation so
+        // background/restored tabs don't allocate GTK widgets until visited.
+        if let Some(active_id) = state.active_tab
+            && !views.contains_key(&active_id)
+            && let Some(tab) = state.tab(active_id)
+        {
             let view = match &tab.kind {
                 TabKind::Query => {
                     let view = query::QueryView::new(self, tab.id, state.engine(tab.profile_id));

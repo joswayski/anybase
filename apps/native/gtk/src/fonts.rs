@@ -56,7 +56,34 @@ pub fn cache_directory() -> Option<PathBuf> {
     Some(cache.join("dbm"))
 }
 
+const fn fnv1a_fonts() -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut i = 0;
+    while i < FONTS.len() {
+        let bytes = FONTS[i].1;
+        let mut j = 0;
+        while j < bytes.len() {
+            hash ^= bytes[j] as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            j += 1;
+        }
+        i += 1;
+    }
+    hash
+}
+
 fn install(directory: &Path) -> std::io::Result<()> {
+    let stamp = directory.join(".stamp");
+    let expected_stamp = format!("{:016x}", fnv1a_fonts());
+    let up_to_date = std::fs::read_to_string(&stamp).ok().as_deref() == Some(&expected_stamp)
+        && FONTS.iter().all(|(name, bytes)| {
+            std::fs::metadata(directory.join(name))
+                .map(|m| m.len() == bytes.len() as u64)
+                .unwrap_or(false)
+        });
+    if up_to_date {
+        return Ok(());
+    }
     std::fs::create_dir_all(directory)?;
     for (name, bytes) in FONTS {
         let path = directory.join(name);
@@ -68,6 +95,7 @@ fn install(directory: &Path) -> std::io::Result<()> {
             std::fs::rename(&staged, &path)?;
         }
     }
+    let _ = std::fs::write(&stamp, expected_stamp);
     Ok(())
 }
 

@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::future::try_join;
 use redis_rs::aio::MultiplexedConnection;
 use redis_rs::{Client, Cmd, ConnectionAddr, ConnectionInfo, RedisConnectionInfo, Value};
 use serde_json::Value as JsonValue;
@@ -91,15 +92,14 @@ impl RedisSession {
     }
 
     pub async fn list_databases(&self) -> AppResult<Vec<DatabaseRef>> {
-        let mut conn = self.conn();
-        if cluster_enabled(&mut conn).await? {
-            return Ok(vec![DatabaseRef {
-                name: "0".into(),
-                is_template: false,
-                is_connectable: true,
-            }]);
-        }
-        let count = database_count(&mut conn).await?;
+        let mut cluster_conn = self.conn();
+        let mut count_conn = self.conn();
+        let (is_cluster, count) = try_join(
+            cluster_enabled(&mut cluster_conn),
+            database_count(&mut count_conn),
+        )
+        .await?;
+        let count = if is_cluster { 1 } else { count };
         Ok((0..count)
             .map(|index| DatabaseRef {
                 name: index.to_string(),
@@ -472,36 +472,67 @@ async fn tree_keys(
 ) -> AppResult<[BTreeSet<String>; KEY_TYPES.len()]> {
     let mut folders: [BTreeSet<String>; KEY_TYPES.len()] = Default::default();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut cursor = 0;
     let mut inspected = 0;
+
+    let (mut cursor, mut pending_keys) = scan_batch(conn, 0, "*", None).await?;
+    inspected += pending_keys.len().max(1);
+    pending_keys.retain(|key| seen.insert(key.clone()));
+
     loop {
-        let (next, mut keys) = scan_batch(conn, cursor, "*", None).await?;
-        cursor = next;
-        // Batches of only non-UTF-8 names still count, so the pass ends.
-        inspected += keys.len().max(1);
-        // SCAN can return the same key across batches; skip already-seen keys
-        // before sending pipelined TYPE commands.
-        keys.retain(|key| seen.insert(key.clone()));
-        if !keys.is_empty() {
-            let types = key_types(conn, &keys).await?;
-            for (key, key_type) in keys.into_iter().zip(types) {
-                if let Some(folder) = KEY_TYPES
-                    .iter()
-                    .position(|known| *known == key_type)
-                    .map(|index| &mut folders[index])
-                    && folder.len() < TREE_KEYS_PER_TYPE
-                {
-                    folder.insert(key);
-                }
-            }
-        }
-        if cursor == 0
-            || inspected >= budget
-            || folders
+        let can_fetch_more = cursor != 0 && inspected < budget;
+        if can_fetch_more && !pending_keys.is_empty() {
+            let mut type_conn = conn.clone();
+            let mut scan_conn = conn.clone();
+            let (types, (next_cursor, mut next_keys)) =
+                try_join(key_type_indices(&mut type_conn, &pending_keys), async {
+                    scan_batch(&mut scan_conn, cursor, "*", None)
+                        .await
+                        .map_err(AppError::from)
+                })
+                .await?;
+            record_tree_keys(&mut folders, pending_keys, types);
+            if folders
                 .iter()
                 .all(|folder| folder.len() >= TREE_KEYS_PER_TYPE)
+            {
+                return Ok(folders);
+            }
+            cursor = next_cursor;
+            inspected += next_keys.len().max(1);
+            next_keys.retain(|key| seen.insert(key.clone()));
+            pending_keys = next_keys;
+        } else {
+            if !pending_keys.is_empty() {
+                let types = key_type_indices(conn, &pending_keys).await?;
+                record_tree_keys(&mut folders, pending_keys, types);
+            }
+            if cursor == 0
+                || inspected >= budget
+                || folders
+                    .iter()
+                    .all(|folder| folder.len() >= TREE_KEYS_PER_TYPE)
+            {
+                return Ok(folders);
+            }
+            let (next_cursor, mut next_keys) = scan_batch(conn, cursor, "*", None).await?;
+            cursor = next_cursor;
+            inspected += next_keys.len().max(1);
+            next_keys.retain(|key| seen.insert(key.clone()));
+            pending_keys = next_keys;
+        }
+    }
+}
+
+fn record_tree_keys(
+    folders: &mut [BTreeSet<String>; KEY_TYPES.len()],
+    keys: Vec<String>,
+    types: Vec<Option<usize>>,
+) {
+    for (key, type_index) in keys.into_iter().zip(types) {
+        if let Some(folder) = type_index.map(|index| &mut folders[index])
+            && folder.len() < TREE_KEYS_PER_TYPE
         {
-            return Ok(folders);
+            folder.insert(key);
         }
     }
 }
@@ -565,7 +596,19 @@ fn is_scan_type_unsupported(error: &redis_rs::RedisError) -> bool {
         })
 }
 
-async fn key_types(conn: &mut MultiplexedConnection, keys: &[String]) -> AppResult<Vec<String>> {
+fn redis_type_index(value: &Value) -> Option<usize> {
+    let name = match value {
+        Value::SimpleString(name) => name.as_str(),
+        Value::BulkString(bytes) => std::str::from_utf8(bytes).ok()?,
+        _ => return None,
+    };
+    KEY_TYPES.iter().position(|known| *known == name)
+}
+
+async fn key_type_indices(
+    conn: &mut MultiplexedConnection,
+    keys: &[String],
+) -> AppResult<Vec<Option<usize>>> {
     let mut types = Vec::with_capacity(keys.len());
     for chunk in keys.chunks(PIPELINE_KEYS) {
         let mut pipe = redis_rs::pipe();
@@ -573,7 +616,7 @@ async fn key_types(conn: &mut MultiplexedConnection, keys: &[String]) -> AppResu
             pipe.cmd("TYPE").arg(key);
         }
         let values: Vec<Value> = pipe.query_async(conn).await?;
-        types.extend(values.into_iter().map(value_as_string));
+        types.extend(values.iter().map(redis_type_index));
     }
     Ok(types)
 }

@@ -537,7 +537,7 @@ impl Workbench {
             // As on macOS: the URL with Import beside it, then Copy URL and
             // the password toggle that changes what the URL shows.
             ui.horizontal(32.0, |ui| {
-                let mut text = preview.clone();
+                let mut text = preview;
                 let import = secondary_button(if form.importing_url {
                     "Cancel import"
                 } else {

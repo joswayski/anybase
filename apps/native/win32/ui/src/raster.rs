@@ -261,7 +261,7 @@ pub fn render(list: &DisplayList, width: u32, height: u32, scale: f32, clear: Co
                 underline,
                 strikethrough,
             } => {
-                let w = draw_text(&mut pm, clip, scale, *pos, text, *font, *color);
+                let w = draw_text(&mut pm, clip, scale, *pos, list.text(*text), *font, *color);
                 let line = |pm: &mut Pixmap, y: f32| {
                     if let Some(r) =
                         tiny_skia::Rect::from_xywh(pos.x, y, w, (font.size / 14.0).max(1.0))

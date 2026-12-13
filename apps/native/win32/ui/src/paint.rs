@@ -34,9 +34,10 @@ pub enum Shape {
     /// A filled convex polygon.
     Polygon { points: Vec<Pos2>, fill: Color32 },
     /// One line of text; `pos` is the top-left of its line box.
+    /// `text` is a `(start, end)` byte range inside [`DisplayList::strings`].
     Text {
         pos: Pos2,
-        text: String,
+        text: (u32, u32),
         font: Font,
         color: Color32,
         underline: bool,
@@ -74,6 +75,8 @@ pub struct ClippedShape {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DisplayList {
     pub layers: [Vec<ClippedShape>; LAYERS],
+    /// Contiguous arena storing every [`Shape::Text`] string for the frame.
+    pub strings: String,
 }
 
 impl DisplayList {
@@ -81,6 +84,18 @@ impl DisplayList {
         for layer in &mut self.layers {
             layer.clear();
         }
+        self.strings.clear();
+    }
+
+    pub fn intern(&mut self, text: &str) -> (u32, u32) {
+        let start = self.strings.len();
+        self.strings.push_str(text);
+        let end = self.strings.len();
+        (start as u32, end as u32)
+    }
+
+    pub fn text(&self, range: (u32, u32)) -> &str {
+        &self.strings[range.0 as usize..range.1 as usize]
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &ClippedShape> {
@@ -99,7 +114,7 @@ impl DisplayList {
     pub fn texts(&self) -> Vec<&str> {
         self.iter()
             .filter_map(|s| match &s.shape {
-                Shape::Text { text, .. } => Some(text.as_str()),
+                Shape::Text { text, .. } => Some(self.text(*text)),
                 _ => None,
             })
             .collect()
@@ -310,37 +325,44 @@ impl<'a> Painter<'a> {
     }
 
     /// A single line of text with its line box's top-left at `pos`.
-    pub fn text(&mut self, pos: Pos2, text: impl Into<String>, font: Font, color: Color32) {
-        let text = text.into();
-        if text.is_empty() {
-            return;
-        }
-        self.add(Shape::Text {
-            pos,
-            text,
-            font,
-            color,
-            underline: false,
-            strikethrough: false,
-        });
+    pub fn text(&mut self, pos: Pos2, text: impl AsRef<str>, font: Font, color: Color32) {
+        self.text_styled(pos, text, font, color, false, false);
     }
 
     pub fn text_styled(
         &mut self,
         pos: Pos2,
-        text: impl Into<String>,
+        text: impl AsRef<str>,
         font: Font,
         color: Color32,
         underline: bool,
         strikethrough: bool,
     ) {
-        self.add(Shape::Text {
+        let text = text.as_ref();
+        if text.is_empty() {
+            return;
+        }
+        let bounds = Rect::from_min_size(
             pos,
-            text: text.into(),
-            font,
-            color,
-            underline,
-            strikethrough,
+            Vec2 {
+                x: 1e6,
+                y: font.line_height(),
+            },
+        );
+        if !bounds.intersects(self.clip) {
+            return;
+        }
+        let range = self.list.intern(text);
+        self.list.layers[self.layer as usize].push(ClippedShape {
+            clip: self.clip,
+            shape: Shape::Text {
+                pos,
+                text: range,
+                font,
+                color: self.fade(color),
+                underline,
+                strikethrough,
+            },
         });
     }
 

@@ -587,11 +587,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 self.schemas[id] = next
                 if announce {
                     let kind = self.profile(id)?.engine == .redis ? "Keyspace" : "Schema"
-                    let reply = Bridge.helper(["command": "describeSchemaRefresh", "previous": previous.map(\.raw),
-                                               "next": next.map(\.raw), "kind": kind])
-                    if case .success(let value) = reply {
-                        let summary = dictionary(value)
-                        self.toast.show(string(summary["message"]), success: bool(summary["changed"]))
+                    let previousRaw = previous.map(\.raw)
+                    let nextRaw = next.map(\.raw)
+                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                        let reply = Bridge.helper(["command": "describeSchemaRefresh", "previous": previousRaw,
+                                                   "next": nextRaw, "kind": kind])
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            if case .success(let value) = reply {
+                                let summary = dictionary(value)
+                                self.toast.show(string(summary["message"]), success: bool(summary["changed"]))
+                            }
+                        }
                     }
                 }
             case .failure(let error):

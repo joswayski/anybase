@@ -31,6 +31,15 @@ thread_local! {
     static FILTERED_SCHEMA: RefCell<Option<SchemaFilterCache>> = const { RefCell::new(None) };
 }
 
+pub(super) fn evict_profile_cache(profile: Uuid) {
+    FILTERED_SCHEMA.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|entry| entry.profile == profile) {
+            *slot = None;
+        }
+    });
+}
+
 fn cached_filter_schema(
     profile: Uuid,
     revision: u64,
