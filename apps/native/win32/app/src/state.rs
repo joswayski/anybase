@@ -369,7 +369,7 @@ pub struct Workbench {
     pub schema_filters: HashMap<Uuid, String>,
     pub collapsed_profiles: HashSet<Uuid>,
     /// Schema tree branches the person toggled away from their default.
-    pub schema_toggled: HashSet<(Uuid, String)>,
+    pub schema_toggled: HashSet<(Uuid, dbm_ui::Id)>,
     pub tabs: Vec<Tab>,
     pub active_tab: Option<u64>,
     /// The query tab whose editor takes the keyboard when it is next drawn:

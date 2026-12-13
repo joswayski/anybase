@@ -1063,17 +1063,16 @@ impl TableView {
     ) {
         let markup = if self.embedded {
             format!(
-                "<span size='13pt' weight='bold' foreground='#f5f5f7'>{}</span>",
+                "<span size='9.75pt' weight='bold' foreground='#f5f5f7'>{}</span>",
                 glib::markup_escape_text(&format!("{schema}.{name}"))
             )
         } else {
             format!(
-                "<span size='15pt' foreground='#a0a0a6'>{}</span><span size='15pt' weight='bold' foreground='#f5f5f7'>.{}</span>",
+                "<span size='11.25pt' foreground='#a0a0a6'>{}</span><span size='11.25pt' weight='bold' foreground='#f5f5f7'>.{}</span>",
                 glib::markup_escape_text(schema),
                 glib::markup_escape_text(name)
             )
         };
-        let markup = markup.replace("13pt", "9.75pt").replace("15pt", "11.25pt");
         if self.title.label() != markup {
             self.title.set_markup(&markup);
         }
@@ -2701,9 +2700,7 @@ fn style_cell(cell: &TableCell, table: &TableState, numeric: bool) {
     } else {
         raw
     };
-    if cell.label.text() != text.as_ref() {
-        cell.label.set_text(&text);
-    }
+    cell.label.set_text(&text);
     if cell.is_numeric.replace(numeric) != numeric {
         cell.label.set_xalign(if numeric { 1.0 } else { 0.0 });
     }

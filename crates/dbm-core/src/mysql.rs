@@ -1148,11 +1148,9 @@ fn value_from_mysql_owned(value: Value) -> JsonValue {
         Value::Int(value) => json_integer(value),
         Value::UInt(value) => json_unsigned(value),
         // Round-trip through the shortest f32 text so 0.1 does not become 0.10000000149.
-        Value::Float(value) => {
-            serde_json::Number::from_f64(value.to_string().parse().unwrap_or(f64::NAN))
-                .map(JsonValue::Number)
-                .unwrap_or(JsonValue::Null)
-        }
+        Value::Float(value) => serde_json::Number::from_f64(crate::postgres::widen_f32(value))
+            .map(JsonValue::Number)
+            .unwrap_or(JsonValue::Null),
         Value::Double(value) => serde_json::Number::from_f64(value)
             .map(JsonValue::Number)
             .unwrap_or(JsonValue::Null),
@@ -1207,7 +1205,11 @@ fn value_as_u64(value: Value) -> Option<u64> {
 }
 
 fn string_cell(row: &Row, index: usize) -> Option<String> {
-    row.as_ref(index).cloned().and_then(value_as_string)
+    match row.as_ref(index)? {
+        Value::NULL => None,
+        Value::Bytes(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        other => Some(other.as_sql(false).trim_matches('\'').to_owned()),
+    }
 }
 
 fn i32_cell(row: &Row, index: usize) -> Option<i32> {

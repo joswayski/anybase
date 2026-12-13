@@ -12,7 +12,6 @@ chrono.workspace = true
 directories.workspace = true
 futures-util.workspace = true
 mysql_async.workspace = true
-pem = "3"
 percent-encoding.workspace = true
 redis_rs.workspace = true
 rusqlite.workspace = true

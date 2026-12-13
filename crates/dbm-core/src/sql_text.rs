@@ -46,10 +46,7 @@ pub fn execution_target(
             ExecutionKind::Selection,
         )
     } else if engine == DatabaseEngine::Redis {
-        (
-            range_at_cursor(text, from, &line_ranges(text), true),
-            ExecutionKind::Statement,
-        )
+        (redis_line_at_cursor(text, from), ExecutionKind::Statement)
     } else {
         (
             range_at_cursor(text, from, &statement_ranges(engine, text), false),
@@ -102,27 +99,87 @@ pub(crate) fn is_single_statement(engine: DatabaseEngine, text: &str) -> bool {
     statement_ranges(engine, text).len() <= 1
 }
 
+fn redis_line_at_cursor(text: &str, cursor: usize) -> Option<Range> {
+    let bytes = text.as_bytes();
+    let line_start = bytes[..cursor]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |pos| pos + 1);
+    let line_end = bytes[cursor..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(bytes.len(), |off| cursor + off);
+    if let Some(trimmed) = trim_range(
+        text,
+        Range {
+            from: line_start,
+            to: line_end,
+        },
+    ) {
+        return Some(trimmed);
+    }
+    // Search forward line-by-line, then backward line-by-line without allocating
+    // a Vec of all lines.
+    let mut start = line_end.saturating_add(1);
+    while start <= bytes.len() {
+        let end = bytes[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |off| start + off);
+        if let Some(trimmed) = trim_range(
+            text,
+            Range {
+                from: start,
+                to: end,
+            },
+        ) {
+            return Some(trimmed);
+        }
+        if end == bytes.len() {
+            break;
+        }
+        start = end + 1;
+    }
+    let mut end = line_start;
+    while end > 0 {
+        let nl = end - 1;
+        let prev_start = bytes[..nl]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |pos| pos + 1);
+        if let Some(trimmed) = trim_range(
+            text,
+            Range {
+                from: prev_start,
+                to: nl,
+            },
+        ) {
+            return Some(trimmed);
+        }
+        end = prev_start;
+    }
+    None
+}
+
 fn statement_ranges(engine: DatabaseEngine, text: &str) -> Vec<Range> {
     let bytes = text.as_bytes();
     let mut ranges = Vec::new();
     let mut start = 0;
-    for (kind, range) in sql_segments(engine, text) {
+    visit_sql_segments(engine, text, |kind, range| {
         if kind != Segment::Code {
-            continue;
+            return;
         }
-        let semicolons = bytes[range.from..range.to]
-            .iter()
-            .enumerate()
-            .filter(|(_, byte)| **byte == b';');
-        for (offset, _) in semicolons {
-            let end = range.from + offset + 1;
-            ranges.push(Range {
-                from: start,
-                to: end,
-            });
-            start = end;
+        for (offset, &byte) in bytes[range.from..range.to].iter().enumerate() {
+            if byte == b';' {
+                let end = range.from + offset + 1;
+                ranges.push(Range {
+                    from: start,
+                    to: end,
+                });
+                start = end;
+            }
         }
-    }
+    });
     ranges.push(Range {
         from: start,
         to: text.len(),
@@ -152,8 +209,8 @@ enum Segment {
 ///   executable comment is code because the server runs it.
 ///
 /// Unterminated quotes and comments run to the end of the text.
-fn sql_segments(engine: DatabaseEngine, text: &str) -> Vec<(Segment, Range)> {
-    sql_segments_with(engine, text, BackslashRule::ServerDefault)
+fn visit_sql_segments(engine: DatabaseEngine, text: &str, on_segment: impl FnMut(Segment, Range)) {
+    visit_sql_segments_with(engine, text, BackslashRule::ServerDefault, on_segment);
 }
 
 /// How backslashes behave inside ordinary quoted strings.
@@ -166,16 +223,16 @@ enum BackslashRule {
     NonDefault,
 }
 
-fn sql_segments_with(
+fn visit_sql_segments_with(
     engine: DatabaseEngine,
     text: &str,
     rule: BackslashRule,
-) -> Vec<(Segment, Range)> {
+    mut on_segment: impl FnMut(Segment, Range),
+) {
     let mysql = engine == DatabaseEngine::Mysql;
     // Whether backslash escapes apply in plain '...' strings (and MySQL "...").
     let backslash = mysql == (rule == BackslashRule::ServerDefault);
     let bytes = text.as_bytes();
-    let mut segments = Vec::new();
     let mut code_start = 0;
     let mut index = 0;
     let mut executable_comment = false;
@@ -240,21 +297,21 @@ fn sql_segments_with(
         match segment {
             Some((kind, end)) => {
                 if code_start < index {
-                    segments.push((
+                    on_segment(
                         Segment::Code,
                         Range {
                             from: code_start,
                             to: index,
                         },
-                    ));
+                    );
                 }
-                segments.push((
+                on_segment(
                     kind,
                     Range {
                         from: index,
                         to: end,
                     },
-                ));
+                );
                 index = end;
                 code_start = end;
             }
@@ -262,15 +319,14 @@ fn sql_segments_with(
         }
     }
     if code_start < bytes.len() {
-        segments.push((
+        on_segment(
             Segment::Code,
             Range {
                 from: code_start,
                 to: bytes.len(),
             },
-        ));
+        );
     }
-    segments
 }
 
 /// Bytes that can continue an unquoted identifier (PostgreSQL also allows `$`).
@@ -325,25 +381,6 @@ fn block_comment_end(bytes: &[u8], start: usize, nested: bool) -> usize {
         }
     }
     bytes.len()
-}
-
-fn line_ranges(text: &str) -> Vec<Range> {
-    let mut ranges = Vec::new();
-    let mut start = 0;
-    for (index, byte) in text.bytes().enumerate() {
-        if byte == b'\n' {
-            ranges.push(Range {
-                from: start,
-                to: index,
-            });
-            start = index + 1;
-        }
-    }
-    ranges.push(Range {
-        from: start,
-        to: text.len(),
-    });
-    ranges
 }
 
 fn dollar_quote_delimiter(text: &str, start: usize) -> Option<&str> {
@@ -419,14 +456,14 @@ fn normalized_requires_confirmation(normalized: &str) -> bool {
 /// placeholders, so `DELETE FROM"users"` still reads as `delete from x`.
 fn normalize_sql(engine: DatabaseEngine, text: &str, rule: BackslashRule) -> String {
     let mut out = String::with_capacity(text.len());
-    for (kind, range) in sql_segments_with(engine, text, rule) {
+    visit_sql_segments_with(engine, text, rule, |kind, range| {
         out.push_str(match kind {
             Segment::Code => &text[range.from..range.to],
             Segment::Comment => " ",
             Segment::Literal => " '' ",
             Segment::QuotedIdentifier => " x ",
         });
-    }
+    });
     out
 }
 
@@ -604,13 +641,13 @@ pub fn history_text(engine: DatabaseEngine, text: &str) -> Option<String> {
         return None;
     }
     let mut out = String::with_capacity(text.len());
-    for (kind, range) in sql_segments(engine, text) {
+    visit_sql_segments(engine, text, |kind, range| {
         if kind == Segment::Literal {
             out.push_str("'***'");
         } else {
             out.push_str(&text[range.from..range.to]);
         }
-    }
+    });
     Some(out)
 }
 
@@ -1054,13 +1091,14 @@ pub fn completions(engine: DatabaseEngine, prefix: &str) -> Vec<String> {
     } else {
         SQL_KEYWORDS
     };
-    if words.contains(&lower.as_str()) {
+    let start = words.partition_point(|&word| word < lower.as_str());
+    if words.get(start) == Some(&lower.as_str()) {
         return Vec::new();
     }
-    let keep_lower = prefix.chars().all(|c| !c.is_ascii_uppercase());
-    words
+    let keep_lower = prefix.bytes().all(|b| !b.is_ascii_uppercase());
+    words[start..]
         .iter()
-        .filter(|word| word.starts_with(&lower) && **word != lower)
+        .take_while(|word| word.starts_with(&lower))
         .map(|word| {
             if keep_lower {
                 (*word).to_owned()
@@ -1080,63 +1118,61 @@ pub fn highlight(engine: DatabaseEngine, text: &str) -> Vec<Token> {
     }
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
-    for (kind, range) in sql_segments(engine, text) {
-        match kind {
-            Segment::Comment => tokens.push(Token {
-                from: range.from,
-                to: range.to,
-                kind: TokenKind::Comment,
-            }),
-            Segment::Literal => tokens.push(Token {
-                from: range.from,
-                to: range.to,
-                kind: TokenKind::String,
-            }),
-            Segment::QuotedIdentifier => tokens.push(Token {
-                from: range.from,
-                to: range.to,
-                kind: TokenKind::QuotedIdentifier,
-            }),
-            Segment::Code => {
-                let mut index = range.from;
-                while index < range.to {
-                    let character = bytes[index];
-                    if character.is_ascii_alphabetic() || character == b'_' {
-                        let start = index;
+    visit_sql_segments(engine, text, |kind, range| match kind {
+        Segment::Comment => tokens.push(Token {
+            from: range.from,
+            to: range.to,
+            kind: TokenKind::Comment,
+        }),
+        Segment::Literal => tokens.push(Token {
+            from: range.from,
+            to: range.to,
+            kind: TokenKind::String,
+        }),
+        Segment::QuotedIdentifier => tokens.push(Token {
+            from: range.from,
+            to: range.to,
+            kind: TokenKind::QuotedIdentifier,
+        }),
+        Segment::Code => {
+            let mut index = range.from;
+            while index < range.to {
+                let character = bytes[index];
+                if character.is_ascii_alphabetic() || character == b'_' {
+                    let start = index;
+                    index += 1;
+                    while index < range.to
+                        && (bytes[index].is_ascii_alphanumeric()
+                            || matches!(bytes[index], b'_' | b'$'))
+                    {
                         index += 1;
-                        while index < range.to
-                            && (bytes[index].is_ascii_alphanumeric()
-                                || matches!(bytes[index], b'_' | b'$'))
-                        {
-                            index += 1;
-                        }
-                        if is_sql_keyword(&bytes[start..index]) {
-                            tokens.push(Token {
-                                from: start,
-                                to: index,
-                                kind: TokenKind::Keyword,
-                            });
-                        }
-                    } else if character.is_ascii_digit() {
-                        let start = index;
-                        index += 1;
-                        while index < range.to
-                            && (bytes[index].is_ascii_digit() || bytes[index] == b'.')
-                        {
-                            index += 1;
-                        }
+                    }
+                    if is_sql_keyword(&bytes[start..index]) {
                         tokens.push(Token {
                             from: start,
                             to: index,
-                            kind: TokenKind::Number,
+                            kind: TokenKind::Keyword,
                         });
-                    } else {
+                    }
+                } else if character.is_ascii_digit() {
+                    let start = index;
+                    index += 1;
+                    while index < range.to
+                        && (bytes[index].is_ascii_digit() || bytes[index] == b'.')
+                    {
                         index += 1;
                     }
+                    tokens.push(Token {
+                        from: start,
+                        to: index,
+                        kind: TokenKind::Number,
+                    });
+                } else {
+                    index += 1;
                 }
             }
         }
-    }
+    });
     tokens
 }
 
@@ -1312,53 +1348,93 @@ pub fn describe_schema_refresh(
     next: &[SchemaNode],
     kind: &str,
 ) -> (bool, String) {
-    fn objects(nodes: &[SchemaNode], out: &mut Vec<(String, String)>) {
-        for node in nodes {
-            let name = match (&node.schema, &node.table) {
-                (Some(schema), Some(table)) => format!("{schema}.{table}"),
-                _ => node.name.clone(),
-            };
-            out.push((
-                format!("{}:{name}", node.kind),
-                format!("{} {name}", node.kind),
-            ));
-            objects(&node.children, out);
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum NodeName<'a> {
+        Qualified(&'a str, &'a str),
+        Plain(&'a str),
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct NodeKey<'a> {
+        kind: &'a str,
+        name: NodeName<'a>,
+    }
+
+    impl NodeKey<'_> {
+        fn cmp_formatted(&self, other: &Self) -> std::cmp::Ordering {
+            // Compare lexicographically identically to `format!("{kind}:{name}")`
+            // without allocating Strings for unchanged nodes.
+            fn key_bytes(k: NodeKey<'_>) -> impl Iterator<Item = u8> + '_ {
+                let (a, dot, b) = match k.name {
+                    NodeName::Qualified(schema, table) => (schema, ".", table),
+                    NodeName::Plain(name) => (name, "", ""),
+                };
+                k.kind
+                    .bytes()
+                    .chain(std::iter::once(b':'))
+                    .chain(a.bytes())
+                    .chain(dot.bytes())
+                    .chain(b.bytes())
+            }
+            key_bytes(*self).cmp(key_bytes(*other))
+        }
+
+        fn label(&self) -> String {
+            match self.name {
+                NodeName::Qualified(schema, table) => format!("{} {schema}.{table}", self.kind),
+                NodeName::Plain(name) => format!("{} {name}", self.kind),
+            }
         }
     }
-    let (mut before, mut after) = (Vec::new(), Vec::new());
-    objects(previous, &mut before);
-    objects(next, &mut after);
-    before.sort();
-    after.sort();
-    fn keys(list: &[(String, String)]) -> std::collections::HashSet<&str> {
-        list.iter().map(|(key, _)| key.as_str()).collect()
+
+    fn collect_nodes<'a>(nodes: &'a [SchemaNode], out: &mut Vec<NodeKey<'a>>) {
+        for node in nodes {
+            let name = match (&node.schema, &node.table) {
+                (Some(schema), Some(table)) => NodeName::Qualified(schema.as_str(), table.as_str()),
+                _ => NodeName::Plain(node.name.as_str()),
+            };
+            out.push(NodeKey {
+                kind: node.kind.as_str(),
+                name,
+            });
+            collect_nodes(&node.children, out);
+        }
     }
-    let (before_keys, after_keys) = (keys(&before), keys(&after));
-    let added: Vec<&str> = after
-        .iter()
-        .filter(|(k, _)| !before_keys.contains(k.as_str()))
-        .map(|(_, l)| l.as_str())
+
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    collect_nodes(previous, &mut before);
+    collect_nodes(next, &mut after);
+    let before_keys: std::collections::HashSet<NodeKey<'_>> = before.iter().copied().collect();
+    let after_keys: std::collections::HashSet<NodeKey<'_>> = after.iter().copied().collect();
+    let mut added: Vec<NodeKey<'_>> = after
+        .into_iter()
+        .filter(|key| !before_keys.contains(key))
         .collect();
-    let removed: Vec<&str> = before
-        .iter()
-        .filter(|(k, _)| !after_keys.contains(k.as_str()))
-        .map(|(_, l)| l.as_str())
+    let mut removed: Vec<NodeKey<'_>> = before
+        .into_iter()
+        .filter(|key| !after_keys.contains(key))
         .collect();
     if added.is_empty() && removed.is_empty() {
         return (false, format!("{kind} is already up to date."));
     }
-    let summarize = |labels: &[&str]| {
-        if labels.len() == 1 {
-            return labels[0].to_owned();
+    added.sort_by(NodeKey::cmp_formatted);
+    removed.sort_by(NodeKey::cmp_formatted);
+    let summarize = |keys: &[NodeKey<'_>]| {
+        if keys.len() == 1 {
+            return keys[0].label();
         }
-        let visible = labels[..labels.len().min(3)].join(", ");
-        let rest = labels.len().saturating_sub(3);
+        let visible = keys[..keys.len().min(3)]
+            .iter()
+            .map(NodeKey::label)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rest = keys.len().saturating_sub(3);
         let more = if rest > 0 {
             format!(", and {rest} more")
         } else {
             String::new()
         };
-        format!("{} objects: {visible}{more}", labels.len())
+        format!("{} objects: {visible}{more}", keys.len())
     };
     let mut changes = Vec::new();
     if !added.is_empty() {

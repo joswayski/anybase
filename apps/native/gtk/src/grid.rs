@@ -91,9 +91,7 @@ impl Cell {
         } else {
             raw
         };
-        if self.label.text() != text.as_ref() {
-            self.label.set_text(&text);
-        }
+        self.label.set_text(&text);
         if self.numeric.replace(numeric) != numeric {
             self.label.set_xalign(if numeric { 1.0 } else { 0.0 });
         }

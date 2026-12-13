@@ -842,19 +842,43 @@ final class TablePane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMen
         host?.loadTable(tab)
     }
 
+    private func copyRows(_ rows: [Int], which: String, flashCopyButton: Bool) {
+        guard let page = state.page else { return }
+        let columns = page.columns.map(\.name)
+        let count = rows.count
+        let snapshot: [[Any]] = rows.compactMap { row in
+            if let changes = state.pending[row]?.changes { return changes }
+            guard page.rows.indices.contains(row) else { return nil }
+            return page.rows[row]
+        }
+        let toast = "Copied \(formatCount(count)) \(which) \(count == 1 ? "row" : "rows") as CSV."
+        if snapshot.count > 200 {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let text = Helpers.csv(columns: columns, rows: snapshot)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.host?.copyText(text)
+                    if flashCopyButton { self.copyButton.flashCopied() }
+                    self.host?.showToast(toast, success: true)
+                }
+            }
+        } else {
+            host?.copyText(Helpers.csv(columns: columns, rows: snapshot))
+            if flashCopyButton { copyButton.flashCopied() }
+            host?.showToast(toast, success: true)
+        }
+    }
+
     private func copyVisible() {
         let rows = state.copyableRows
-        host?.copyText(state.csv(rows))
-        copyButton.flashCopied()
         let which = state.isQueryResult ? "result" : "visible"
-        host?.showToast("Copied \(formatCount(rows.count)) \(which) \(rows.count == 1 ? "row" : "rows") as CSV.", success: true)
+        copyRows(rows, which: which, flashCopyButton: true)
     }
 
     private func copySelected() {
         let rows = state.selected.filter { state.pending[$0]?.deleted != true }
         guard !rows.isEmpty else { return }
-        host?.copyText(state.csv(Array(rows)))
-        host?.showToast("Copied \(formatCount(rows.count)) selected \(rows.count == 1 ? "row" : "rows") as CSV.", success: true)
+        copyRows(Array(rows), which: "selected", flashCopyButton: false)
     }
 
     private func export() {
@@ -1026,10 +1050,17 @@ final class InspectorView: PanelView {
     private let empty = label("", font: Graphite.ui(12.5), color: Graphite.faint)
     private let footer = PanelView(fill: nil, edges: [.top])
     private lazy var deleteButton = GButton("Delete row", icon: .trash, style: .secondary) { [weak self] in self?.toggleDelete() }
+    private static let fieldFill = NSColor(hex: 0x232326)
+    private static let modifiedBorder = NSColor(hex: 0xf0b14c, alpha: 0.45)
+    private static let typeColor = NSColor(hex: 0x6f6f76)
+
     private var editors: [GTextField] = []
     private var notes: [NSTextField] = []
     private var shownRow: Int?
     private weak var shownState: TableState?
+    private var shownDataRevision: UInt64 = 0
+    private var shownEditable = false
+    private var shownInteractive = false
     private var committingBeforeSwitch = false
     private var shownSignature = ""
     private weak var tab: WorkTab?
@@ -1110,6 +1141,7 @@ final class InspectorView: PanelView {
                 committingBeforeSwitch = false
             }
         }
+        let stateChanged = shownState !== state
         shownState = state
         empty.isHidden = single != nil
         scroll.isHidden = single == nil
@@ -1139,7 +1171,16 @@ final class InspectorView: PanelView {
         deleteButton.isEnabled = interactive
 
         let rowChanged = shownRow != row
+        if !stateChanged, !rowChanged,
+           shownDataRevision == state.dataRevision,
+           shownEditable == editable,
+           shownInteractive == interactive {
+            return
+        }
         shownRow = row
+        shownDataRevision = state.dataRevision
+        shownEditable = editable
+        shownInteractive = interactive
         let signature = "\(page.columns.map { "\($0.name):\($0.dataType)" })|\(editable)|\(deleted)"
         if signature != shownSignature {
             shownSignature = signature
@@ -1149,7 +1190,7 @@ final class InspectorView: PanelView {
             for (index, column) in page.columns.enumerated() {
                 // `.inspector-field`: mono name and type, a note, a 26 pt input.
                 let name = label(column.name, font: Graphite.mono(11.5), color: Graphite.secondary)
-                let type = label(column.dataType, font: Graphite.mono(11), color: NSColor(hex: 0x6f6f76))
+                let type = label(column.dataType, font: Graphite.mono(11), color: Self.typeColor)
                 let note = label("", font: Graphite.ui(11), color: Graphite.faint)
                 note.alignment = .right
                 let header = hstack([name, type, spacer(), note], spacing: 6)
@@ -1181,8 +1222,8 @@ final class InspectorView: PanelView {
             if let cell = field.cell as? GTextFieldCell {
                 cell.plain = readOnly
                 if !readOnly {
-                    cell.fillOverride = changed ? Graphite.modifiedSoft : NSColor(hex: 0x232326)
-                    cell.strokeOverride = changed ? NSColor(hex: 0xf0b14c, alpha: 0.45) : Graphite.borderStrong
+                    cell.fillOverride = changed ? Graphite.modifiedSoft : Self.fieldFill
+                    cell.strokeOverride = changed ? Self.modifiedBorder : Graphite.borderStrong
                 } else {
                     cell.fillOverride = nil
                     cell.strokeOverride = nil
@@ -1265,8 +1306,13 @@ final class LimitStepper: NSView {
         convert(event.locationInWindow, from: nil).y < bounds.midY ? 1 : -1
     }
 
-    override func mouseMoved(with event: NSEvent) { hoverHalf = half(event); needsDisplay = true }
-    override func mouseExited(with event: NSEvent) { hoverHalf = nil; needsDisplay = true }
+    override func mouseMoved(with event: NSEvent) {
+        let next = half(event)
+        if next != hoverHalf { hoverHalf = next; needsDisplay = true }
+    }
+    override func mouseExited(with event: NSEvent) {
+        if hoverHalf != nil { hoverHalf = nil; needsDisplay = true }
+    }
     override func mouseDown(with event: NSEvent) { onStep(half(event)) }
     override func accessibilityPerformIncrement() -> Bool { onStep(1); return true }
     override func accessibilityPerformDecrement() -> Bool { onStep(-1); return true }

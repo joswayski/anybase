@@ -143,7 +143,7 @@ pub fn render(app: &App, state: &State) {
             "{id}|{}|{}|{}|{}|{connected}{active}{expanded}{connecting};",
             profile.name,
             subtitle(profile),
-            state.profile_color(id),
+            crate::state::color_of(profile),
             profile.read_only
         ));
     }
@@ -180,7 +180,7 @@ fn rebuild(app: &App, state: &State) {
         let active = state.active_profile == Some(id);
         let expanded = active && connected && !state.collapsed_profiles.contains(&id);
         let connecting = state.has_label(id, &["Connecting", "Switching database"]);
-        let color = state.profile_color(id);
+        let color = crate::state::color_of(profile);
         let row = ui::hbox(0);
         row.add_css_class("connection-item");
         if active {

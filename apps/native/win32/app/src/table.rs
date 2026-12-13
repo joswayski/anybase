@@ -500,9 +500,10 @@ pub fn default_column_width(data_type: &str) -> f32 {
     }
 }
 
-/// The first `chars` characters of `display_value(value)`, without copying a
-/// long string or serializing a large JSON document every frame.
-pub fn display_prefix(value: &Value, chars: usize) -> String {
+/// The first `chars` characters of `display_value(value)`, borrowing strings,
+/// NULL, and booleans with zero heap allocation and pre-sizing JSON prefixes.
+pub fn display_prefix<'a>(value: &'a Value, chars: usize) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
     struct Capped(Vec<u8>, usize);
     impl std::io::Write for Capped {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -519,13 +520,25 @@ pub fn display_prefix(value: &Value, chars: usize) -> String {
         }
     }
     match value {
-        Value::String(text) => text.chars().take(chars).collect(),
-        Value::Array(_) | Value::Object(_) => {
-            let mut w = Capped(Vec::new(), chars * 4);
-            let _ = serde_json::to_writer(&mut w, value);
-            String::from_utf8_lossy(&w.0).chars().take(chars).collect()
+        Value::Null => Cow::Borrowed("NULL"),
+        Value::Bool(true) => Cow::Borrowed("true"),
+        Value::Bool(false) => Cow::Borrowed("false"),
+        Value::String(text) => {
+            if text.len() <= chars {
+                Cow::Borrowed(text.as_str())
+            } else {
+                match text.char_indices().nth(chars) {
+                    Some((end, _)) => Cow::Borrowed(&text[..end]),
+                    None => Cow::Borrowed(text.as_str()),
+                }
+            }
         }
-        other => display_value(other),
+        Value::Array(_) | Value::Object(_) => {
+            let mut w = Capped(Vec::with_capacity(chars * 4), chars * 4);
+            let _ = serde_json::to_writer(&mut w, value);
+            Cow::Owned(String::from_utf8_lossy(&w.0).chars().take(chars).collect())
+        }
+        other => Cow::Owned(display_value(other)),
     }
 }
 

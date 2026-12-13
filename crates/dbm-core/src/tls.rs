@@ -5,12 +5,13 @@
 //! falls back cleanly to classical `X25519` / `secp256r1` when a server does
 //! not yet advertise ML-KEM.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{
     CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
 };
+use rustls::pki_types::pem::{self, SectionKind};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
@@ -23,9 +24,14 @@ use crate::models::TlsMode;
 /// `X25519MLKEM768` key exchange) as the process default so drivers that build
 /// their own `rustls::ClientConfig` (such as `mysql_async`) use it too.
 pub(crate) fn ensure_crypto_provider() -> Arc<CryptoProvider> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    provider
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| {
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let _ = CryptoProvider::install_default(rustls::crypto::aws_lc_rs::default_provider());
+            provider
+        })
+        .clone()
 }
 
 /// Builds a `rustls::ClientConfig` matching `tls_mode` and an optional custom
@@ -38,6 +44,47 @@ pub(crate) fn ensure_crypto_provider() -> Arc<CryptoProvider> {
 ///   the server certificate chain and hostname against system roots plus any
 ///   custom CA certificates.
 pub(crate) fn build_client_config(
+    tls_mode: &TlsMode,
+    ca_cert_path: Option<&str>,
+) -> AppResult<ClientConfig> {
+    Ok((*build_client_config_arc(tls_mode, ca_cert_path)?).clone())
+}
+
+/// Cached `Arc<ClientConfig>` for standard TLS modes so repeated connections,
+/// reconnects, and database switches avoid reloading/re-parsing the OS root CA
+/// store and share TLS session resumption state.
+pub(crate) fn build_client_config_arc(
+    tls_mode: &TlsMode,
+    ca_cert_path: Option<&str>,
+) -> AppResult<Arc<ClientConfig>> {
+    if ca_cert_path.is_none() {
+        if matches!(tls_mode, TlsMode::Preferred) {
+            static PREFERRED: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+            if let Some(config) = PREFERRED.get() {
+                return Ok(config.clone());
+            }
+            let built = Arc::new(build_client_config_uncached(tls_mode, None)?);
+            let _ = PREFERRED.set(built.clone());
+            return Ok(PREFERRED.get().cloned().unwrap_or(built));
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            static VERIFIED: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+            if let Some(config) = VERIFIED.get() {
+                return Ok(config.clone());
+            }
+            let built = Arc::new(build_client_config_uncached(tls_mode, None)?);
+            let _ = VERIFIED.set(built.clone());
+            return Ok(VERIFIED.get().cloned().unwrap_or(built));
+        }
+    }
+    Ok(Arc::new(build_client_config_uncached(
+        tls_mode,
+        ca_cert_path,
+    )?))
+}
+
+fn build_client_config_uncached(
     tls_mode: &TlsMode,
     ca_cert_path: Option<&str>,
 ) -> AppResult<ClientConfig> {
@@ -57,46 +104,57 @@ pub(crate) fn build_client_config(
     Ok(builder.with_root_certificates(roots).with_no_client_auth())
 }
 
-fn load_root_store(ca_cert_path: Option<&str>) -> AppResult<RootCertStore> {
-    let mut roots = RootCertStore::empty();
-
-    #[cfg(target_os = "android")]
-    if ca_cert_path.is_none() {
-        return Err(AppError::InvalidInput(
-            "Android TLS requires the platform CA bundle".into(),
-        ));
-    }
-
-    #[cfg(not(target_os = "android"))]
-    {
+#[cfg(not(target_os = "android"))]
+fn native_root_store() -> &'static RootCertStore {
+    static NATIVE_ROOTS: OnceLock<RootCertStore> = OnceLock::new();
+    NATIVE_ROOTS.get_or_init(|| {
+        let mut roots = RootCertStore::empty();
         let native = rustls_native_certs::load_native_certs();
         for cert in native.certs {
             let _ = roots.add(cert);
         }
-    }
+        roots
+    })
+}
 
-    if let Some(path) = ca_cert_path {
-        let pem = std::fs::read(path).map_err(|error| {
-            AppError::InvalidInput(format!("could not read CA certificate {path}: {error}"))
-        })?;
-        let certificates = pem::parse_many(&pem).map_err(|error| {
-            AppError::InvalidInput(format!("could not parse CA certificate {path}: {error}"))
-        })?;
-        if certificates.is_empty() {
+fn load_root_store(ca_cert_path: Option<&str>) -> AppResult<RootCertStore> {
+    #[cfg(target_os = "android")]
+    let mut roots = {
+        if ca_cert_path.is_none() {
             return Err(AppError::InvalidInput(
-                "CA bundle contains no certificates".into(),
+                "Android TLS requires the platform CA bundle".into(),
             ));
         }
-        for certificate in certificates {
-            if certificate.tag() != "CERTIFICATE" {
+        RootCertStore::empty()
+    };
+
+    #[cfg(not(target_os = "android"))]
+    let mut roots = native_root_store().clone();
+
+    if let Some(path) = ca_cert_path {
+        let pem_bytes = std::fs::read(path).map_err(|error| {
+            AppError::InvalidInput(format!("could not read CA certificate {path}: {error}"))
+        })?;
+        let mut rest = pem_bytes.as_slice();
+        let mut count = 0usize;
+        while let Some((kind, contents)) = pem::from_buf(&mut rest).map_err(|error| {
+            AppError::InvalidInput(format!("could not parse CA certificate {path}: {error}"))
+        })? {
+            if kind != SectionKind::Certificate {
                 return Err(AppError::InvalidInput(
                     "CA bundle must contain certificates only".into(),
                 ));
             }
-            let der = CertificateDer::from(certificate.into_contents());
+            let der = CertificateDer::from(contents);
             roots.add(der).map_err(|error| {
                 AppError::InvalidInput(format!("could not parse CA certificate: {error}"))
             })?;
+            count += 1;
+        }
+        if count == 0 {
+            return Err(AppError::InvalidInput(
+                "CA bundle contains no certificates".into(),
+            ));
         }
     } else if roots.is_empty() {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

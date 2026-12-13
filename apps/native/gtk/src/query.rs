@@ -79,6 +79,7 @@ pub struct QueryView {
     cached_target: RefCell<Option<CachedTarget>>,
     last_active_line: Cell<Option<i32>>,
     last_active_range: Cell<Option<(i32, i32)>>,
+    last_line_count: Cell<i32>,
     gutter_layout: RefCell<Option<gtk::pango::Layout>>,
 }
 
@@ -373,6 +374,7 @@ impl QueryView {
             cached_target: RefCell::new(None),
             last_active_line: Cell::new(None),
             last_active_range: Cell::new(None),
+            last_line_count: Cell::new(0),
             gutter_layout: RefCell::new(None),
         });
         view.connect(app, &scroller);
@@ -446,7 +448,10 @@ impl QueryView {
             let text = buffer
                 .text(&buffer.start_iter(), &buffer.end_iter(), false)
                 .to_string();
-            view.gutter.queue_draw();
+            let line_count = buffer.line_count();
+            if view.last_line_count.replace(line_count) != line_count {
+                view.gutter.queue_draw();
+            }
             let (from, to) = view.selection_bytes(&text);
             let typed = !view.writing.get();
             if typed {
@@ -804,7 +809,7 @@ impl QueryView {
     fn draw_gutter(&self, area: &gtk::DrawingArea, cr: &gtk::cairo::Context, width: i32) {
         use std::fmt::Write;
         let lines = self.buffer.line_count().max(1);
-        let digits = lines.to_string().len().max(2) as i32;
+        let digits = ((lines as u32).ilog10() as i32 + 1).max(2);
         let wanted = digits * 8 + 14;
         if area.content_width() != wanted {
             area.set_content_width(wanted);
@@ -1062,11 +1067,14 @@ impl QueryView {
             .get(&(profile, database))
             .map_or(&[][..], Vec::as_slice);
         let entries = &entries[..entries.len().min(100)];
-        let new_ids: Vec<uuid::Uuid> = entries.iter().map(|e| e.id).collect();
         let mut prev_ids = self.history_ids.borrow_mut();
-        if *prev_ids == new_ids && self.history_initialized.get() {
+        if self.history_initialized.get()
+            && prev_ids.len() == entries.len()
+            && prev_ids.iter().zip(entries).all(|(id, e)| *id == e.id)
+        {
             return;
         }
+        let new_ids: Vec<uuid::Uuid> = entries.iter().map(|e| e.id).collect();
         self.history_initialized.set(true);
         set_text(&self.history_count, &count(entries.len() as u64));
         self.history_stack

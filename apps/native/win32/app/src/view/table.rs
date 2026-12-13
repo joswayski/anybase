@@ -398,19 +398,23 @@ fn query_result_toolbar(
     if widgets::toggle(&mut right, Icon::Inspector, state.inspector_open, tip).clicked {
         state.inspector_open = !state.inspector_open;
     }
-    let selected: Vec<usize> = state.selected.iter().copied().collect();
-    if !selected.is_empty() {
+    let selected_count = state.selected.len();
+    if selected_count > 0 {
         let trigger = widgets::menu_trigger(
             &mut right,
-            &format!("{} selected", theme::count(selected.len() as u64)),
+            &format!("{} selected", theme::count(selected_count as u64)),
             "Actions for the selected rows",
         );
         let mut chosen = None;
+        let mut selected = Vec::new();
         widgets::menu(&mut right, &trigger, 220.0, |ui| {
+            selected = state.selected.iter().copied().collect();
             chosen = selection_menu(ui, cx, state, &selected, true);
             chosen.is_some()
         });
-        apply_menu(chosen, state, &selected, actions);
+        if chosen.is_some() {
+            apply_menu(chosen, state, &selected, actions);
+        }
     }
     if (state.columns_resized || !state.collapsed_columns.is_empty())
         && widgets::text_button(
@@ -429,19 +433,24 @@ fn query_result_toolbar(
     let mut row = right.child(left_rect, Dir::Right);
     row.spacing.x = 6.0;
     let enabled = !state.loading && !cx.saving && !cx.exporting;
-    let copyable = state.copyable_rows();
+    let copyable_count = state.page.as_ref().map_or(0, |page| {
+        page.rows
+            .len()
+            .saturating_sub(state.pending.values().filter(|p| p.deleted).count())
+    });
     if copy_icon_button(
         &mut row,
-        enabled && !copyable.is_empty(),
+        enabled && copyable_count > 0,
         cx.id("query-copy"),
         Some(&format!(
             "Copy results ({})",
-            theme::count(copyable.len() as u64)
+            theme::count(copyable_count as u64)
         )),
         "Copy results as CSV with headers",
     )
     .clicked
     {
+        let copyable = state.copyable_rows();
         let label = rows_label(copyable.len(), "result");
         actions.push(Action::Copy(state.csv(copyable.into_iter()), label));
     }
@@ -504,25 +513,31 @@ fn toolbar(
         state.inspector_open = !state.inspector_open;
     }
     let has_page = state.page.is_some() && !state.loading;
-    let selected: Vec<usize> = state.selected.iter().copied().collect();
-    if !selected.is_empty() {
+    let selected_count = state.selected.len();
+    if selected_count > 0 {
         let trigger = widgets::menu_trigger(
             &mut row,
-            &format!("{} selected", theme::count(selected.len() as u64)),
+            &format!("{} selected", theme::count(selected_count as u64)),
             "Actions for the selected rows",
         );
         let mut chosen = None;
+        let mut selected = Vec::new();
         widgets::menu(&mut row, &trigger, 220.0, |ui| {
+            selected = state.selected.iter().copied().collect();
             chosen = selection_menu(ui, cx, state, &selected, true);
             chosen.is_some()
         });
-        apply_menu(chosen, state, &selected, actions);
+        if chosen.is_some() {
+            apply_menu(chosen, state, &selected, actions);
+        }
     }
     let total = state
         .total_text()
         .map_or_else(String::new, |total| format!(" ({total})"));
     let export_label = if cx.exporting {
-        row.ctx.request_repaint_after(0.2);
+        if state.export_progress.is_some() {
+            row.ctx.request_repaint_after(0.2);
+        }
         let done = state
             .export_progress
             .as_ref()
@@ -1511,7 +1526,7 @@ struct GridEvents {
     toggle: Option<usize>,
     clicked: Option<usize>,
     context: Option<(usize, dbm_ui::Rect)>,
-    edit: Option<(usize, usize)>,
+    double_click: Option<(usize, f32)>,
     hovered_staged: Option<(usize, Rect)>,
     next_action: Option<usize>,
     copied_cell: bool,
@@ -1566,15 +1581,7 @@ fn data_grid(
             }
         })
         .collect();
-    let mut total = 0.0_f32;
-    let lefts: Vec<f32> = widths
-        .iter()
-        .map(|w| {
-            let l = total;
-            total += w;
-            l
-        })
-        .collect();
+    let total: f32 = widths.iter().sum();
     let modifiers = ui.ctx.modifiers();
     let events = RefCell::new(GridEvents::default());
     if std::mem::take(&mut state.scroll_top) {
@@ -1681,16 +1688,12 @@ fn data_grid(
                     e.context = Some((index, rect));
                 }
                 if ev.double_clicked
+                    && !deleted
                     && let Some(px) = ui.ctx.pointer()
                 {
                     let x = px.x - rect.left();
-                    if x >= 0.0
-                        && x < total
-                        && let Some(column) = lefts.iter().rposition(|l| *l <= x)
-                        && editable_column(cx, st, page, column)
-                        && !deleted
-                    {
-                        e.edit = Some((index, column));
+                    if x >= 0.0 && x < total {
+                        e.double_click = Some((index, x));
                     }
                 }
             },
@@ -1844,22 +1847,36 @@ fn data_grid(
     if let Some(index) = e.clicked {
         state.click_row(index, modifiers.shift, modifiers.ctrl);
     }
-    if let Some(cell) = e.edit {
-        state.selected = std::collections::BTreeSet::from([cell.0]);
-        state.anchor = Some(cell.0);
-        let value = state
-            .pending
-            .get(&cell.0)
-            .map_or(&page.rows[cell.0][cell.1], |p| &p.changes[cell.1]);
-        if let Some(size) = large_value_size(value) {
-            let text = format!(
-                "This {size} value is too large to edit in the grid; update it with a query."
-            );
-            state.message = Some(Message::error(text, ui.ctx.time()));
-        } else {
-            state.editing = Some(cell);
-            state.focus_editor = true;
-            ui.ctx.request_rerun();
+    if let Some((index, x)) = e.double_click {
+        let mut acc = 0.0_f32;
+        let mut hit = None;
+        for (col_idx, &w) in widths.iter().enumerate() {
+            if x < acc + w {
+                hit = Some(col_idx);
+                break;
+            }
+            acc += w;
+        }
+        if let Some(column) = hit
+            && editable_column(cx, state, page, column)
+        {
+            let cell = (index, column);
+            state.selected = std::collections::BTreeSet::from([cell.0]);
+            state.anchor = Some(cell.0);
+            let value = state
+                .pending
+                .get(&cell.0)
+                .map_or(&page.rows[cell.0][cell.1], |p| &p.changes[cell.1]);
+            if let Some(size) = large_value_size(value) {
+                let text = format!(
+                    "This {size} value is too large to edit in the grid; update it with a query."
+                );
+                state.message = Some(Message::error(text, ui.ctx.time()));
+            } else {
+                state.editing = Some(cell);
+                state.focus_editor = true;
+                ui.ctx.request_rerun();
+            }
         }
     }
     // Delete toggles staged deletion for the selection; Escape clears it.
@@ -2434,9 +2451,59 @@ fn inspector_field(
                 .text_mid(r.right() - w, r.center().y, &shown, font, color);
         }
     });
+    // Cache large-value size checks and formatted editable text for unmodified
+    // cells of the currently inspected row so large JSONB columns do not
+    // re-serialize up to 64 KiB on every frame (mouse move / caret blink).
+    struct InspectorFieldEntry {
+        large_size: Option<String>,
+        editable: String,
+    }
+    struct InspectorRowCache {
+        page_ptr: usize,
+        row_index: usize,
+        fields: std::collections::HashMap<usize, InspectorFieldEntry>,
+    }
+    thread_local! {
+        static INSPECTOR_CACHE: RefCell<Option<InspectorRowCache>> = const { RefCell::new(None) };
+    }
+
+    let unmodified = std::ptr::eq(current, original);
+    let page_ptr = std::ptr::from_ref(page) as usize;
+    let large_size = if unmodified {
+        INSPECTOR_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let entry = match &mut *cache {
+                Some(c) if c.page_ptr == page_ptr && c.row_index == index => c,
+                slot => slot.insert(InspectorRowCache {
+                    page_ptr,
+                    row_index: index,
+                    fields: std::collections::HashMap::new(),
+                }),
+            };
+            entry
+                .fields
+                .entry(column_index)
+                .or_insert_with(|| {
+                    let large_size = large_value_size(current);
+                    let editable = if large_size.is_none() {
+                        editable_text(current)
+                    } else {
+                        String::new()
+                    };
+                    InspectorFieldEntry {
+                        large_size,
+                        editable,
+                    }
+                })
+                .large_size
+                .clone()
+        })
+    } else {
+        large_value_size(current)
+    };
     // Laying out a multi-megabyte value costs seconds, so large values get
     // a read-only preview.
-    if let Some(size) = large_value_size(current) {
+    if let Some(size) = large_size {
         let preview = display_prefix(current, 160);
         ui.label_truncated(&format!("{preview}…"), theme::ui(12.0), theme::MUTED);
         ui.label_wrapped(
@@ -2452,10 +2519,6 @@ fn inspector_field(
         None => editable(cx, page) && !is_key,
     };
     let read_only = !can_edit || deleted || is_key;
-    let mut text = drafts
-        .get(&key)
-        .cloned()
-        .unwrap_or_else(|| editable_text(current));
     let id = field_editor_id(cx.tab_id, cx.embedded, column_index);
     let focused = ui.ctx.has_focus(id);
     let (fill, stroke) = if focused && !read_only {
@@ -2472,21 +2535,48 @@ fn inspector_field(
     };
     let rect = ui.allocate_row(26.0);
     ui.painter().rect(rect, 6.0, fill, Stroke::new(1.0, stroke));
-    let out = TextEdit::singleline(id, &mut text)
-        .frameless()
-        .interactive(!read_only)
-        .margin(6.0, 5.0)
-        .font(theme::ui(12.0))
-        .text_color(if read_only { theme::MUTED } else { theme::TEXT })
-        .hint(if current.is_null() { "NULL" } else { "" })
-        .hint_italic()
-        .name(&column.name)
-        .show_in(ui, rect);
-    if out.response.changed && !read_only {
-        drafts.insert(key, text);
-    }
+    let escaped = if let Some(draft) = drafts.get_mut(&key) {
+        let out = TextEdit::singleline(id, draft)
+            .frameless()
+            .interactive(!read_only)
+            .margin(6.0, 5.0)
+            .font(theme::ui(12.0))
+            .text_color(if read_only { theme::MUTED } else { theme::TEXT })
+            .hint(if current.is_null() { "NULL" } else { "" })
+            .hint_italic()
+            .name(&column.name)
+            .show_in(ui, rect);
+        out.escaped
+    } else {
+        let mut text = if unmodified {
+            INSPECTOR_CACHE.with(|cache| {
+                cache
+                    .borrow()
+                    .as_ref()
+                    .and_then(|c| c.fields.get(&column_index))
+                    .map(|e| e.editable.clone())
+                    .unwrap_or_else(|| editable_text(current))
+            })
+        } else {
+            editable_text(current)
+        };
+        let out = TextEdit::singleline(id, &mut text)
+            .frameless()
+            .interactive(!read_only)
+            .margin(6.0, 5.0)
+            .font(theme::ui(12.0))
+            .text_color(if read_only { theme::MUTED } else { theme::TEXT })
+            .hint(if current.is_null() { "NULL" } else { "" })
+            .hint_italic()
+            .name(&column.name)
+            .show_in(ui, rect);
+        if out.response.changed && !read_only {
+            drafts.insert(key, text);
+        }
+        out.escaped
+    };
     // Escape reverts the field to the row's value.
-    if out.escaped {
+    if escaped {
         drafts.remove(&key);
     }
 }

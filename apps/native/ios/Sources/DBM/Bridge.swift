@@ -13,7 +13,7 @@ final class Bridge: @unchecked Sendable {
         "connectDatabase", "listDatabases", "loadSchemaTree", "loadTablePage", "query", "listQueryHistory",
         "parseConnectionUrl",
     ]
-    private let queue = DispatchQueue(label: "app.dbm.bridge", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "app.dbm.bridge", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private var session: OpaquePointer?
     let demo: Bool
 
@@ -73,16 +73,18 @@ final class Bridge: @unchecked Sendable {
     /// open database session and do not block on the serialized session queue.
     func helper(_ request: [String: Any], completion: @escaping @MainActor (Result<Any, Error>) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
-            guard let command = request["command"] as? String, Self.allowedCommands.contains(command) else {
-                return finish(.failure(BridgeError.message("This operation is unavailable in the read-only mobile app.")), completion)
-            }
-            do {
-                let data = try JSONSerialization.data(withJSONObject: request)
-                let pointer = data.withUnsafeBytes { bytes in
-                    dbm_bridge_helper_call(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+            autoreleasepool {
+                guard let command = request["command"] as? String, Self.allowedCommands.contains(command) else {
+                    return finish(.failure(BridgeError.message("This operation is unavailable in the read-only mobile app.")), completion)
                 }
-                finish(.success(try Self.decode(pointer)), completion)
-            } catch { finish(.failure(error), completion) }
+                do {
+                    let data = try JSONSerialization.data(withJSONObject: request)
+                    let pointer = data.withUnsafeBytes { bytes in
+                        dbm_bridge_helper_call(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+                    }
+                    finish(.success(try Self.decode(pointer)), completion)
+                } catch { finish(.failure(error), completion) }
+            }
         }
     }
 

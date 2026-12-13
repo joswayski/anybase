@@ -206,11 +206,17 @@ final class GridHeaderView: NSTableHeaderView {
         let column = self.column(at: point)
         let next = (column: column, part: part(at: point, column: column))
         guard next.column != hovered.column || next.part != hovered.part else { return }
+        let previousColumn = hovered.column
         let wasAction: Int? = hovered.part == .collapse ? hovered.column : nil
         hovered = next
         let isAction: Int? = next.part == .collapse ? next.column : nil
-        if wasAction != isAction { onColumnAction?(isAction) }
-        needsDisplay = true
+        if wasAction != isAction {
+            onColumnAction?(isAction)
+            needsDisplay = true
+        } else {
+            if previousColumn >= 0 { setNeedsDisplay(headerRect(ofColumn: previousColumn)) }
+            if next.column >= 0 { setNeedsDisplay(headerRect(ofColumn: next.column)) }
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -316,7 +322,7 @@ final class GridRowView: NSTableRowView {
     private static let selectionFill = NSColor(hex: 0x4c9aff, alpha: 0.13)
     private static let selectionHoverFill = NSColor(hex: 0x4c9aff, alpha: 0.16)
 
-    var mark = RowMark.none { didSet { needsDisplay = true } }
+    var mark = RowMark.none { didSet { if mark != oldValue { needsDisplay = true } } }
     /// `tbody tr:hover`: a faint wash, stronger on deleted rows.
     var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
 
@@ -800,12 +806,12 @@ final class ResultGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         self.rows = []
         table.reloadData()
         table.tableColumns.forEach(table.removeTableColumn)
-        numeric = columns.map { Column(raw: $0).numeric }
-        columnNames = columns.map { Column(raw: $0).name }
-        for (index, column) in columns.enumerated() {
-            let model = Column(raw: column)
+        let models = columns.map(Column.init(raw:))
+        numeric = models.map(\.numeric)
+        columnNames = models.map(\.name)
+        for (index, model) in models.enumerated() {
             table.addGridColumn(id: String(index), title: model.name, dataType: "", primaryKey: false,
-                                width: defaultColumnWidth(model), rightAligned: numeric[index])
+                                width: defaultColumnWidth(model), rightAligned: model.numeric)
         }
         self.rows = rows
         table.reloadData()

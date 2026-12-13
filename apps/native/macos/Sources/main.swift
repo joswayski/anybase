@@ -799,6 +799,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                     self.loadTable(tab)
                 } else if let edit = EditableQueryResult(raw: dictionary(resultDict["editable"])) {
                     let state = TableState.fromQueryResult(resultDict, edit: edit, previous: previousState)
+                    // Drop duplicate raw rows from tab.result now that TableState owns them.
+                    var metadata = resultDict
+                    metadata["rows"] = []
+                    tab.result = metadata
                     if let edits = page?["pending"] as? [[String: Any]], !edits.isEmpty {
                         self.restoringEdits[tab.id] = edits
                     }
@@ -927,7 +931,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
               running[tab.id] == nil, !exporting.contains(tab.id) else { return }
         let columns = array(result["columns"]).map { string($0["name"]) }
         guard !columns.isEmpty else { return }
-        let rows = result["rows"] as? [[Any]] ?? []
+        let rows = tab.tableState?.page?.rows ?? (result["rows"] as? [[Any]] ?? [])
         let panel = NSSavePanel()
         let safe = String(tab.title.map { "\\/:*?\"<>|".contains($0) ? "_" : $0 })
         panel.nameFieldStringValue = "\(safe).csv"

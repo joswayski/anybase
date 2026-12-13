@@ -90,6 +90,51 @@ pub fn export_result_csv(
     file.finish(path)
 }
 
+/// Flushes formatted CSV chunks onto a dedicated blocking writer thread so
+/// large exports never stall Tokio async worker threads on disk I/O.
+const CSV_CHUNK_BYTES: usize = 64 * 1024;
+const CSV_CHANNEL_DEPTH: usize = 4;
+
+enum CsvMsg {
+    Chunk(Vec<u8>),
+    Finish,
+}
+
+struct CsvWriterHandle {
+    data_tx: std::sync::mpsc::SyncSender<CsvMsg>,
+    recycle_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    join: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+fn spawn_csv_writer(path: std::path::PathBuf, columns: Vec<String>) -> CsvWriterHandle {
+    let (data_tx, data_rx) = std::sync::mpsc::sync_channel::<CsvMsg>(CSV_CHANNEL_DEPTH);
+    let (recycle_tx, recycle_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(CSV_CHANNEL_DEPTH + 1);
+    let join = tokio::task::spawn_blocking(move || {
+        let mut file = CsvExport::create(&path, &columns)?;
+        for msg in data_rx {
+            match msg {
+                CsvMsg::Chunk(mut chunk) => {
+                    file.out.write_all(&chunk).map_err(|e| e.to_string())?;
+                    chunk.clear();
+                    let _ = recycle_tx.try_send(chunk);
+                }
+                CsvMsg::Finish => {
+                    file.finish(&path)?;
+                    return Ok(());
+                }
+            }
+        }
+        // Sender dropped before Finish (error or cancellation): drop the temp
+        // file without replacing `path`.
+        Ok(())
+    });
+    CsvWriterHandle {
+        data_tx,
+        recycle_rx,
+        join,
+    }
+}
+
 /// Exports every row matching `request`'s filters and order (its offset and
 /// limit are ignored) from the profile's live session to `path` as CSV, and
 /// returns the number of rows written. PostgreSQL and MySQL stream one
@@ -106,27 +151,53 @@ pub async fn export_table(
 ) -> Result<u64, String> {
     let export = |session: std::sync::Arc<crate::session::DbSession>| async move {
         progress(0);
-        let create_path = path.to_path_buf();
-        let create_columns = columns.to_vec();
-        let mut file =
-            tokio::task::spawn_blocking(move || CsvExport::create(&create_path, &create_columns))
-                .await
-                .map_err(|e| AppError::Storage(e.to_string()))?
-                .map_err(AppError::Storage)?;
-        let mut sink = |row: &[Value]| {
-            file.write_row(row).map_err(AppError::Storage)?;
-            // Report every 100 rows rather than on each one.
-            if file.written() % 100 == 0 {
-                progress(file.written());
-            }
-            Ok(())
+        let CsvWriterHandle {
+            data_tx,
+            mut recycle_rx,
+            join: writer_handle,
+        } = spawn_csv_writer(path.to_path_buf(), columns.to_vec());
+        let col_count = columns.len();
+        let mut buf = Vec::with_capacity(CSV_CHUNK_BYTES + 1024);
+        let mut written = 0u64;
+        let stream_result = {
+            let mut sink = |row: &[Value]| {
+                buf.push(b'\n');
+                write_csv_line(&mut buf, row.iter().take(col_count))
+                    .map_err(|e| AppError::Storage(e.to_string()))?;
+                written += 1;
+                if buf.len() >= CSV_CHUNK_BYTES {
+                    let next = recycle_rx
+                        .try_recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(CSV_CHUNK_BYTES + 1024));
+                    let chunk = std::mem::replace(&mut buf, next);
+                    data_tx
+                        .send(CsvMsg::Chunk(chunk))
+                        .map_err(|_| AppError::Storage("CSV writer stopped".into()))?;
+                }
+                // Report every 100 rows rather than on each one.
+                if written.is_multiple_of(100) {
+                    progress(written);
+                }
+                Ok(())
+            };
+            session.export_rows(request, &mut sink).await
         };
-        session.export_rows(request, &mut sink).await?;
-        let finish_path = path.to_path_buf();
-        tokio::task::spawn_blocking(move || file.finish(&finish_path))
+        if stream_result.is_ok() {
+            if !buf.is_empty() {
+                let _ = data_tx.send(CsvMsg::Chunk(buf));
+            }
+            let _ = data_tx.send(CsvMsg::Finish);
+        }
+        drop(data_tx);
+        let writer_result = writer_handle
             .await
-            .map_err(|e| AppError::Storage(e.to_string()))?
-            .map_err(AppError::Storage)
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        match (stream_result, writer_result) {
+            (Ok(_), Ok(())) => Ok(written),
+            (Err(err), Ok(())) => Err(err),
+            // Prefer the real I/O error from the writer over "CSV writer stopped".
+            (_, Err(io_err)) => Err(AppError::Storage(io_err)),
+        }
     };
     state
         .with_session_retry(request.profile_id, export)
@@ -152,34 +223,62 @@ where
     Fut: Future<Output = Result<TablePage, E>>,
     E: std::fmt::Display,
 {
-    let create_path = path.to_path_buf();
-    let create_columns = columns.to_vec();
-    let mut file =
-        tokio::task::spawn_blocking(move || CsvExport::create(&create_path, &create_columns))
-            .await
-            .map_err(|e| e.to_string())??;
+    let CsvWriterHandle {
+        data_tx,
+        mut recycle_rx,
+        join: writer_handle,
+    } = spawn_csv_writer(path.to_path_buf(), columns.to_vec());
+    let col_count = columns.len();
+    let mut buf = Vec::with_capacity(CSV_CHUNK_BYTES + 1024);
+    let mut written = 0u64;
     let mut offset = 0u32;
-    loop {
-        let page = load(TablePageRequest {
-            offset,
-            limit: EXPORT_PAGE_SIZE,
-            include_total: Some(false),
-            ..request.clone()
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        for row in &page.rows {
-            file.write_row(row)?;
+    let load_result: Result<(), String> = async {
+        loop {
+            let page = load(TablePageRequest {
+                offset,
+                limit: EXPORT_PAGE_SIZE,
+                include_total: Some(false),
+                ..request.clone()
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            for row in &page.rows {
+                buf.push(b'\n');
+                write_csv_line(&mut buf, row.iter().take(col_count)).map_err(|e| e.to_string())?;
+                written += 1;
+                if buf.len() >= CSV_CHUNK_BYTES {
+                    let next = recycle_rx
+                        .try_recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(CSV_CHUNK_BYTES + 1024));
+                    let chunk = std::mem::replace(&mut buf, next);
+                    data_tx
+                        .send(CsvMsg::Chunk(chunk))
+                        .map_err(|_| "CSV writer stopped".to_owned())?;
+                }
+            }
+            offset += u32::try_from(page.rows.len()).map_err(|e| e.to_string())?;
+            if !page.has_more || page.rows.is_empty() {
+                break;
+            }
         }
-        offset += u32::try_from(page.rows.len()).map_err(|e| e.to_string())?;
-        if !page.has_more || page.rows.is_empty() {
-            break;
+        if !buf.is_empty() {
+            data_tx
+                .send(CsvMsg::Chunk(buf))
+                .map_err(|_| "CSV writer stopped".to_owned())?;
         }
+        data_tx
+            .send(CsvMsg::Finish)
+            .map_err(|_| "CSV writer stopped".to_owned())?;
+        Ok(())
     }
-    let finish_path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || file.finish(&finish_path))
-        .await
-        .map_err(|e| e.to_string())?
+    .await;
+    drop(data_tx);
+    let writer_result = writer_handle.await.map_err(|e| e.to_string())?;
+    match (load_result, writer_result) {
+        (Ok(()), Ok(())) => Ok(written),
+        (Err(err), Ok(())) => Err(err),
+        (_, Err(io_err)) => Err(io_err),
+    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use redis_rs::aio::MultiplexedConnection;
@@ -39,7 +40,7 @@ const KEY_TYPES: [&str; 6] = ["string", "hash", "list", "set", "zset", "stream"]
 struct CachedKeyIndex {
     filters: Vec<FilterCondition>,
     order_by: Option<OrderSpec>,
-    index: KeyIndex,
+    index: Arc<KeyIndex>,
     scanned_at: Instant,
 }
 
@@ -153,36 +154,42 @@ impl RedisSession {
         let mut conn = self.conn();
         if request.schema == "keys" && request.table == "all" {
             let cached = if request.offset > 0 {
-                let guard = self.key_index_cache.lock().await;
-                guard.as_ref().and_then(|entry| {
-                    if entry.scanned_at.elapsed() < KEY_INDEX_CACHE_TTL
-                        && entry.filters == request.filters
-                        && entry.order_by == request.order_by
+                let mut guard = self.key_index_cache.lock().await;
+                if let Some(entry) = guard.as_ref() {
+                    if entry.scanned_at.elapsed() >= KEY_INDEX_CACHE_TTL {
+                        *guard = None;
+                        None
+                    } else if entry.filters == request.filters && entry.order_by == request.order_by
                     {
-                        Some(entry.index.clone())
+                        Some(Arc::clone(&entry.index))
                     } else {
                         None
                     }
-                })
+                } else {
+                    None
+                }
             } else {
                 None
             };
             let index = match cached {
                 Some(index) => index,
                 None => {
-                    let scanned = KeyIndex::scan(&mut conn, request).await?;
+                    let scanned = Arc::new(KeyIndex::scan(&mut conn, request).await?);
+                    let mut guard = self.key_index_cache.lock().await;
                     if scanned.keys.len() <= KEY_INDEX_CACHE_MAX_KEYS {
-                        *self.key_index_cache.lock().await = Some(CachedKeyIndex {
+                        *guard = Some(CachedKeyIndex {
                             filters: request.filters.clone(),
                             order_by: request.order_by.clone(),
-                            index: scanned.clone(),
+                            index: Arc::clone(&scanned),
                             scanned_at: Instant::now(),
                         });
+                    } else {
+                        *guard = None;
                     }
                     scanned
                 }
             };
-            return keys_table_page_with_index(&mut conn, request, index).await;
+            return keys_table_page_with_index(&mut conn, request, &index).await;
         }
         key_table_page(&mut conn, request).await
     }
@@ -349,25 +356,22 @@ async fn open_connection(
     password: Option<&str>,
     tls: bool,
 ) -> ConnectAttempt {
-    let info = connection_info(profile, password, tls)?;
+    let redis = redis_connection_info(profile, password)?;
     let connection = if tls {
         let tls_mode = profile.tls_mode.clone();
         let ca_cert_path = profile.ca_cert_path.clone();
         let tls_config = tokio::task::spawn_blocking(move || {
-            crate::tls::build_client_config(&tls_mode, ca_cert_path.as_deref())
+            crate::tls::build_client_config_arc(&tls_mode, ca_cert_path.as_deref())
         })
         .await
         .map_err(|error| AppError::Database(error.to_string()))??;
         let server_name = crate::tls::server_name(&profile.host)?;
-        connect_rustls(
-            &profile.host,
-            profile.port,
-            &info.redis,
-            tls_config,
-            server_name,
-        )
-        .await
+        connect_rustls(&profile.host, profile.port, &redis, tls_config, server_name).await
     } else {
+        let info = ConnectionInfo {
+            addr: ConnectionAddr::Tcp(profile.host.clone(), profile.port),
+            redis,
+        };
         Client::open(info)?.get_multiplexed_async_connection().await
     };
     let mut connection = match connection {
@@ -384,12 +388,12 @@ async fn connect_rustls(
     host: &str,
     port: u16,
     redis: &RedisConnectionInfo,
-    tls_config: rustls::ClientConfig,
+    tls_config: Arc<rustls::ClientConfig>,
     server_name: rustls::pki_types::ServerName<'static>,
 ) -> redis_rs::RedisResult<MultiplexedConnection> {
     let tcp = tokio::net::TcpStream::connect((host, port)).await?;
     tcp.set_nodelay(true)?;
-    let stream = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_config))
+    let stream = tokio_rustls::TlsConnector::from(tls_config)
         .connect(server_name, tcp)
         .await
         .map_err(|error| {
@@ -405,25 +409,11 @@ async fn connect_rustls(
     Ok(connection)
 }
 
-fn connection_info(
+fn redis_connection_info(
     profile: &ConnectionProfile,
     password: Option<&str>,
-    tls: bool,
-) -> AppResult<ConnectionInfo> {
+) -> AppResult<RedisConnectionInfo> {
     let db = parse_redis_database(&profile.default_database)?;
-    let addr = if tls {
-        ConnectionAddr::TcpTls {
-            host: profile.host.clone(),
-            port: profile.port,
-            // Preferred TLS without a CA encrypts without verifying, as
-            // before; a configured CA is always verified.
-            insecure: matches!(profile.tls_mode, TlsMode::Preferred)
-                && profile.ca_cert_path.is_none(),
-            tls_params: None,
-        }
-    } else {
-        ConnectionAddr::Tcp(profile.host.clone(), profile.port)
-    };
     let mut redis = RedisConnectionInfo {
         db,
         username: None,
@@ -437,7 +427,7 @@ fn connection_info(
     if !username.is_empty() && !username.eq_ignore_ascii_case("default") {
         redis.username = Some(username.to_owned());
     }
-    Ok(ConnectionInfo { addr, redis })
+    Ok(redis)
 }
 
 async fn cluster_enabled(conn: &mut MultiplexedConnection) -> AppResult<bool> {
@@ -683,7 +673,7 @@ impl KeyIndex {
 async fn keys_table_page_with_index(
     conn: &mut MultiplexedConnection,
     request: &TablePageRequest,
-    index: KeyIndex,
+    index: &KeyIndex,
 ) -> AppResult<TablePage> {
     let metadata = key_index_metadata();
     let limit = request.limit.clamp(1, MAX_PAGE_SIZE);
@@ -692,8 +682,9 @@ async fn keys_table_page_with_index(
     let (page_rows, total) = if index.pages_by_key {
         // The common path only needs TYPE/TTL for the keys on this page.
         let total = index.keys.len();
-        let keys: Vec<_> = index.keys.into_iter().skip(offset).take(take).collect();
-        (key_index_rows(conn, &keys).await?, total)
+        let start = offset.min(total);
+        let end = start.saturating_add(take).min(total);
+        (key_index_rows(conn, &index.keys[start..end]).await?, total)
     } else {
         let rows = index.matching_rows(conn, request).await?;
         let total = rows.len();
@@ -1606,7 +1597,7 @@ struct CompiledKeyFilter {
     operator: FilterOperator,
     value: String,
     lower: String,
-    items: Vec<String>,
+    items: HashSet<String>,
 }
 
 impl CompiledKeyFilter {
@@ -1623,7 +1614,7 @@ impl CompiledKeyFilter {
                 .split(',')
                 .map(|item| item.trim().to_owned())
                 .collect(),
-            _ => Vec::new(),
+            _ => HashSet::new(),
         };
         Self {
             operator: filter.operator,
@@ -1644,8 +1635,8 @@ impl CompiledKeyFilter {
             FilterOperator::GreaterThanOrEqual => key >= self.value.as_str(),
             FilterOperator::LessThan => key < self.value.as_str(),
             FilterOperator::LessThanOrEqual => key <= self.value.as_str(),
-            FilterOperator::In => self.items.iter().any(|item| item == key),
-            FilterOperator::NotIn => self.items.iter().all(|item| item != key),
+            FilterOperator::In => self.items.contains(key),
+            FilterOperator::NotIn => !self.items.contains(key),
             FilterOperator::IsNull => false,
             FilterOperator::IsNotNull => true,
         }
@@ -1701,7 +1692,7 @@ struct CompiledRowFilter {
     operator: FilterOperator,
     value: String,
     lower: String,
-    items: Vec<String>,
+    items: HashSet<String>,
     int_value: Option<i64>,
     float_value: Option<f64>,
 }
@@ -1724,7 +1715,7 @@ impl CompiledRowFilter {
                 .split(',')
                 .map(|item| item.trim().to_owned())
                 .collect(),
-            _ => Vec::new(),
+            _ => HashSet::new(),
         };
         let (int_value, float_value) = match filter.operator {
             FilterOperator::GreaterThan
@@ -1766,8 +1757,8 @@ impl CompiledRowFilter {
                     FilterOperator::Contains => contains_ascii_ci(text.as_ref(), &self.lower),
                     FilterOperator::StartsWith => starts_with_ascii_ci(text.as_ref(), &self.lower),
                     FilterOperator::EndsWith => ends_with_ascii_ci(text.as_ref(), &self.lower),
-                    FilterOperator::In => self.items.iter().any(|item| item == text.as_ref()),
-                    FilterOperator::NotIn => self.items.iter().all(|item| item != text.as_ref()),
+                    FilterOperator::In => self.items.contains(text.as_ref()),
+                    FilterOperator::NotIn => !self.items.contains(text.as_ref()),
                     _ => unreachable!(),
                 }
             }

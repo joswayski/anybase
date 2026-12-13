@@ -238,7 +238,8 @@ fn export_body(
     let height = 26.0;
     let y = top + height / 2.0;
     let lead = format!("Exported {} {noun} to ", theme::count(rows));
-    let lead_w = ui.painter().text_mid(left, y, &lead, font, NOTICE_TEXT);
+    let lead_w = ui.ctx.fonts.width(&lead, font);
+    ui.painter().text_mid(left, y, &lead, font, NOTICE_TEXT);
     let room = (right - left - lead_w - 180.0).max(40.0);
     let (name_w, _) = ui
         .painter()

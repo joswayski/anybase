@@ -2,8 +2,10 @@ package com.dbm.nativeapp
 
 import androidx.compose.runtime.Immutable
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
@@ -36,8 +38,56 @@ data class GridData(
     }
 }
 
+private fun appendJsonPreview(element: JsonElement, sb: StringBuilder, limit: Int) {
+    if (sb.length >= limit) return
+    when (element) {
+        is JsonNull -> sb.append("null")
+        is JsonPrimitive -> {
+            val raw = element.toString()
+            val room = limit - sb.length
+            if (raw.length <= room) sb.append(raw) else sb.append(raw, 0, room)
+        }
+        is JsonArray -> {
+            sb.append('[')
+            for (i in element.indices) {
+                if (sb.length >= limit) break
+                if (i > 0) sb.append(',')
+                appendJsonPreview(element[i], sb, limit)
+            }
+            if (sb.length < limit) sb.append(']')
+        }
+        is JsonObject -> {
+            sb.append('{')
+            var first = true
+            for ((k, v) in element) {
+                if (sb.length >= limit) break
+                if (!first) sb.append(',')
+                first = false
+                val encodedKey = JsonPrimitive(k).toString()
+                val room = limit - sb.length
+                if (encodedKey.length <= room) sb.append(encodedKey) else {
+                    sb.append(encodedKey, 0, room)
+                    break
+                }
+                if (sb.length >= limit) break
+                sb.append(':')
+                appendJsonPreview(v, sb, limit)
+            }
+            if (sb.length < limit) sb.append('}')
+        }
+    }
+}
+
 internal fun cellText(value: JsonElement?): String {
-    val raw = if (value == null || value is JsonNull) "NULL" else (value as? JsonPrimitive)?.contentOrNull ?: value.toString()
+    val raw = when {
+        value == null || value is JsonNull -> "NULL"
+        value is JsonPrimitive -> value.contentOrNull ?: value.toString()
+        else -> {
+            val sb = StringBuilder(64)
+            appendJsonPreview(value, sb, 200)
+            sb.toString()
+        }
+    }
     val preview = if (raw.length > 200) raw.take(200) else raw
     return if ('\n' in preview) preview.replace('\n', ' ') else preview
 }

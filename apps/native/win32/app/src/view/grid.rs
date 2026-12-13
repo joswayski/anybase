@@ -163,15 +163,22 @@ pub fn grid(
 }
 
 /// A grid cell's text: `NULL` in faint italics, else the first 200
-/// characters on one line.
-pub fn cell_text(value: &Value) -> (String, dbm_ui::Font, Color32) {
+/// characters on one line (borrowing without allocation when possible).
+pub fn cell_text<'a>(value: &'a Value) -> (std::borrow::Cow<'a, str>, dbm_ui::Font, Color32) {
+    use std::borrow::Cow;
     if value.is_null() {
-        ("NULL".to_owned(), theme::ui(12.0).italics(), theme::FAINT)
+        (
+            Cow::Borrowed("NULL"),
+            theme::ui(12.0).italics(),
+            theme::FAINT,
+        )
     } else {
-        let mut text = display_prefix(value, 200);
-        if text.contains('\n') {
-            text = text.replace('\n', " ");
-        }
+        let text = display_prefix(value, 200);
+        let text = if text.as_bytes().contains(&b'\n') {
+            Cow::Owned(text.replace('\n', " "))
+        } else {
+            text
+        };
         (text, theme::ui(12.0), theme::TEXT)
     }
 }
@@ -204,8 +211,8 @@ pub fn value_cell(
         .text_styled(pos2(x, y), shown, font, color, false, strike);
     let cid = ui.make_id("cell");
     if ui.ctx.a11y_enabled() {
-        let mut node = Node::new(cid.0, Role::Cell, &text, rect);
-        node.value = Some(text.clone());
+        let mut node = Node::new(cid.0, Role::Cell, text.as_ref(), rect);
+        node.value = Some(text.as_ref().to_owned());
         ui.a11y(node);
     }
     let hovered = ui.rect_contains_pointer(rect);

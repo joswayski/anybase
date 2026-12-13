@@ -92,7 +92,7 @@ impl std::ops::Deref for App {
 
 impl App {
     pub fn new(application: &gtk::Application, demo: bool) -> Self {
-        let (wake_tx, wake_rx) = async_channel::unbounded::<()>();
+        let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
         let wake: dbm_desktop::Wake = std::sync::Arc::new(move || {
             let _ = wake_tx.try_send(());
         });
@@ -289,6 +289,57 @@ impl App {
                     }
                 });
             }
+            Effect::CopyTableRows {
+                tab,
+                columns,
+                page,
+                overrides,
+                rows,
+                label,
+            } => {
+                let app = self.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    let csv = gtk::gio::spawn_blocking(move || {
+                        let map: std::collections::HashMap<usize, Vec<serde_json::Value>> =
+                            overrides.into_iter().collect();
+                        let col_count = columns.len();
+                        let mut out = Vec::with_capacity((rows.len() + 1) * col_count.max(1) * 12);
+                        let _ = dbm_core::sql_text::write_csv_header(&mut out, &columns);
+                        for idx in rows {
+                            let row = map
+                                .get(&idx)
+                                .map(Vec::as_slice)
+                                .or_else(|| page.rows.get(idx).map(Vec::as_slice));
+                            if let Some(row) = row {
+                                out.push(b'\n');
+                                let _ = dbm_core::sql_text::write_csv_line(
+                                    &mut out,
+                                    row.iter().take(col_count),
+                                );
+                            }
+                        }
+                        String::from_utf8(out).expect("CSV output is valid UTF-8")
+                    })
+                    .await;
+                    match csv {
+                        Ok(text) => {
+                            if app.state.borrow().tab(tab).is_some() {
+                                app.window.clipboard().set_text(&text);
+                            }
+                            app.update(|state| state.table_rows_copied(tab, label, Ok(())));
+                        }
+                        Err(_) => {
+                            app.update(|state| {
+                                state.table_rows_copied(
+                                    tab,
+                                    label,
+                                    Err("The CSV writer stopped.".into()),
+                                )
+                            });
+                        }
+                    }
+                });
+            }
             Effect::PickExport { tab, file_name } => {
                 let app = self.clone();
                 save_dialog(&self.window, &file_name, move |path| {
@@ -299,7 +350,7 @@ impl App {
                 tab,
                 file_name,
                 columns,
-                result,
+                rows,
             } => {
                 let app = self.clone();
                 save_dialog(&self.window, &file_name, move |path| {
@@ -309,7 +360,7 @@ impl App {
                     };
                     glib::MainContext::default().spawn_local(async move {
                         let written = gtk::gio::spawn_blocking(move || {
-                            dbm_core::export::export_result_csv(&path, &columns, &result.rows)
+                            dbm_core::export::export_result_csv(&path, &columns, rows.as_slice())
                                 .map(|rows| Some((path, rows)))
                         })
                         .await
@@ -612,7 +663,7 @@ impl App {
         // Every palette swatch and the form's custom color need a class too.
         let mut unique = std::collections::BTreeSet::new();
         for profile in &state.profiles {
-            unique.insert(state.profile_color(profile.id));
+            unique.insert(crate::state::color_of(profile));
         }
         for color in crate::state::CONNECTION_COLORS {
             unique.insert(color);

@@ -73,9 +73,13 @@ struct AsciiTable {
     ellipsis: f32,
 }
 
+const MAX_NON_ASCII_CACHE: usize = 8_192;
+
 pub struct Fonts {
     backend: Box<dyn FontBackend>,
-    ascii: RefCell<HashMap<(u32, u8), Box<AsciiTable>>>,
+    /// Small flat table (~6–12 distinct font sizes/styles in the UI) so ASCII
+    /// advance lookups avoid double HashMap hashing on every call.
+    ascii: RefCell<Vec<((u32, u8), Box<AsciiTable>)>>,
     cache: RefCell<HashMap<(char, u32, u8), f32>>,
 }
 
@@ -90,11 +94,12 @@ impl Fonts {
     pub fn new(backend: Box<dyn FontBackend>) -> Self {
         Fonts {
             backend,
-            ascii: RefCell::default(),
+            ascii: RefCell::new(Vec::new()),
             cache: RefCell::default(),
         }
     }
 
+    #[inline]
     fn font_key(font: Font) -> (u32, u8) {
         (
             font.size.to_bits(),
@@ -102,21 +107,38 @@ impl Fonts {
         )
     }
 
-    fn ensure_ascii(&self, font: Font) -> (u32, u8) {
+    fn ascii_index(&self, font: Font) -> usize {
         let key = Self::font_key(font);
-        if !self.ascii.borrow().contains_key(&key) {
-            let mut advances = [-1.0; 128];
-            advances[b'\n' as usize] = 0.0;
-            advances[b'\r' as usize] = 0.0;
-            let space = self.backend.advance(' ', font);
-            advances[b' ' as usize] = space;
-            advances[b'\t' as usize] = space * 4.0;
-            let ellipsis = self.backend.advance('…', font);
-            self.ascii
-                .borrow_mut()
-                .insert(key, Box::new(AsciiTable { advances, ellipsis }));
+        let mut ascii = self.ascii.borrow_mut();
+        if let Some(pos) = ascii.iter().position(|(k, _)| *k == key) {
+            return pos;
         }
-        key
+        let mut advances = [-1.0; 128];
+        advances[b'\n' as usize] = 0.0;
+        advances[b'\r' as usize] = 0.0;
+        let space = self.backend.advance(' ', font);
+        advances[b' ' as usize] = space;
+        advances[b'\t' as usize] = space * 4.0;
+        let ellipsis = self.backend.advance('…', font);
+        let pos = ascii.len();
+        ascii.push((key, Box::new(AsciiTable { advances, ellipsis })));
+        pos
+    }
+
+    #[inline]
+    fn non_ascii_advance(&self, ch: char, font: Font) -> f32 {
+        let fkey = Self::font_key(font);
+        let key = (ch, fkey.0, fkey.1);
+        if let Some(w) = self.cache.borrow().get(&key) {
+            return *w;
+        }
+        let w = self.backend.advance(ch, font);
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() >= MAX_NON_ASCII_CACHE {
+            cache.clear();
+        }
+        cache.insert(key, w);
+        w
     }
 
     #[inline]
@@ -131,46 +153,30 @@ impl Fonts {
             *slot = w;
             return w;
         }
-        let key = (
-            ch,
-            font.size.to_bits(),
-            font.bold as u8 | (font.italic as u8) << 1,
-        );
-        if let Some(w) = self.cache.borrow().get(&key) {
-            return *w;
-        }
-        let w = self.backend.advance(ch, font);
-        self.cache.borrow_mut().insert(key, w);
-        w
+        self.non_ascii_advance(ch, font)
     }
 
     pub fn advance(&self, ch: char, font: Font) -> f32 {
         if ch == '\n' || ch == '\r' {
             return 0.0;
         }
-        let fkey = self.ensure_ascii(font);
         let code = ch as u32;
         if code < 128 {
+            let idx = self.ascii_index(font);
             let mut ascii = self.ascii.borrow_mut();
-            let table = ascii.get_mut(&fkey).expect("ascii table initialized");
+            let table = &mut ascii[idx].1;
             return self.advance_with_table(ch, font, table);
         }
-        let key = (ch, fkey.0, fkey.1);
-        if let Some(w) = self.cache.borrow().get(&key) {
-            return *w;
-        }
-        let w = self.backend.advance(ch, font);
-        self.cache.borrow_mut().insert(key, w);
-        w
+        self.non_ascii_advance(ch, font)
     }
 
     pub fn width(&self, text: &str, font: Font) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
-        let fkey = self.ensure_ascii(font);
+        let idx = self.ascii_index(font);
         let mut ascii = self.ascii.borrow_mut();
-        let table = ascii.get_mut(&fkey).expect("ascii table initialized");
+        let table = &mut ascii[idx].1;
         let mut sum = 0.0;
         for c in text.chars() {
             sum += self.advance_with_table(c, font, table);
@@ -191,9 +197,9 @@ impl Fonts {
         if line.is_empty() || max_x <= 0.0 || max_x <= min_x {
             return (0, 0, 0.0);
         }
-        let fkey = self.ensure_ascii(font);
+        let idx = self.ascii_index(font);
         let mut ascii = self.ascii.borrow_mut();
-        let table = ascii.get_mut(&fkey).expect("ascii table initialized");
+        let table = &mut ascii[idx].1;
         let mut x = 0.0;
         let mut start = 0;
         let mut start_x = 0.0;
@@ -224,9 +230,9 @@ impl Fonts {
     ) -> (std::borrow::Cow<'a, str>, f32, bool) {
         let line = text.split('\n').next().unwrap_or("");
         let has_newline = line.len() < text.len();
-        let fkey = self.ensure_ascii(font);
+        let idx = self.ascii_index(font);
         let mut ascii = self.ascii.borrow_mut();
-        let table = ascii.get_mut(&fkey).expect("ascii table initialized");
+        let table = &mut ascii[idx].1;
         let ellipsis = table.ellipsis;
         let mut used = 0.0;
         let mut fit_end = 0;
@@ -288,9 +294,9 @@ impl Fonts {
             });
             return;
         }
-        let fkey = self.ensure_ascii(font);
+        let idx = self.ascii_index(font);
         let mut ascii = self.ascii.borrow_mut();
-        let table = ascii.get_mut(&fkey).expect("ascii table initialized");
+        let table = &mut ascii[idx].1;
         let mut line_start = 0;
         let mut width = 0.0;
         // The last break opportunity: byte offset after a space, and the
@@ -349,9 +355,9 @@ impl Fonts {
         if line.is_empty() {
             return out;
         }
-        let fkey = self.ensure_ascii(font);
+        let idx = self.ascii_index(font);
         let mut ascii = self.ascii.borrow_mut();
-        let table = ascii.get_mut(&fkey).expect("ascii table initialized");
+        let table = &mut ascii[idx].1;
         for c in line.chars() {
             x += self.advance_with_table(c, font, table);
             out.push(x);

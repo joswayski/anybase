@@ -389,15 +389,19 @@ pub fn copy_icon_button_in(
 ) -> Response {
     let key = id.with("copied-at");
     let now = ui.ctx.time();
-    let copied = ui.ctx.data::<f64>(key).is_some_and(|at| {
-        let remaining = COPIED_FLASH_SECONDS - (now - at);
-        if remaining > 0.0 {
-            ui.ctx.request_repaint_after(remaining);
-            true
-        } else {
-            false
+    let copied = match ui.ctx.data::<f64>(key) {
+        Some(at) => {
+            let remaining = COPIED_FLASH_SECONDS - (now - at);
+            if remaining > 0.0 {
+                ui.ctx.request_repaint_after(remaining);
+                true
+            } else {
+                ui.ctx.remove_data(key);
+                false
+            }
         }
-    });
+        None => false,
+    };
     let (icon, shown_label, shown_tip, tint) = if copied {
         (
             Icon::Check,
@@ -419,6 +423,25 @@ pub fn copy_icon_button_in(
         Some(id),
     );
     if r.clicked {
+        let tracker = Id::new("copied-at-keys");
+        let mut stale = Vec::new();
+        {
+            let list = ui.ctx.data_mut::<Vec<(Id, f64)>>(tracker, Vec::new);
+            list.retain(|&(old_key, at)| {
+                let keep = old_key != key && now - at < COPIED_FLASH_SECONDS;
+                if !keep && old_key != key {
+                    stale.push(old_key);
+                }
+                keep
+            });
+            while list.len() >= 8 {
+                stale.push(list.remove(0).0);
+            }
+            list.push((key, now));
+        }
+        for old_key in stale {
+            ui.ctx.remove_data(old_key);
+        }
         ui.ctx.insert_data(key, now);
         ui.ctx.request_repaint_after(COPIED_FLASH_SECONDS);
     }

@@ -525,7 +525,7 @@ impl Workbench {
 /// depth 0; `toggled` holds the ones flipped from that default.
 fn schema_branch(
     ui: &mut Ui,
-    (profile, toggled): (Uuid, &mut std::collections::HashSet<(Uuid, String)>),
+    (profile, toggled): (Uuid, &mut std::collections::HashSet<(Uuid, Id)>),
     node: &SchemaNode,
     depth: usize,
     force_open: bool,
@@ -537,20 +537,18 @@ fn schema_branch(
     // column, a 15 px icon, then 12.5 px text.
     let x0 = 8.0 + depth as f32 * 14.0;
     let rect = ui.allocate_row(26.0);
-    let make_key = || {
-        format!(
-            "{depth}/{}/{}/{}",
-            node.kind,
-            node.schema.as_deref().unwrap_or(""),
-            node.name
-        )
-    };
+    let node_key = Id::new((
+        depth,
+        &node.kind,
+        node.schema.as_deref().unwrap_or(""),
+        &node.name,
+    ));
     let is_open = leaf.is_none()
         && (force_open
             || if toggled.is_empty() {
                 depth < 1
             } else {
-                (depth < 1) != toggled.contains(&(profile, make_key()))
+                (depth < 1) != toggled.contains(&(profile, node_key))
             });
     // Large schemas have thousands of rows; only draw the visible ones.
     if rect.intersects(ui.clip_rect()) {
@@ -640,11 +638,8 @@ fn schema_branch(
         if response.clicked {
             if let Some((schema, table)) = leaf {
                 *open = Some((schema.clone(), table.clone()));
-            } else {
-                let key = make_key();
-                if !toggled.remove(&(profile, key.clone())) {
-                    toggled.insert((profile, key));
-                }
+            } else if !toggled.remove(&(profile, node_key)) {
+                toggled.insert((profile, node_key));
             }
         }
     }

@@ -559,12 +559,16 @@ impl Renderer {
                     stroke,
                 } => {
                     if !fill.is_transparent() {
-                        self.rounded(
-                            *rect,
-                            *radius,
-                            |g| dc.FillGeometry(g, self.set(*fill), None),
-                            |rr| dc.FillRoundedRectangle(rr, self.set(*fill)),
-                        );
+                        if *radius == Radius::ZERO {
+                            dc.FillRectangle(&rectf(*rect), self.set(*fill));
+                        } else {
+                            self.rounded(
+                                *rect,
+                                *radius,
+                                |g| dc.FillGeometry(g, self.set(*fill), None),
+                                |rr| dc.FillRoundedRectangle(rr, self.set(*fill)),
+                            );
+                        }
                     }
                     if !stroke.is_none() {
                         // Inside the edge.
@@ -576,12 +580,16 @@ impl Renderer {
                             se: (radius.se - stroke.width / 2.0).max(0.0),
                         };
                         let w = stroke.width;
-                        self.rounded(
-                            r,
-                            rad,
-                            |g| dc.DrawGeometry(g, self.set(stroke.color), w, None),
-                            |rr| dc.DrawRoundedRectangle(rr, self.set(stroke.color), w, None),
-                        );
+                        if rad == Radius::ZERO {
+                            dc.DrawRectangle(&rectf(r), self.set(stroke.color), w, None);
+                        } else {
+                            self.rounded(
+                                r,
+                                rad,
+                                |g| dc.DrawGeometry(g, self.set(stroke.color), w, None),
+                                |rr| dc.DrawRoundedRectangle(rr, self.set(stroke.color), w, None),
+                            );
+                        }
                     }
                 }
                 Shape::Circle {

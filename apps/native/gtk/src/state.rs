@@ -525,12 +525,13 @@ impl TableState {
     /// Builds a table state directly from an editable SQL query result,
     /// preserving inspector/collapsed state when refreshing the same columns.
     pub fn from_query_result(
+        rows: Vec<Vec<Value>>,
         result: &QueryResponse,
         edit: EditableQueryResult,
         previous: Option<&Self>,
         page_id: u64,
     ) -> Self {
-        let page = edit.synthetic_table_page(&result.columns, result.rows.clone());
+        let page = edit.synthetic_table_page(&result.columns, rows);
         let same_shape = previous.is_some_and(|prev| {
             prev.query_edit.is_some()
                 && prev
@@ -984,6 +985,22 @@ pub struct ConfirmQuery {
     pub refresh: bool,
 }
 
+/// Backing rows for [`Effect::SaveResult`], avoiding duplicating up to 10k rows
+/// between `QueryResponse` and an editable query result's `TablePage`.
+pub enum SaveRows {
+    Query(Arc<QueryResponse>),
+    Table(Arc<TablePage>),
+}
+
+impl SaveRows {
+    pub fn as_slice(&self) -> &[Vec<Value>] {
+        match self {
+            Self::Query(result) => &result.rows,
+            Self::Table(page) => &page.rows,
+        }
+    }
+}
+
 /// Work the widgets do on the state's behalf after an update.
 pub enum Effect {
     Copy(String),
@@ -992,6 +1009,15 @@ pub enum Effect {
         tab: u64,
         columns: Vec<String>,
         result: Arc<QueryResponse>,
+    },
+    /// Format large table or editable query row selections as CSV off the main thread.
+    CopyTableRows {
+        tab: u64,
+        columns: Vec<String>,
+        page: Arc<TablePage>,
+        overrides: Vec<(usize, Vec<Value>)>,
+        rows: Vec<usize>,
+        label: String,
     },
     /// Ask where to export a table tab's rows.
     PickExport {
@@ -1003,10 +1029,18 @@ pub enum Effect {
         tab: u64,
         file_name: String,
         columns: Vec<String>,
-        result: Arc<QueryResponse>,
+        rows: SaveRows,
     },
     /// Rewrite a query editor's text, for history picks.
     SetSql(u64),
+}
+
+pub fn color_of(profile: &ConnectionProfile) -> &str {
+    profile
+        .color
+        .as_deref()
+        .filter(|c| c.len() == 7 && c.starts_with('#'))
+        .unwrap_or(DEFAULT_CONNECTION_COLOR)
 }
 
 pub struct State {
@@ -1614,11 +1648,18 @@ impl State {
             .and_then(|sql| resolve_full_table_select(sql, tree));
         let embedded = tab.embedded.is_some();
         let editable = (!embedded).then(|| result.editable.clone()).flatten();
-        if embedded {
-            // The paged table loads its own rows; drop the raw query rows now
-            // so up to 10k rows aren't retained if the embedded load fails.
-            result.rows = Vec::new();
-        }
+        let editable_rows = if editable.is_some() {
+            // Move rows directly into the editable TablePage so up to 10k rows
+            // aren't deep-cloned on the main thread or retained twice in RAM.
+            std::mem::take(&mut result.rows)
+        } else {
+            if embedded {
+                // The paged table loads its own rows; drop the raw query rows now
+                // so up to 10k rows aren't retained if the embedded load fails.
+                result.rows = Vec::new();
+            }
+            Vec::new()
+        };
         self.query_results.insert(tab_id, Arc::new(result));
         let version = self.next_id;
         self.next_id += 1;
@@ -1649,7 +1690,13 @@ impl State {
             let page_id = self.next_id;
             self.next_id += 1;
             let result = &self.query_results[&tab_id];
-            let mut table = TableState::from_query_result(result, edit, previous.as_ref(), page_id);
+            let mut table = TableState::from_query_result(
+                editable_rows,
+                result,
+                edit,
+                previous.as_ref(),
+                page_id,
+            );
             if let Some(page) = self.restoring_pages.remove(&tab_id)
                 && !page.pending.is_empty()
             {
@@ -1743,9 +1790,7 @@ impl State {
         self.profiles
             .iter()
             .find(|p| p.id == id)
-            .and_then(|p| p.color.as_deref())
-            .filter(|c| c.len() == 7 && c.starts_with('#'))
-            .unwrap_or(DEFAULT_CONNECTION_COLOR)
+            .map_or(DEFAULT_CONNECTION_COLOR, color_of)
     }
 
     pub fn tab(&self, id: u64) -> Option<&Tab> {
@@ -2648,12 +2693,21 @@ impl State {
         let Some(result) = self.query_results.get(&tab_id) else {
             return;
         };
+        let rows = match self
+            .tables
+            .get(&tab_id)
+            .filter(|t| t.is_query_result())
+            .and_then(|t| t.page.as_ref())
+        {
+            Some(page) => SaveRows::Table(Arc::clone(page)),
+            None => SaveRows::Query(Arc::clone(result)),
+        };
         let title = self.tab(tab_id).map_or("query", |t| t.title.as_str());
         let effect = Effect::SaveResult {
             tab: tab_id,
             file_name: format!("{}.csv", safe_file_name(title)),
             columns: result.columns.iter().map(|c| c.name.clone()).collect(),
-            result: Arc::clone(result),
+            rows,
         };
         self.query_errors.remove(&tab_id);
         self.saving_results.insert(tab_id);
@@ -2686,9 +2740,44 @@ impl State {
             rows.len(),
             if rows.len() == 1 { "row" } else { "rows" }
         );
+        if rows.len() > 200
+            && let Some(page) = &state.page
+        {
+            let columns: Vec<String> = page
+                .metadata
+                .columns
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+            let overrides: Vec<(usize, Vec<Value>)> = state
+                .pending
+                .iter()
+                .filter(|(_, p)| !p.deleted)
+                .map(|(&idx, p)| (idx, p.changes.clone()))
+                .collect();
+            self.effects.push(Effect::CopyTableRows {
+                tab: tab_id,
+                columns,
+                page: Arc::clone(page),
+                overrides,
+                rows,
+                label,
+            });
+            return;
+        }
         let text = state.csv(rows.into_iter());
         self.effects.push(Effect::Copy(text));
         self.show_toast(format!("Copied {label} as CSV."), true);
+    }
+
+    pub fn table_rows_copied(&mut self, tab_id: u64, label: String, outcome: Result<(), String>) {
+        if self.tab(tab_id).is_none() {
+            return;
+        }
+        match outcome {
+            Ok(()) => self.show_toast(format!("Copied {label} as CSV."), true),
+            Err(error) => self.table_error(tab_id, error),
+        }
     }
 
     /// Sort, page, limit, filter changes: reload unless edits are staged.

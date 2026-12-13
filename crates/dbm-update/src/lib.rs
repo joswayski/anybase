@@ -12,9 +12,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use aws_lc_rs::digest::{Context as Sha256Context, SHA256, digest as sha256_digest};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 pub mod patch;
 
@@ -611,7 +611,7 @@ fn patched(
         &patch.url,
     )?;
     if keys.mldsa_public_key.is_some() {
-        let digest = hex_digest(Sha256::digest(&data));
+        let digest = hex_digest(sha256_digest(&SHA256, &data));
         fetch_and_verify_mldsa(&digest, &patch.url, keys.mldsa_public_key)?;
     }
     let (layout, install) = installed().map_err(|error| error.to_string())?;
@@ -704,7 +704,10 @@ fn fetch_verified_to_file(
     let mut verifier = key
         .verify_stream(&signature)
         .map_err(|_| "The update signature is invalid.".to_owned())?;
-    let mut hasher = Sha256::new();
+    let mut hasher = keys
+        .mldsa_public_key
+        .is_some()
+        .then(|| Sha256Context::new(&SHA256));
 
     let response = agent()
         .get(url)
@@ -744,7 +747,9 @@ fn fetch_verified_to_file(
             }
             let chunk = &buf[..count];
             verifier.update(chunk);
-            hasher.update(chunk);
+            if let Some(hasher) = hasher.as_mut() {
+                hasher.update(chunk);
+            }
             writer
                 .write_all(chunk)
                 .map_err(|error| format!("Couldn't save the update: {error}"))?;
@@ -760,8 +765,8 @@ fn fetch_verified_to_file(
         verifier.finalize().map_err(|_| {
             "The update's signature does not match; it was not installed.".to_owned()
         })?;
-        if keys.mldsa_public_key.is_some() {
-            let digest = hex_digest(hasher.finalize());
+        if let Some(hasher) = hasher {
+            let digest = hex_digest(hasher.finish());
             fetch_and_verify_mldsa(&digest, url, keys.mldsa_public_key)?;
         }
         std::fs::rename(&temp_path, &final_path)
@@ -1106,7 +1111,7 @@ mod tests {
         let pub_b64 = base64::engine::general_purpose::STANDARD.encode(pair.public_key().as_ref());
 
         let data = b"anybase signed release artifact";
-        let digest = hex_digest(Sha256::digest(data));
+        let digest = hex_digest(sha256_digest(&SHA256, data));
         let url =
             "https://github.com/joswayski/anybase/releases/download/v2026.12.05.1/DBM-Linux-x64";
         let message = mldsa_signing_message("DBM-Linux-x64", &digest);
@@ -1134,7 +1139,7 @@ mod tests {
             .is_err()
         );
         // Tampered digest is rejected.
-        let wrong_digest = hex_digest(Sha256::digest(b"tampered bytes"));
+        let wrong_digest = hex_digest(sha256_digest(&SHA256, b"tampered bytes"));
         assert!(verify_mldsa_digest(&wrong_digest, url, &sig_b64, &pub_b64).is_err());
         // Tampered signature byte is rejected.
         let mut bad_sig = sig.clone();

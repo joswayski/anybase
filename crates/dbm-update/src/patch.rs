@@ -30,8 +30,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use aws_lc_rs::digest::{Context as Sha256Context, SHA256, digest as sha256_digest};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 const MAGIC: &[u8; 10] = b"DBMPATCH1\n";
 const SCHEMA: u32 = 1;
@@ -229,7 +229,9 @@ pub fn apply(
                 length,
             } => {
                 let old = read_limited(&base_file(base), *base_size)?;
-                if old.len() as u64 != *base_size || hex(&Sha256::digest(&old)) != *base_sha256 {
+                if old.len() as u64 != *base_size
+                    || hex(sha256_digest(&SHA256, &old).as_ref()) != *base_sha256
+                {
                     return Err(error(format!(
                         "the installed {base} is not the build this patch expects"
                     )));
@@ -290,7 +292,7 @@ fn stream_verified(
     label: &str,
 ) -> io::Result<()> {
     let mut out = io::BufWriter::with_capacity(64 * 1024, fs::File::create_new(target)?);
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Context::new(&SHA256);
     let mut limited = reader.take(expected_size.saturating_add(1));
     let mut buf = [0u8; 64 * 1024];
     let mut written = 0u64;
@@ -307,7 +309,7 @@ fn stream_verified(
         out.write_all(&buf[..count])?;
     }
     out.flush()?;
-    if written != expected_size || hex(&hasher.finalize()) != expected_sha256 {
+    if written != expected_size || hex(hasher.finish().as_ref()) != expected_sha256 {
         return Err(error(format!("{label} does not match the release")));
     }
     Ok(())
@@ -600,7 +602,7 @@ fn walk_tree(root: &Path, hash_files: bool) -> io::Result<BTreeMap<String, Node>
                 }
             } else if hash_files {
                 let mut file = fs::File::open(item.path())?;
-                let mut hasher = Sha256::new();
+                let mut hasher = Sha256Context::new(&SHA256);
                 let mut size = 0u64;
                 loop {
                     let count = file.read(buf)?;
@@ -613,7 +615,7 @@ fn walk_tree(root: &Path, hash_files: bool) -> io::Result<BTreeMap<String, Node>
                 Node::File {
                     mode: unix_mode(&metadata),
                     size,
-                    sha256: hex(&hasher.finalize()),
+                    sha256: hex(hasher.finish().as_ref()),
                 }
             } else {
                 Node::File {
@@ -919,7 +921,7 @@ fn take_varint(input: &mut &[u8]) -> Option<u64> {
 
 struct HashingWriter<W> {
     inner: W,
-    hasher: Sha256,
+    hasher: Sha256Context,
     written: u64,
 }
 
@@ -949,12 +951,12 @@ fn bspatch_to_file(
     let file = io::BufWriter::with_capacity(64 * 1024, fs::File::create_new(target)?);
     let mut writer = HashingWriter {
         inner: file,
-        hasher: Sha256::new(),
+        hasher: Sha256Context::new(&SHA256),
         written: 0,
     };
     bspatch_to_writer(old, patch, expected_size, &mut writer)?;
     writer.flush()?;
-    if writer.written != expected_size || hex(&writer.hasher.finalize()) != expected_sha256 {
+    if writer.written != expected_size || hex(writer.hasher.finish().as_ref()) != expected_sha256 {
         return Err(error(format!("{label} does not match the release")));
     }
     Ok(())
@@ -1069,7 +1071,7 @@ mod appimage {
     pub fn verify(image: &Path, expected: &BTreeMap<String, Node>) -> io::Result<()> {
         let offset = offset(image)?;
         let mut actual = BTreeMap::new();
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Context::new(&SHA256);
         let mut buf = [0u8; 64 * 1024];
         let mut runtime_reader = fs::File::open(image)?.take(offset);
         let mut runtime_size = 0u64;
@@ -1089,7 +1091,7 @@ mod appimage {
             Node::File {
                 mode: Some(0o644),
                 size: runtime_size,
-                sha256: hex(&hasher.finalize()),
+                sha256: hex(hasher.finish().as_ref()),
             },
         );
         let reader = io::BufReader::new(fs::File::open(image)?);
@@ -1116,7 +1118,7 @@ mod appimage {
                 }
                 InnerNode::File(file) => {
                     let mut file_reader = squashfs.file(file).reader();
-                    let mut file_hasher = Sha256::new();
+                    let mut file_hasher = Sha256Context::new(&SHA256);
                     let mut file_size = 0u64;
                     loop {
                         let count = file_reader.read(&mut buf)?;
@@ -1131,7 +1133,7 @@ mod appimage {
                         Node::File {
                             mode,
                             size: file_size,
-                            sha256: hex(&file_hasher.finalize()),
+                            sha256: hex(file_hasher.finish().as_ref()),
                         },
                     );
                 }
@@ -1360,7 +1362,7 @@ pub fn generate(
                 let node = Node::File {
                     mode: None,
                     size: bytes.len() as u64,
-                    sha256: hex(&Sha256::digest(&bytes)),
+                    sha256: hex(sha256_digest(&SHA256, &bytes).as_ref()),
                 };
                 Ok(BTreeMap::from([(name.to_owned(), node)]))
             };

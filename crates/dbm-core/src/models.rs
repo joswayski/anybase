@@ -119,8 +119,17 @@ pub fn escape_like(value: &str) -> String {
 /// Streams the lowercased words of each statement in a PostgreSQL or MySQL
 /// script without allocating `Vec<char>` or materializing every token.
 /// `on_word(word, starts_statement)` is called for each token and may return
-/// `true` to stop scanning early.
-fn scan_sql_words(engine: DatabaseEngine, sql: &str, mut on_word: impl FnMut(&str, bool) -> bool) {
+/// `true` to stop scanning early. When `inspect_strings` is false, quoted
+/// literal contents are skipped in O(bytes) without copying into `string_buf`.
+fn scan_sql_words(
+    engine: DatabaseEngine,
+    sql: &str,
+    inspect_strings: bool,
+    mut on_word: impl FnMut(&str, bool) -> bool,
+) {
+    const READ_ONLY_LEN: usize = b"read_only".len();
+    const MAX_STRING_CAPTURE: usize = 256;
+
     let mysql = engine == DatabaseEngine::Mysql;
     let bytes = sql.as_bytes();
     let mut index = 0usize;
@@ -129,14 +138,18 @@ fn scan_sql_words(engine: DatabaseEngine, sql: &str, mut on_word: impl FnMut(&st
     let mut string_buf = String::new();
 
     let next_char = |at: usize| -> Option<(char, usize)> {
-        sql.get(at..)?.chars().next().map(|ch| (ch, ch.len_utf8()))
+        let &byte = bytes.get(at)?;
+        if byte < 0x80 {
+            Some((byte as char, 1))
+        } else {
+            sql.get(at..)?.chars().next().map(|ch| (ch, ch.len_utf8()))
+        }
     };
 
     while index < bytes.len() {
         let Some((character, char_len)) = next_char(index) else {
             break;
         };
-        let next = next_char(index + char_len).map(|(c, _)| c);
         if character.is_alphanumeric() || character == '_' || (character == '$' && !word.is_empty())
         {
             if character.is_ascii() {
@@ -159,12 +172,13 @@ fn scan_sql_words(engine: DatabaseEngine, sql: &str, mut on_word: impl FnMut(&st
                 return;
             }
         }
+        let next = bytes.get(index + char_len).copied();
         match character {
             ';' => {
                 starts_statement = true;
                 index += 1;
             }
-            '-' if next == Some('-')
+            '-' if next == Some(b'-')
                 && (!mysql
                     || next_char(index + 2)
                         .is_none_or(|(after, _)| after.is_whitespace() || after.is_control())) =>
@@ -180,7 +194,7 @@ fn scan_sql_words(engine: DatabaseEngine, sql: &str, mut on_word: impl FnMut(&st
                     index += 1;
                 }
             }
-            '/' if next == Some('*') => {
+            '/' if next == Some(b'*') => {
                 let b2 = bytes.get(index + 2).copied();
                 let b3 = bytes.get(index + 3).copied();
                 let executable =
@@ -216,60 +230,121 @@ fn scan_sql_words(engine: DatabaseEngine, sql: &str, mut on_word: impl FnMut(&st
             }
             '\'' | '"' | '`' => {
                 let quote = character;
+                let quote_byte = quote as u8;
                 let backslash_escapes = escape_string || (mysql && quote != '`');
                 let is_string = quote == '\'' || (mysql && quote == '"');
                 let is_quoted_ident = (!mysql && quote == '"') || (mysql && quote == '`');
-                let inspect_contents = is_string || is_quoted_ident;
+                let inspect_contents = inspect_strings && (is_string || is_quoted_ident);
                 string_buf.clear();
-                index += 1;
-                while index < bytes.len() {
-                    let Some((current, len)) = next_char(index) else {
-                        break;
-                    };
-                    if backslash_escapes && current == '\\' {
-                        index += 1;
-                        if let Some((escaped, elen)) = next_char(index) {
-                            if inspect_contents {
-                                string_buf.push(escaped);
+                let mut overflowed = false;
+                let mut tail = [0u8; READ_ONLY_LEN];
+                let mut tail_len = 0usize;
+                let mut push_inspected = |ch: char| {
+                    if !overflowed {
+                        if string_buf.len() + ch.len_utf8() <= MAX_STRING_CAPTURE {
+                            string_buf.push(ch);
+                        } else {
+                            overflowed = true;
+                            for b in string_buf.trim_end().bytes() {
+                                if tail_len < READ_ONLY_LEN {
+                                    tail[tail_len] = b;
+                                    tail_len += 1;
+                                } else {
+                                    tail.copy_within(1.., 0);
+                                    tail[READ_ONLY_LEN - 1] = b;
+                                }
                             }
-                            index += elen;
+                            string_buf.clear();
                         }
-                    } else if current == quote {
-                        if bytes.get(index + 1) == Some(&(quote as u8)) {
-                            if inspect_contents {
-                                string_buf.push(quote);
+                    }
+                    if overflowed && !ch.is_whitespace() {
+                        let mut enc = [0u8; 4];
+                        for &b in ch.encode_utf8(&mut enc).as_bytes() {
+                            if tail_len < READ_ONLY_LEN {
+                                tail[tail_len] = b;
+                                tail_len += 1;
+                            } else {
+                                tail.copy_within(1.., 0);
+                                tail[READ_ONLY_LEN - 1] = b;
                             }
-                            index += 2;
+                        }
+                    }
+                };
+                index += 1;
+                if !inspect_contents {
+                    while index < bytes.len() {
+                        let byte = bytes[index];
+                        if backslash_escapes && byte == b'\\' {
+                            index += 1;
+                            if let Some((_, elen)) = next_char(index) {
+                                index += elen;
+                            }
+                        } else if byte == quote_byte {
+                            if bytes.get(index + 1) == Some(&quote_byte) {
+                                index += 2;
+                            } else {
+                                index += 1;
+                                break;
+                            }
                         } else {
                             index += 1;
+                        }
+                    }
+                } else {
+                    while index < bytes.len() {
+                        let Some((current, len)) = next_char(index) else {
                             break;
+                        };
+                        if backslash_escapes && current == '\\' {
+                            index += 1;
+                            if let Some((escaped, elen)) = next_char(index) {
+                                push_inspected(escaped);
+                                index += elen;
+                            }
+                        } else if current == quote {
+                            if bytes.get(index + 1) == Some(&quote_byte) {
+                                push_inspected(quote);
+                                index += 2;
+                            } else {
+                                index += 1;
+                                break;
+                            }
+                        } else {
+                            push_inspected(current);
+                            index += len;
                         }
-                    } else {
-                        if inspect_contents {
-                            string_buf.push(current);
-                        }
-                        index += len;
                     }
                 }
-                let emitted_read_only = inspect_contents && {
-                    let trimmed = string_buf.trim().as_bytes();
-                    trimmed.len() >= b"read_only".len()
-                        && trimmed[trimmed.len() - b"read_only".len()..]
-                            .eq_ignore_ascii_case(b"read_only")
-                };
-                let stop = if emitted_read_only {
-                    let lowered = string_buf.trim().to_lowercase();
-                    on_word(&lowered, starts_statement)
-                } else {
+                let stop = if !inspect_contents {
                     let mut q = [0u8; 4];
                     on_word(quote.encode_utf8(&mut q), starts_statement)
+                } else if overflowed {
+                    if tail_len == READ_ONLY_LEN && tail.eq_ignore_ascii_case(b"read_only") {
+                        on_word("read_only", starts_statement)
+                    } else {
+                        let mut q = [0u8; 4];
+                        on_word(quote.encode_utf8(&mut q), starts_statement)
+                    }
+                } else {
+                    let trimmed = string_buf.trim();
+                    let trimmed_bytes = trimmed.as_bytes();
+                    let emitted_read_only = trimmed_bytes.len() >= READ_ONLY_LEN
+                        && trimmed_bytes[trimmed_bytes.len() - READ_ONLY_LEN..]
+                            .eq_ignore_ascii_case(b"read_only");
+                    if emitted_read_only {
+                        let lowered = trimmed.to_lowercase();
+                        on_word(&lowered, starts_statement)
+                    } else {
+                        let mut q = [0u8; 4];
+                        on_word(quote.encode_utf8(&mut q), starts_statement)
+                    }
                 };
                 starts_statement = false;
                 if stop {
                     return;
                 }
             }
-            '$' if !mysql && next.is_none_or(|next| !next.is_ascii_digit()) => {
+            '$' if !mysql && next.is_none_or(|b| !b.is_ascii_digit()) => {
                 // A PostgreSQL dollar-quote delimiter such as `$$` or `$body$`.
                 // Its body stays visible so `DO` blocks are checked too.
                 let mut end = index + 1;
@@ -304,7 +379,7 @@ pub(crate) fn is_mutating_sql(engine: DatabaseEngine, sql: &str) -> bool {
     let mut changes_setting = false;
     let mut saw_read_only = false;
 
-    scan_sql_words(engine, sql, |word, starts_statement| {
+    scan_sql_words(engine, sql, true, |word, starts_statement| {
         if starts_statement {
             prev_read = false;
             prev_reset_or_discard = false;
@@ -353,7 +428,7 @@ pub(crate) fn is_mutating_sql(engine: DatabaseEngine, sql: &str) -> bool {
 #[cfg(test)]
 pub(crate) fn sql_statement_words(engine: DatabaseEngine, sql: &str) -> Vec<Vec<String>> {
     let mut statements: Vec<Vec<String>> = Vec::new();
-    scan_sql_words(engine, sql, |word, starts_statement| {
+    scan_sql_words(engine, sql, true, |word, starts_statement| {
         if starts_statement || statements.is_empty() {
             statements.push(Vec::new());
         }
@@ -761,7 +836,7 @@ impl EditableQueryResult {
 pub(crate) fn is_editable_query_sql(engine: DatabaseEngine, sql: &str) -> bool {
     let mut statement_count = 0usize;
     let mut valid = true;
-    scan_sql_words(engine, sql, |word, starts_statement| {
+    scan_sql_words(engine, sql, false, |word, starts_statement| {
         if starts_statement {
             statement_count += 1;
             if statement_count > 1 || !matches!(word, "select" | "table" | "with") {
@@ -815,19 +890,67 @@ pub(crate) fn build_editable_query_result(
         }
     }
     // Every returned row must have a non-NULL, unique primary key tuple (guards
-    // against LEFT JOIN NULL rows and 1-to-many JOIN duplicates).
+    // against LEFT JOIN NULL rows and 1-to-many JOIN duplicates). Hash and
+    // compare borrowed row slices directly so 10k-row SELECTs allocate zero
+    // per-row Vecs or JSON strings.
+    #[derive(Clone, Copy)]
+    struct RowPk<'a> {
+        row: &'a [Value],
+        cols: &'a [usize],
+    }
+
+    fn hash_json_value<H: std::hash::Hasher>(value: &Value, state: &mut H) {
+        use std::hash::Hash;
+        std::mem::discriminant(value).hash(state);
+        match value {
+            Value::Null => {}
+            Value::Bool(b) => b.hash(state),
+            Value::Number(n) => n.hash(state),
+            Value::String(s) => s.hash(state),
+            Value::Array(items) => {
+                items.len().hash(state);
+                for item in items {
+                    hash_json_value(item, state);
+                }
+            }
+            Value::Object(map) => {
+                map.len().hash(state);
+                for (k, v) in map {
+                    k.hash(state);
+                    hash_json_value(v, state);
+                }
+            }
+        }
+    }
+
+    impl PartialEq for RowPk<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            self.cols.iter().all(|&col| self.row[col] == other.row[col])
+        }
+    }
+
+    impl Eq for RowPk<'_> {}
+
+    impl std::hash::Hash for RowPk<'_> {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            for &col in self.cols {
+                hash_json_value(&self.row[col], state);
+            }
+        }
+    }
+
     let mut seen_pks = std::collections::HashSet::with_capacity(rows.len());
     for row in rows {
-        let mut key = Vec::with_capacity(pk_res_cols.len());
         for &res_col in &pk_res_cols {
             let value = row.get(res_col)?;
             if value.is_null() {
                 return None;
             }
-            key.push(value);
         }
-        let encoded = serde_json::to_string(&key).ok()?;
-        if !seen_pks.insert(encoded) {
+        if !seen_pks.insert(RowPk {
+            row,
+            cols: &pk_res_cols,
+        }) {
             return None;
         }
     }

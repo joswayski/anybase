@@ -33,14 +33,31 @@ enum Session {
         guard let page = state.page else { return edits.count }
         let keyColumns = page.primaryKey.compactMap { key in page.columns.firstIndex { $0.name == key } }
         let validKeys = !keyColumns.isEmpty && keyColumns.count == page.primaryKey.count
+        guard validKeys else { return edits.count }
+        var indexByKey: [Data: [Int]] = [:]
+        indexByKey.reserveCapacity(page.rows.count)
+        var rowKeyValues: [[Any]?] = Array(repeating: nil, count: page.rows.count)
+        for (rowIndex, row) in page.rows.enumerated() {
+            guard keyColumns.allSatisfy({ row.indices.contains($0) }) else { continue }
+            let values = keyColumns.map { row[$0] }
+            rowKeyValues[rowIndex] = values
+            if let encoded = try? JSONSerialization.data(withJSONObject: values, options: .sortedKeys) {
+                indexByKey[encoded, default: []].append(rowIndex)
+            }
+        }
         var missing = 0
         for edit in edits {
             let key = edit["primaryKey"] as? [Any] ?? []
-            let row = !validKeys || key.count != keyColumns.count ? nil : page.rows.firstIndex { row in
-                guard keyColumns.allSatisfy({ row.indices.contains($0) }) else { return false }
-                return jsonEqual(keyColumns.map { row[$0] }, key)
+            var matchedRow: Int?
+            if key.count == keyColumns.count,
+               let encoded = try? JSONSerialization.data(withJSONObject: key, options: .sortedKeys),
+               let candidates = indexByKey[encoded] {
+                matchedRow = candidates.first { candidate in
+                    guard let rowValues = rowKeyValues[candidate] else { return false }
+                    return jsonEqual(rowValues, key)
+                }
             }
-            guard let row, state.pending[row] == nil else { missing += 1; continue }
+            guard let row = matchedRow, state.pending[row] == nil else { missing += 1; continue }
             state.pending[row] = PendingRow(json: edit)
         }
         return missing

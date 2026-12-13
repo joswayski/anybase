@@ -598,42 +598,81 @@ impl PgSession {
             }
         }
         let oid = target_oid?;
-        let attr_rows = self
+        // Fetch schema, table name, primary key, and column definitions in one
+        // pg_catalog round trip instead of querying pg_attribute and then
+        // running table_metadata() a second time.
+        let meta_rows = self
             .client
             .query_typed(
-                "SELECT n.nspname::text, c.relname::text, c.relkind, a.attnum, a.attname::text
-                 FROM pg_class c
-                 JOIN pg_namespace n ON n.oid = c.relnamespace
-                 JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-                 WHERE c.oid = $1",
+                "WITH rel AS (
+                     SELECT c.oid, n.nspname::text AS schema_name, c.relname::text AS table_name
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE c.oid = $1 AND c.relkind IN ('r', 'p')
+                 ),
+                 pk AS (
+                     SELECT array_agg(a.attname::text ORDER BY k.ord) AS columns
+                     FROM rel
+                     JOIN pg_index i ON i.indrelid = rel.oid AND i.indisprimary
+                     CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                     JOIN pg_attribute a ON a.attrelid = rel.oid AND a.attnum = k.attnum
+                 )
+                 SELECT a.attnum::int4,
+                        a.attname::text,
+                        CASE
+                            WHEN t.typtype IN ('e', 'd') THEN t.typname::text
+                            ELSE pg_catalog.format_type(a.atttypid, -1)
+                        END,
+                        NOT a.attnotnull,
+                        pg_catalog.pg_get_expr(ad.adbin, ad.adrelid),
+                        rel.schema_name,
+                        rel.table_name,
+                        (SELECT columns FROM pk)
+                 FROM rel
+                 JOIN pg_attribute a ON a.attrelid = rel.oid
+                 JOIN pg_type t ON t.oid = a.atttypid
+                 LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+                 WHERE a.attnum > 0 AND NOT a.attisdropped
+                 ORDER BY a.attnum",
                 &[(&oid, Type::OID)],
             )
             .await
             .ok()?;
-        let first = attr_rows.first()?;
-        let relkind: i8 = first.try_get(2).ok()?;
-        if !matches!(relkind as u8, b'r' | b'p') {
-            return None;
+        let first = meta_rows.first()?;
+        let schema: String = first.try_get(5).ok()?;
+        let table: String = first.try_get(6).ok()?;
+        let primary_key = first
+            .try_get::<_, Option<Vec<String>>>(7)
+            .ok()?
+            .unwrap_or_default();
+        let mut columns = Vec::with_capacity(meta_rows.len());
+        for row in meta_rows {
+            columns.push(TableColumn {
+                ordinal: row.try_get::<_, i32>(0).ok()?,
+                name: row.try_get(1).ok()?,
+                data_type: row.try_get(2).ok()?,
+                nullable: row.try_get::<_, bool>(3).ok()?,
+                default_value: row.try_get(4).ok()?,
+            });
         }
-        let schema: String = first.try_get(0).ok()?;
-        let table: String = first.try_get(1).ok()?;
-        let mut attnums = HashMap::with_capacity(attr_rows.len());
-        for row in &attr_rows {
-            if let (Ok(attnum), Ok(attname)) =
-                (row.try_get::<_, i16>(3), row.try_get::<_, String>(4))
-            {
-                attnums.insert(attnum, attname);
-            }
-        }
-        let metadata = self.table_metadata(&schema, &table).await.ok()?;
+        let metadata = TableMetadata {
+            schema,
+            table,
+            columns,
+            primary_key,
+            has_xmin: true,
+        };
         let mapping = prepared
             .iter()
             .map(|col| {
                 if col.table_oid != Some(oid) {
                     return None;
                 }
-                let name = attnums.get(&col.column_id?)?;
-                metadata.columns.iter().position(|c| &c.name == name)
+                let attnum = i32::from(col.column_id?);
+                metadata
+                    .columns
+                    .binary_search_by_key(&attnum, |c| c.ordinal)
+                    .ok()
             })
             .collect();
         build_editable_query_result(metadata, mapping, rows)
@@ -658,6 +697,19 @@ impl PgSession {
             .iter()
             .map(|mutation| mutation_predicate(&metadata, mutation))
             .collect::<AppResult<Vec<_>>>()?;
+        let column_meta: Vec<(bool, String)> = metadata
+            .columns
+            .iter()
+            .map(|column| {
+                let is_pk = metadata.primary_key.iter().any(|key| key == &column.name);
+                let quoted = if is_pk {
+                    String::new()
+                } else {
+                    quote_identifier(&column.name)
+                };
+                (is_pk, quoted)
+            })
+            .collect();
         let mut statements = Vec::with_capacity(batch.mutations.len());
         for (mutation, predicate) in batch.mutations.iter().zip(predicates) {
             let statement = if mutation.deleted {
@@ -666,17 +718,15 @@ impl PgSession {
                 let assignments = metadata
                     .columns
                     .iter()
+                    .zip(&column_meta)
                     .enumerate()
-                    .filter_map(|(index, column)| {
-                        if metadata.primary_key.iter().any(|key| key == &column.name)
-                            || mutation.original.get(index) == mutation.changes.get(index)
-                        {
+                    .filter_map(|(index, (column, (is_pk, quoted)))| {
+                        if *is_pk || mutation.original.get(index) == mutation.changes.get(index) {
                             None
                         } else {
                             mutation.changes.get(index).map(|value| {
                                 format!(
-                                    "{} = {}",
-                                    quote_identifier(&column.name),
+                                    "{quoted} = {}",
                                     json_to_sql_for_type(value, &column.data_type)
                                 )
                             })
@@ -1381,83 +1431,93 @@ impl<'a> FromSql<'a> for RawUuid {
     }
 }
 
+const OID_BOOL: u32 = 16;
+const OID_INT8: u32 = 20;
+const OID_INT2: u32 = 21;
+const OID_INT4: u32 = 23;
+const OID_OID: u32 = 26;
+const OID_JSON: u32 = 114;
+const OID_FLOAT4: u32 = 700;
+const OID_FLOAT8: u32 = 701;
+const OID_DATE: u32 = 1082;
+const OID_TIME: u32 = 1083;
+const OID_TIMESTAMP: u32 = 1114;
+const OID_TIMESTAMPTZ: u32 = 1184;
+const OID_UUID: u32 = 2950;
+const OID_JSONB: u32 = 3802;
+
+/// Widens an `f32` through its shortest decimal representation on the stack
+/// (so `0.1_f32` becomes `0.1_f64` instead of `0.10000000149011612` without a
+/// heap `String` allocation per float cell).
+pub(crate) fn widen_f32(value: f32) -> f64 {
+    use std::io::Write;
+    let mut buf = [0u8; 32];
+    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+    if write!(&mut cursor, "{value}").is_ok() {
+        let len = cursor.position() as usize;
+        if let Ok(text) = std::str::from_utf8(&buf[..len])
+            && let Ok(parsed) = text.parse::<f64>()
+        {
+            return parsed;
+        }
+    }
+    f64::from(value)
+}
+
 fn value_from_row(row: &Row, index: usize) -> Value {
-    let ty = row.columns()[index].type_();
-    if *ty == Type::BOOL {
-        return row
+    match row.columns()[index].type_().oid() {
+        OID_BOOL => row
             .try_get::<_, Option<bool>>(index)
             .ok()
             .flatten()
-            .map_or(Value::Null, Value::Bool);
-    }
-    if *ty == Type::INT2 {
-        return row
+            .map_or(Value::Null, Value::Bool),
+        OID_INT2 => row
             .try_get::<_, Option<i16>>(index)
             .ok()
             .flatten()
             .map_or(Value::Null, |value| {
                 Value::Number(serde_json::Number::from(i64::from(value)))
-            });
-    }
-    if *ty == Type::INT4 {
-        return row
+            }),
+        OID_INT4 => row
             .try_get::<_, Option<i32>>(index)
             .ok()
             .flatten()
             .map_or(Value::Null, |value| {
                 Value::Number(serde_json::Number::from(i64::from(value)))
-            });
-    }
-    if *ty == Type::INT8 {
-        return row
+            }),
+        OID_INT8 => row
             .try_get::<_, Option<i64>>(index)
             .ok()
             .flatten()
-            .map_or(Value::Null, json_integer);
-    }
-    if *ty == Type::OID {
-        return row
+            .map_or(Value::Null, json_integer),
+        OID_OID => row
             .try_get::<_, Option<u32>>(index)
             .ok()
             .flatten()
             .map_or(Value::Null, |value| {
                 Value::Number(serde_json::Number::from(u64::from(value)))
-            });
-    }
-    if *ty == Type::FLOAT4 {
-        // Widen through the shortest f32 text so 0.1 does not become
-        // 0.10000000149011612.
-        return row
+            }),
+        OID_FLOAT4 => row
             .try_get::<_, Option<f32>>(index)
             .ok()
             .flatten()
-            .map_or(Value::Null, |value| {
-                float_value(value.to_string().parse().unwrap_or(f64::from(value)))
-            });
-    }
-    if *ty == Type::FLOAT8 {
-        return row
+            .map_or(Value::Null, |value| float_value(widen_f32(value))),
+        OID_FLOAT8 => row
             .try_get::<_, Option<f64>>(index)
             .ok()
             .flatten()
-            .map_or(Value::Null, float_value);
-    }
-    if [Type::JSON, Type::JSONB].contains(ty) {
-        return row
+            .map_or(Value::Null, float_value),
+        OID_JSON | OID_JSONB => row
             .try_get::<_, Option<Value>>(index)
             .ok()
             .flatten()
-            .unwrap_or(Value::Null);
-    }
-    if *ty == Type::UUID {
-        return row
+            .unwrap_or(Value::Null),
+        OID_UUID => row
             .try_get::<_, Option<RawUuid>>(index)
             .ok()
             .flatten()
-            .map_or(Value::Null, |value| Value::String(value.0.to_string()));
-    }
-    if *ty == Type::DATE {
-        return row
+            .map_or(Value::Null, |value| Value::String(value.0.to_string())),
+        OID_DATE => row
             .try_get::<_, Option<Date<NaiveDate>>>(index)
             .ok()
             .flatten()
@@ -1465,37 +1525,32 @@ fn value_from_row(row: &Row, index: usize) -> Value {
                 Date::Value(value) => Value::String(value.to_string()),
                 Date::PosInfinity => Value::String("infinity".into()),
                 Date::NegInfinity => Value::String("-infinity".into()),
-            });
-    }
-    if *ty == Type::TIME {
-        return row
+            }),
+        OID_TIME => row
             .try_get::<_, Option<NaiveTime>>(index)
             .ok()
             .flatten()
-            .map_or(Value::Null, |value| Value::String(value.to_string()));
-    }
-    if *ty == Type::TIMESTAMP {
-        return row
+            .map_or(Value::Null, |value| Value::String(value.to_string())),
+        OID_TIMESTAMP => row
             .try_get::<_, Option<Timestamp<NaiveDateTime>>>(index)
             .ok()
             .flatten()
             .map_or(Value::Null, |value| {
                 infinite_or(value, |value| value.to_string())
-            });
-    }
-    if *ty == Type::TIMESTAMPTZ {
-        return row
+            }),
+        OID_TIMESTAMPTZ => row
             .try_get::<_, Option<Timestamp<DateTime<Utc>>>>(index)
             .ok()
             .flatten()
             .map_or(Value::Null, |value| {
                 infinite_or(value, |value| value.to_rfc3339())
-            });
+            }),
+        _ => row
+            .try_get::<_, Option<String>>(index)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, Value::String),
     }
-    row.try_get::<_, Option<String>>(index)
-        .ok()
-        .flatten()
-        .map_or(Value::Null, Value::String)
 }
 
 /// A float as JSON; NaN and the infinities, which JSON numbers cannot hold,
@@ -2531,5 +2586,24 @@ mod tests {
                 .await
                 .expect("cleanup");
         }
+    }
+
+    #[test]
+    fn oid_constants_match_postgres_types() {
+        assert_eq!(OID_BOOL, Type::BOOL.oid());
+        assert_eq!(OID_INT2, Type::INT2.oid());
+        assert_eq!(OID_INT4, Type::INT4.oid());
+        assert_eq!(OID_INT8, Type::INT8.oid());
+        assert_eq!(OID_OID, Type::OID.oid());
+        assert_eq!(OID_FLOAT4, Type::FLOAT4.oid());
+        assert_eq!(OID_FLOAT8, Type::FLOAT8.oid());
+        assert_eq!(OID_JSON, Type::JSON.oid());
+        assert_eq!(OID_JSONB, Type::JSONB.oid());
+        assert_eq!(OID_UUID, Type::UUID.oid());
+        assert_eq!(OID_DATE, Type::DATE.oid());
+        assert_eq!(OID_TIME, Type::TIME.oid());
+        assert_eq!(OID_TIMESTAMP, Type::TIMESTAMP.oid());
+        assert_eq!(OID_TIMESTAMPTZ, Type::TIMESTAMPTZ.oid());
+        assert_eq!(widen_f32(0.1_f32), 0.1_f64);
     }
 }

@@ -27,6 +27,9 @@ final class WorkspaceViewController: UIViewController, UITextViewDelegate {
     private struct TableBarSignature: Equatable { let redis: Bool; let schema: String; let table: String; let colorHex: String }
     private weak var explorer: UIViewController?
     private var shownActive: String?, shownShowingTable = false, wide = false
+    private var shownColorHex: String?
+    private var shownColor: UIColor = Graphite.accent
+    private var shownGridID: UUID?
     private var shownTabs: TabsSignature?
     private var shownTableBar: TableBarSignature?
     private let explorerState = ExplorerState()
@@ -127,7 +130,7 @@ final class WorkspaceViewController: UIViewController, UITextViewDelegate {
 
     func textViewDidChange(_ textView: UITextView) {
         model.sql = textView.text
-        run.isEnabled = !textView.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        run.isEnabled = !textView.text.allSatisfy(\.isWhitespace)
     }
 
     private func bar(_ container: UIView, _ views: [UIView], spacing: CGFloat) {
@@ -139,9 +142,13 @@ final class WorkspaceViewController: UIViewController, UITextViewDelegate {
     private func render() {
         explorerState.sync(profileID: model.active?.id, database: model.database)
         let colorHex = model.active?.color ?? "#4c9aff"
-        let color = UIColor(hex: colorHex)
+        if colorHex != shownColorHex {
+            shownColorHex = colorHex
+            shownColor = UIColor(hex: colorHex)
+            colorDot.backgroundColor = shownColor
+        }
+        let color = shownColor
         let redis = model.active?.engine == .redis
-        colorDot.backgroundColor = color
         titleLabel.text = model.active?.name ?? "Anybase"
         subtitle.text = "\(model.active?.engine.title ?? "") · \(model.database)"
         if model.active?.id != shownActive || (model.showingTable && !shownShowingTable) { explorer?.dismiss(animated: true) }
@@ -161,7 +168,7 @@ final class WorkspaceViewController: UIViewController, UITextViewDelegate {
         tableBar.isHidden = !model.showingTable || model.selectedTable == nil
         editorTitle.text = redis ? "Command" : "SQL editor"
         refreshQuery.isEnabled = model.lastExecuted != nil
-        run.isEnabled = !model.sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        run.isEnabled = !model.sql.allSatisfy(\.isWhitespace)
         if editor.text != model.sql { editor.text = model.sql }
         editor.accessibilityLabel = redis ? "Redis command editor" : "SQL editor"
         if let table = model.selectedTable {
@@ -177,11 +184,14 @@ final class WorkspaceViewController: UIViewController, UITextViewDelegate {
 
         let data = model.grid
         grid.show(data)
-        rowsLabel.text = data.rows.isEmpty ? "0 rows" : "Rows \(data.offset + 1)–\(data.offset + data.rows.count)"
-        truncated.isHidden = !data.truncated
+        if shownGridID != data.id {
+            shownGridID = data.id
+            rowsLabel.text = data.rows.isEmpty ? "0 rows" : "Rows \(data.offset + 1)–\(data.offset + data.rows.count)"
+            truncated.isHidden = !data.truncated
+            previousPage.isEnabled = data.offset > 0; nextPage.isEnabled = data.hasMore
+            pageLabel.text = "Page \(data.offset / data.limit + 1)"
+        }
         for view in [previousPage!, pageLabel, nextPage!] { view.isHidden = !model.showingTable }
-        previousPage.isEnabled = data.offset > 0; nextPage.isEnabled = data.hasMore
-        pageLabel.text = "Page \(data.offset / data.limit + 1)"
     }
 
     private func tab(_ title: String, icon: String, active: Bool, color: UIColor, action: @escaping () -> Void) -> UIView {
@@ -545,6 +555,7 @@ final class RowsView: UIScrollView {
     private var shownID: UUID?
     private var visible: [Int: RowView] = [:]
     private var pool: [RowView] = []
+    private var recycleBuffer: [Int] = []
 
     func show(_ data: GridData) {
         guard shownID != data.id else { return }
@@ -569,9 +580,16 @@ final class RowsView: UIScrollView {
         let first = max(0, Int(contentOffset.y / GridView.rowHeight) - 2)
         let last = min(data.rows.count - 1, Int((contentOffset.y + bounds.height) / GridView.rowHeight) + 2)
         guard first <= last else { return }
-        for (index, view) in visible where !(first...last).contains(index) {
-            view.prepareForReuse()
-            view.removeFromSuperview(); pool.append(view); visible[index] = nil
+        recycleBuffer.removeAll(keepingCapacity: true)
+        for index in visible.keys where !(first...last).contains(index) {
+            recycleBuffer.append(index)
+        }
+        for index in recycleBuffer {
+            if let view = visible.removeValue(forKey: index) {
+                view.prepareForReuse()
+                view.removeFromSuperview()
+                pool.append(view)
+            }
         }
         for index in first...last where visible[index] == nil {
             let view = pool.popLast() ?? RowView()

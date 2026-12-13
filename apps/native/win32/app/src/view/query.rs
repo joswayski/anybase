@@ -38,7 +38,7 @@ type LinesKey = (u64, u64, usize);
 
 struct TargetCache {
     key: (u64, bool, u64, usize, usize, usize),
-    target: Option<ExecutionTarget>,
+    target: Option<Rc<ExecutionTarget>>,
 }
 
 thread_local! {
@@ -59,7 +59,7 @@ fn cached_execution_target(
     text: &str,
     from: usize,
     to: usize,
-) -> Option<ExecutionTarget> {
+) -> Option<Rc<ExecutionTarget>> {
     let key = (
         tab_id,
         engine == DatabaseEngine::Redis,
@@ -75,7 +75,7 @@ fn cached_execution_target(
         {
             return entry.target.clone();
         }
-        let target = execution_target(engine, text, from, to);
+        let target = execution_target(engine, text, from, to).map(Rc::new);
         *cache = Some(TargetCache {
             key,
             target: target.clone(),
@@ -190,10 +190,9 @@ impl Workbench {
             _ if redis => "Run command",
             _ => "Run statement",
         };
-        let selection_sql = target
+        let selection_target = target
             .as_ref()
-            .filter(|t| t.kind == ExecutionKind::Selection)
-            .map(|t| t.sql.clone());
+            .filter(|t| t.kind == ExecutionKind::Selection);
         let embedded_dirty = self.tab_dirty(tab_id);
         let mut run: Option<(String, bool)> = None;
         let run_tip = if redis {
@@ -370,7 +369,7 @@ impl Workbench {
             run = Some((sql, false));
         }
         // `.editor-selection-run`: floats top-right while text is selected.
-        if let Some(sql) = &selection_sql {
+        if let Some(sel) = selection_target {
             let b = primary_button("Run selection")
                 .icon(Icon::Play)
                 .enabled(!running && !exporting)
@@ -383,7 +382,7 @@ impl Workbench {
             ui.painter()
                 .shadow(r, 6.0, vec2(0.0, 6.0), 18.0, Color32::from_black_alpha(90));
             if b.show_in(ui, r).on_any_hover_text(run_tip).clicked {
-                run = Some((sql.clone(), false));
+                run = Some((sel.sql.clone(), false));
             }
         }
         // The resize edge between editor and results: a 12 px grab area
@@ -519,18 +518,50 @@ impl Workbench {
 
         let font = editor_font();
         let lh = font.line_height();
-        let lines = cached_lines(tab_id, tab.sql_revision, &tab.sql);
-        let line_count = lines.len();
+        let digits_of = |n: usize| (n.max(1).ilog10() + 1) as usize;
+        let line_count_key = editor_id.with("line-count");
+        let guessed_lines = ui
+            .ctx
+            .data::<usize>(line_count_key)
+            .unwrap_or_else(|| tab.sql.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1);
+        let guessed_digits = digits_of(guessed_lines);
         // Gutter: right-aligned numbers left of a hairline.
-        let digits = line_count.to_string().len().max(1);
-        let gutter_w = 12.0 + ui.ctx.fonts.width(&"9".repeat(digits), font) + 10.0;
+        let gutter_w = 12.0 + guessed_digits as f32 * ui.ctx.fonts.advance('9', font) + 10.0;
         let (gutter, text_rect) = rect.split_left(gutter_w);
-        let scroll = EditState::scroll(ui, editor_id);
-        let origin = pos2(
-            text_rect.left() + EDITOR_MARGIN.x - scroll.x,
-            text_rect.top() + EDITOR_MARGIN.y - scroll.y,
-        );
+        let rev = tab.sql_revision;
+        let was_empty = tab.sql.trim().is_empty();
+        let colors = move |text: &str, effective: Option<u64>| {
+            spans(tab_id, engine, effective.unwrap_or(rev), text)
+        };
+        let previous = tab.selection;
+        let bg_mark = ui.paint_mark();
+        let out = TextEdit::multiline(editor_id, &mut tab.sql)
+            .font(font)
+            .frameless()
+            .margin(EDITOR_MARGIN.x, EDITOR_MARGIN.y)
+            .colors(&colors)
+            .revision(rev)
+            .name("SQL editor")
+            .show_in(ui, text_rect);
+        tab.selection = out.selection;
+        if out.response.changed {
+            tab.bump_sql();
+        }
+        let lines = out
+            .lines
+            .unwrap_or_else(|| cached_lines(tab_id, tab.sql_revision, &tab.sql));
+        let line_count = lines.len();
+        if line_count != guessed_lines {
+            ui.ctx.insert_data(line_count_key, line_count);
+        }
+        let scroll = out.scroll;
+        let origin = out.text_origin;
         let full_width = Rect::from_ltrb(text_rect.left(), 0.0, rect.right(), 0.0);
+        // Paint gutter and active-line/statement bands after TextEdit using its
+        // fresh scroll/selection, then reorder them behind TextEdit's shapes so
+        // scrolling and caret movement stay single-pass.
+        let before_bg = ui.paint_mark();
+        let is_focused = focused || ui.ctx.has_focus(editor_id);
         {
             let clip = rect;
             let mut p = ui.painter_at(clip);
@@ -541,19 +572,22 @@ impl Workbench {
             );
             let first = ((scroll.y / lh).floor().max(0.0)) as usize;
             let visible = (rect.height() / lh).ceil() as usize + 2;
+            let mut label = String::with_capacity(8);
             for n in first..(first + visible).min(line_count) {
-                let label = (n + 1).to_string();
+                use std::fmt::Write;
+                label.clear();
+                let _ = write!(&mut label, "{}", n + 1);
                 let w = p.fonts().width(&label, font);
                 p.text(
                     pos2(gutter.right() - 10.0 - w, origin.y + n as f32 * lh),
-                    label,
+                    &label,
                     font,
                     GUTTER_TEXT,
                 );
             }
             let row_y = |line: usize| origin.y + line as f32 * lh;
             // `.cm-activeLine`: the caret's row, while focused.
-            if focused {
+            if is_focused {
                 let line = line_of(&lines, tab.selection.1.min(tab.sql.len()));
                 p.rect_filled(
                     Rect::from_ltrb(
@@ -603,22 +637,13 @@ impl Workbench {
                 );
             }
         }
-        let rev = tab.sql_revision;
-        let colors = move |text: &str| spans(tab_id, engine, rev, text);
-        let previous = tab.selection;
-        let out = TextEdit::multiline(editor_id, &mut tab.sql)
-            .font(font)
-            .frameless()
-            .margin(EDITOR_MARGIN.x, EDITOR_MARGIN.y)
-            .colors(&colors)
-            .revision(rev)
-            .name("SQL editor")
-            .show_in(ui, text_rect);
-        tab.selection = out.selection;
-        if out.response.changed {
-            tab.bump_sql();
-        }
-        if out.scroll != scroll || out.selection != previous || out.response.changed {
+        let painted_bg = ui.paint_mark() - before_bg;
+        ui.move_last_behind(bg_mark, painted_bg);
+        let digits_changed = digits_of(line_count) != guessed_digits;
+        let selection_mode_changed =
+            (out.selection.0 == out.selection.1) != (previous.0 == previous.1);
+        let empty_changed = out.response.changed && (was_empty != tab.sql.trim().is_empty());
+        if digits_changed || selection_mode_changed || empty_changed {
             ui.ctx.request_rerun();
         }
         // Open or refine keyword completion after typing an identifier.
@@ -648,11 +673,6 @@ impl Workbench {
             completion = None;
         }
         if let Some(open) = &completion {
-            let lines = if out.response.changed {
-                cached_lines(tab_id, tab.sql_revision, &tab.sql)
-            } else {
-                lines
-            };
             let (line, x) = locate(&ui.ctx.fonts, &tab.sql, &lines, font, to);
             let o = out.text_origin;
             let screen = ui.ctx.screen_rect();
@@ -744,7 +764,7 @@ impl Workbench {
         if run_pressed {
             let (from, to) = tab.selection;
             return cached_execution_target(tab_id, engine, tab.sql_revision, &tab.sql, from, to)
-                .map(|t| t.sql);
+                .map(|t| t.sql.clone());
         }
         None
     }

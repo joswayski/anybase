@@ -344,9 +344,8 @@ impl<'a> Painter<'a> {
         });
     }
 
-    /// Text centred vertically on `y`, starting at `x`. Returns its width.
-    pub fn text_mid(&mut self, x: f32, y: f32, text: &str, font: Font, color: Color32) -> f32 {
-        let w = self.fonts.width(text, font);
+    /// Text centred vertically on `y`, starting at `x`.
+    pub fn text_mid(&mut self, x: f32, y: f32, text: &str, font: Font, color: Color32) {
         self.text(
             Pos2 {
                 x,
@@ -356,7 +355,6 @@ impl<'a> Painter<'a> {
             font,
             color,
         );
-        w
     }
 
     /// Text truncated with an ellipsis to `max_width`, vertically centred on

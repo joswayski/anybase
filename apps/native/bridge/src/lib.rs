@@ -448,6 +448,81 @@ fn parse_request(bytes: &[u8]) -> Result<Request, serde_json::Error> {
                 request: wire.request,
             })
         }
+        "requiresConfirmation" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Wire {
+                #[serde(rename = "command")]
+                _command: serde::de::IgnoredAny,
+                engine: DatabaseEngine,
+                text: String,
+            }
+            let wire: Wire = serde_json::from_slice(bytes)?;
+            Ok(Request::RequiresConfirmation {
+                engine: wire.engine,
+                text: wire.text,
+            })
+        }
+        "inlineDiff" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Wire {
+                #[serde(rename = "command")]
+                _command: serde::de::IgnoredAny,
+                before: String,
+                after: String,
+            }
+            let wire: Wire = serde_json::from_slice(bytes)?;
+            Ok(Request::InlineDiff {
+                before: wire.before,
+                after: wire.after,
+            })
+        }
+        "parseCell" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Wire {
+                #[serde(rename = "command")]
+                _command: serde::de::IgnoredAny,
+                text: String,
+                column: TableColumn,
+                original: Value,
+            }
+            let wire: Wire = serde_json::from_slice(bytes)?;
+            Ok(Request::ParseCell {
+                text: wire.text,
+                column: wire.column,
+                original: wire.original,
+            })
+        }
+        "editableText" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Wire {
+                #[serde(rename = "command")]
+                _command: serde::de::IgnoredAny,
+                value: Value,
+            }
+            let wire: Wire = serde_json::from_slice(bytes)?;
+            Ok(Request::EditableText { value: wire.value })
+        }
+        "exportCsv" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Wire {
+                #[serde(rename = "command")]
+                _command: serde::de::IgnoredAny,
+                request: TablePageRequest,
+                columns: Vec<String>,
+                path: String,
+            }
+            let wire: Wire = serde_json::from_slice(bytes)?;
+            Ok(Request::ExportCsv {
+                request: wire.request,
+                columns: wire.columns,
+                path: wire.path,
+            })
+        }
         _ => serde_json::from_slice(bytes),
     }
 }
@@ -485,7 +560,22 @@ async fn dispatch_mobile(state: &AppState, request: Request) -> Result<Vec<u8>, 
                 return Err("mobile connections require read-only mode and verified TLS; SSH is not supported".into());
             }
         }
-        Request::Connect { profile_id } | Request::ConnectDatabase { profile_id, .. } => {
+        Request::Connect { profile_id } => {
+            let profile = state.profile(*profile_id).map_err(message)?;
+            if !profile.read_only || profile.tls_mode != TlsMode::Required {
+                return Err("mobile connections require read-only mode and verified TLS".into());
+            }
+            let session = state.connect(profile.clone()).await.map_err(message)?;
+            let databases = match session.list_databases().await {
+                Ok(databases) => databases,
+                Err(error) => {
+                    state.disconnect(*profile_id).await;
+                    return Err(message(error));
+                }
+            };
+            return ok_json(WorkspaceInfo { profile, databases });
+        }
+        Request::ConnectDatabase { profile_id, .. } => {
             let profile = state.profile(*profile_id).map_err(message)?;
             if !profile.read_only || profile.tls_mode != TlsMode::Required {
                 return Err("mobile connections require read-only mode and verified TLS".into());

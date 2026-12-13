@@ -329,13 +329,14 @@ private fun engineTitle(value: String) = when(value) { "postgres" -> "PostgreSQL
     LaunchedEffect(resetKey, grid) { listState.scrollToItem(0) }
     LaunchedEffect(resetKey, grid.columns) { horizontalScroll.scrollTo(0) }
     val rowWidth = 160.dp * grid.columns.size
+    val rowModifier = remember(rowWidth) { Modifier.width(rowWidth).drawBehind { drawLine(GridRowBorder, Offset(0f, size.height), Offset(size.width, size.height), .5.dp.toPx()) } }
     Column(modifier.horizontalScroll(horizontalScroll).testTag("results")) {
         Row(Modifier.width(rowWidth).background(GridHeader).drawBehind { drawLine(Border, Offset(0f, size.height), Offset(size.width, size.height), .5.dp.toPx()) }.testTag("results-header")) {
             grid.columns.forEach { Cell(it, true) }
         }
         LazyColumn(Modifier.width(rowWidth).weight(1f).testTag("results-rows"), state = listState) {
             itemsIndexed(grid.rows, key = { index, _ -> index }) { _, row ->
-                Row(Modifier.width(rowWidth).drawBehind { drawLine(GridRowBorder, Offset(0f, size.height), Offset(size.width, size.height), .5.dp.toPx()) }) {
+                Row(rowModifier) {
                     grid.columns.indices.forEach { index -> Cell(row.getOrElse(index) { "" }, false) }
                 }
             }

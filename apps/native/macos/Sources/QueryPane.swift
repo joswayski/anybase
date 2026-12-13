@@ -22,6 +22,7 @@ final class SQLTextView: NSTextView {
     private var cachedTargetKey: (engine: Engine, text: String, selection: NSRange)?
     private var cachedTarget: Helpers.Target?
     private var highlightWorkItem: DispatchWorkItem?
+    private var targetWorkItem: DispatchWorkItem?
     private var highlightGeneration: UInt64 = 0
     private var targetGeneration: UInt64 = 0
     private static let analysisQueue = DispatchQueue(label: "dbm.native.sql.analysis", qos: .userInitiated)
@@ -252,6 +253,8 @@ final class SQLTextView: NSTextView {
             applyActiveRange(from: cachedTarget)
             return cachedTarget
         }
+        targetWorkItem?.cancel()
+        targetWorkItem = nil
         targetGeneration &+= 1
         let generation = targetGeneration
         let currentEngine = engine
@@ -262,16 +265,22 @@ final class SQLTextView: NSTextView {
             applyActiveRange(from: target)
             return target
         }
-        Self.analysisQueue.async { [weak self] in
-            let target = Helpers.executionTarget(engine: currentEngine, text: currentText, selection: currentSelection)
-            DispatchQueue.main.async {
-                guard let self, self.targetGeneration == generation else { return }
-                self.cachedTargetKey = (currentEngine, currentText, currentSelection)
-                self.cachedTarget = target
-                self.applyActiveRange(from: target)
-                self.onActiveStatementUpdated?()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.targetGeneration == generation else { return }
+            self.targetWorkItem = nil
+            Self.analysisQueue.async { [weak self] in
+                let target = Helpers.executionTarget(engine: currentEngine, text: currentText, selection: currentSelection)
+                DispatchQueue.main.async {
+                    guard let self, self.targetGeneration == generation else { return }
+                    self.cachedTargetKey = (currentEngine, currentText, currentSelection)
+                    self.cachedTarget = target
+                    self.applyActiveRange(from: target)
+                    self.onActiveStatementUpdated?()
+                }
             }
         }
+        targetWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04, execute: work)
         return cachedTarget
     }
 

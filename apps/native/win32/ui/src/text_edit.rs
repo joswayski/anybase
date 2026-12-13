@@ -128,7 +128,7 @@ pub struct TextEdit<'t> {
     text_color: Color32,
     interactive: bool,
     char_limit: usize,
-    colors: Option<&'t dyn Fn(&str) -> std::rc::Rc<[(usize, Color32)]>>,
+    colors: Option<&'t dyn Fn(&str, Option<u64>) -> std::rc::Rc<[(usize, Color32)]>>,
     name: &'t str,
     read_only: bool,
     revision: Option<u64>,
@@ -147,6 +147,8 @@ pub struct TextEditOutput {
     /// Escape pressed while focused (it then loses focus).
     pub escaped: bool,
     pub line_height: f32,
+    /// Cached line spans when multiline with a revision, avoiding a second layout pass.
+    pub lines: Option<Rc<[LineSpan]>>,
 }
 
 pub const TEXT_COLOR: Color32 = Color32::from_rgb(0xe8, 0xe8, 0xea);
@@ -262,7 +264,11 @@ impl<'t> TextEdit<'t> {
     }
 
     /// Colour spans: (start byte, colour) pairs in order, for highlighting.
-    pub fn colors(mut self, f: &'t dyn Fn(&str) -> std::rc::Rc<[(usize, Color32)]>) -> Self {
+    /// Receives the effective revision (incremented when this frame edited text).
+    pub fn colors(
+        mut self,
+        f: &'t dyn Fn(&str, Option<u64>) -> std::rc::Rc<[(usize, Color32)]>,
+    ) -> Self {
         self.colors = Some(f);
         self
     }
@@ -426,11 +432,17 @@ impl<'t> TextEdit<'t> {
                             if t.is_empty() {
                                 continue;
                             }
-                            let room = self.char_limit.saturating_sub(
-                                self.text.chars().count()
-                                    - selected(self.text, vs.selection).chars().count(),
-                            );
-                            let t: String = t.chars().take(room).collect();
+                            let t: String = if self.char_limit != usize::MAX
+                                && self.text.len() + t.len() > self.char_limit
+                            {
+                                let room = self.char_limit.saturating_sub(
+                                    self.text.chars().count()
+                                        - selected(self.text, vs.selection).chars().count(),
+                                );
+                                t.chars().take(room).collect()
+                            } else {
+                                t
+                            };
                             if !t.is_empty() {
                                 sync_edit(ui, id, &mut vs, |st| {
                                     insert(self.text, st, &t);
@@ -518,31 +530,44 @@ impl<'t> TextEdit<'t> {
         }
         response.has_focus = focused;
         // Lay out once (or reuse cached spans when text did not change).
+        // When an edit occurred this frame, advance the effective revision so
+        // both line spans and syntax highlight cache directly under the new
+        // revision without triggering a redundant second pass.
+        let effective_rev = self
+            .revision
+            .map(|r| r.wrapping_add(u64::from(response.changed)));
         let shown = display(self.text, password);
         let mut store_lines_cache: Option<Rc<[LineSpan]>> = None;
         let mut store_widest_cache: Option<f32> = None;
         let owned_layout;
-        let lines_rc;
-        let lines: &[LineSpan] = if let Some(rc) = cached_rc {
-            lines_rc = rc;
-            &lines_rc
+        let single_line;
+        let mut out_lines: Option<Rc<[LineSpan]>> = None;
+        let lines: &[LineSpan] = if !self.multiline {
+            single_line = [LineSpan {
+                start: 0,
+                end: shown.len(),
+            }];
+            &single_line
+        } else if let Some(rc) = cached_rc {
+            out_lines = Some(rc);
+            out_lines.as_deref().unwrap()
         } else if let Some(v) = cached_lines {
-            if self.multiline && !password && !response.changed && self.revision.is_some() {
+            if !password && effective_rev.is_some() {
                 let rc: Rc<[LineSpan]> = v.into();
                 store_lines_cache = Some(Rc::clone(&rc));
-                lines_rc = rc;
-                &lines_rc
+                out_lines = Some(rc);
+                out_lines.as_deref().unwrap()
             } else {
                 owned_layout = v;
                 &owned_layout
             }
         } else {
-            let v = layout_lines(&shown, self.multiline);
-            if self.multiline && !password && !response.changed && self.revision.is_some() {
+            let v = layout_lines(&shown, true);
+            if !password && effective_rev.is_some() {
                 let rc: Rc<[LineSpan]> = v.into();
                 store_lines_cache = Some(Rc::clone(&rc));
-                lines_rc = rc;
-                &lines_rc
+                out_lines = Some(rc);
+                out_lines.as_deref().unwrap()
             } else {
                 owned_layout = v;
                 &owned_layout
@@ -557,7 +582,7 @@ impl<'t> TextEdit<'t> {
                     .iter()
                     .map(|l| ui.ctx.fonts.width(&shown[l.start..l.end], font))
                     .fold(0.0, f32::max);
-                if !password && !response.changed && self.revision.is_some() {
+                if !password && effective_rev.is_some() {
                     store_widest_cache = Some(w);
                 }
                 w
@@ -573,8 +598,14 @@ impl<'t> TextEdit<'t> {
             }
         }
         let fonts = &ui.ctx.fonts;
-        let caret_shown = map_offset_rev(self.text, &shown, vs.selection.1);
-        let (cl, cx) = locate(fonts, &shown, lines, font, caret_shown);
+        // Only locate the caret when focused (unfocused fields never draw or
+        // scroll to the caret).
+        let (cl, cx) = if focused {
+            let caret_shown = map_offset_rev(self.text, &shown, vs.selection.1);
+            locate(fonts, &shown, lines, font, caret_shown)
+        } else {
+            (0, 0.0)
+        };
         // Keep the caret in view only when the caret/selection moved, text
         // changed, or the field just gained focus—not after a wheel scroll.
         let selection_changed = vs.selection != initial_selection;
@@ -630,7 +661,7 @@ impl<'t> TextEdit<'t> {
         let spans_buf = if self.password {
             None
         } else {
-            self.colors.map(|f| f(&shown))
+            self.colors.map(|f| f(&shown, effective_rev))
         };
         let spans = spans_buf.as_deref().unwrap_or(&[]);
         let time = ui.ctx.time();
@@ -653,32 +684,27 @@ impl<'t> TextEdit<'t> {
                     map_offset_rev(self.text, &shown, a),
                     map_offset_rev(self.text, &shown, b),
                 );
-                let rects: Vec<Rect> = lines
-                    .iter()
-                    .enumerate()
-                    .skip(first)
-                    .take(visible)
-                    .filter_map(|(i, line)| {
-                        let s = a.max(line.start);
-                        let e = b.min(line.end);
-                        if s > e || (s == e && !(a <= line.end && b > line.end)) {
-                            return None;
-                        }
-                        let x0 = fonts.width(&shown[line.start..s], font);
-                        let mut x1 = x0 + fonts.width(&shown[s..e], font);
-                        if b > line.end {
-                            x1 += font.size * 0.4;
-                        }
-                        Some(Rect::from_ltrb(
+                for (i, line) in lines.iter().enumerate().skip(first).take(visible) {
+                    let s = a.max(line.start);
+                    let e = b.min(line.end);
+                    if s > e || (s == e && !(a <= line.end && b > line.end)) {
+                        continue;
+                    }
+                    let x0 = fonts.width(&shown[line.start..s], font);
+                    let mut x1 = x0 + fonts.width(&shown[s..e], font);
+                    if b > line.end {
+                        x1 += font.size * 0.4;
+                    }
+                    p.rect_filled(
+                        Rect::from_ltrb(
                             origin.x + x0,
                             origin.y + i as f32 * lh,
                             origin.x + x1,
                             origin.y + (i + 1) as f32 * lh,
-                        ))
-                    })
-                    .collect();
-                for r in rects {
-                    p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(76, 154, 255, 64));
+                        ),
+                        0.0,
+                        Color32::from_rgba_unmultiplied(76, 154, 255, 64),
+                    );
                 }
             }
             if shown.is_empty() && !self.hint.is_empty() {
@@ -788,18 +814,16 @@ impl<'t> TextEdit<'t> {
         if needs_store && (!had_state || vs != initial_view || cache_updated || response.changed) {
             let st = ui.ctx.data_mut(id, EditState::default);
             vs.write_to(st);
-            if response.changed {
+            if let (Some(rev), Some(rc)) = (effective_rev, store_lines_cache) {
+                st.lines_rev = Some((rev, self.text.len()));
+                st.lines = rc;
+                st.widest = None;
+            } else if response.changed {
                 st.lines_rev = None;
                 st.widest = None;
-            } else {
-                if let (Some(rev), Some(rc)) = (self.revision, store_lines_cache) {
-                    st.lines_rev = Some((rev, self.text.len()));
-                    st.lines = rc;
-                    st.widest = None;
-                }
-                if let Some(w) = store_widest_cache {
-                    st.widest = Some((font_key.0, font_key.1, w));
-                }
+            }
+            if let Some(w) = store_widest_cache {
+                st.widest = Some((font_key.0, font_key.1, w));
             }
         }
         TextEditOutput {
@@ -810,6 +834,7 @@ impl<'t> TextEdit<'t> {
             submitted,
             escaped,
             line_height: lh,
+            lines: out_lines,
         }
     }
 
@@ -937,10 +962,16 @@ impl<'t> TextEdit<'t> {
                     if !self.multiline {
                         s = s.replace('\n', " ");
                     }
-                    let room = self.char_limit.saturating_sub(
-                        text.chars().count() - selected(text, vs.selection).chars().count(),
-                    );
-                    let s: String = s.chars().take(room).collect();
+                    let s: String = if self.char_limit != usize::MAX
+                        && text.len() + s.len() > self.char_limit
+                    {
+                        let room = self.char_limit.saturating_sub(
+                            text.chars().count() - selected(text, vs.selection).chars().count(),
+                        );
+                        s.chars().take(room).collect()
+                    } else {
+                        s
+                    };
                     sync_edit(ui, id, vs, |st| {
                         push_undo(st, text);
                         replace_selection(text, st, &s);
@@ -1135,8 +1166,8 @@ pub fn layout_lines(text: &str, multiline: bool) -> Vec<LineSpan> {
     }
     let mut out = Vec::new();
     let mut start = 0;
-    for (i, c) in text.char_indices() {
-        if c == '\n' {
+    for (i, &b) in text.as_bytes().iter().enumerate() {
+        if b == b'\n' {
             out.push(LineSpan { start, end: i });
             start = i + 1;
         }
