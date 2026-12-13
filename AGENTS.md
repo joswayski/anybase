@@ -37,6 +37,7 @@
 - Do not add telemetry, cloud sync, or network calls that send connection profiles, query history, or database results off-device.
 - Every push to `main` that changes the app is built and published as the latest release, and installed builds update to it. Keep `main` releasable.
 - Keep this file concise and update it when a recurring repository convention or correction should persist across future work.
+- Use the AWS CLI for AWS work, never the AWS MCP server: it doesn't work in Amp. Orbs have no AWS credentials, so run the CLI from an Amp thread on one of the owner's runners, which have it configured: the Mac (`Joses-MacBook-Pro-2.local`) or the Windows PC (`desktop`). Start that thread with `create_thread` and `executor: runner`.
 
 ## Visual design
 
