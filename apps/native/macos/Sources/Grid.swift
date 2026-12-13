@@ -603,11 +603,14 @@ final class GridCellView: NSView {
             dots.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2))
             return
         }
-        let preview = previewText ?? {
+        let preview: String
+        if let cached = previewText {
+            preview = cached
+        } else {
             let computed = Self.makePreview(value)
             previewText = computed
-            return computed
-        }()
+            preview = computed
+        }
         let bits = (deleted ? 16 : 0) | (isNullValue ? 8 : 0) | (modified ? 4 : 0) | (rightAligned ? 2 : 0) | (dimmed ? 1 : 0)
         let height = Graphite.mono12LineHeight
         (preview as NSString).draw(with: NSRect(x: 10, y: (bounds.height - height) / 2, width: bounds.width - 46, height: height),

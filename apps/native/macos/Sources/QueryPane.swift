@@ -243,7 +243,7 @@ final class SQLTextView: NSTextView {
             self.generationLock.unlock()
             guard current == generation else { return }
             let tokens = Helpers.highlight(engine: currentEngine, text: text)
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.highlightGeneration == generation,
                       let storage = self.textStorage, let layoutManager = self.layoutManager else { return }
                 self.applyHighlight(tokens, to: layoutManager, length: storage.length)
@@ -305,7 +305,7 @@ final class SQLTextView: NSTextView {
                 self.generationLock.unlock()
                 guard current == generation else { return }
                 let target = Helpers.executionTarget(engine: currentEngine, text: textSnapshot, selection: currentSelection)
-                DispatchQueue.main.async {
+                DispatchQueue.main.async { [weak self] in
                     guard let self, self.targetGeneration == generation else { return }
                     self.cachedTargetKey = (currentEngine, currentVersion, currentSelection)
                     self.cachedTarget = target
