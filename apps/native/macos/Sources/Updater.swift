@@ -1,16 +1,22 @@
 import AppKit
 
-/// Self-updates from the latest release (`crates/dbm-update`). The
-/// bridge downloads a build and verifies its minisign signature; this class
-/// also checks Apple's code signature, then swaps the app bundle once DBM
-/// quits and reopens it. Development builds have no build number and never
-/// check.
+/// Self-updates from the latest release (`crates/dbm-update`). A found
+/// build is prepared while the app keeps running: the bridge downloads it and
+/// verifies its minisign signature, and this class unpacks it and checks
+/// Apple's code signature. "Restart to update" then only swaps the app bundle
+/// once DBM exits and reopens it; quitting with a prepared build swaps it in
+/// without reopening, so the next launch is the new version. Development
+/// builds have no build number and never check.
 final class Updater {
     enum State {
         case idle
         case checking
         case upToDate
+        /// Found and still downloading in the background.
         case available([String: Any])
+        /// Downloaded and verified: restarting only swaps it in.
+        case ready([String: Any])
+        /// The user chose to update; the app restarts once it is prepared.
         case installing
         case failed(String)
     }
@@ -30,6 +36,14 @@ final class Updater {
     let currentBuild: Int?
     private var timer: Timer?
     private var checkInFlight = false
+    /// The newest build a check found, prepared in the background.
+    private var target: [String: Any]?
+    /// The build being downloaded, unpacked, and verified now.
+    private var preparing: Int?
+    /// `target`, staged: the verified app bundle and its private folder.
+    private var prepared: (build: Int, app: URL, directory: URL)?
+    /// The user chose to update: restart once `target` is prepared.
+    private var restartWhenReady = false
 
     init() {
         if case .success(let value) = Bridge.helper(["command": "updateCurrent"]), let build = value as? NSNumber {
@@ -117,7 +131,6 @@ final class Updater {
         default: break
         }
         checkInFlight = true
-        let previous = state
         if !quiet { state = .checking }
         DispatchQueue.global(qos: .utility).async {
             let reply = Bridge.helper(["command": "updateCheck"])
@@ -125,26 +138,108 @@ final class Updater {
                 guard let self else { return }
                 self.checkInFlight = false
                 if case .installing = self.state { return }
+                // A quiet check that finds nothing leaves the control as it was.
                 switch reply {
                 case .success(let value):
                     if let update = value as? [String: Any] {
-                        self.state = .available(update)
-                    } else if quiet {
-                        self.state = previous
-                    } else {
-                        self.state = .upToDate
+                        self.offer(update)
+                    } else if !quiet {
+                        self.state = self.target == nil ? .upToDate : self.settled
                     }
                 case .failure(let error):
-                    self.state = quiet ? previous : .failed(error.localizedDescription)
+                    if !quiet { self.state = .failed(error.localizedDescription) }
                 }
             }
         }
     }
 
+    /// Shows a found build and starts preparing it.
+    private func offer(_ update: [String: Any]) {
+        setTarget(update)
+        state = settled
+        prepare()
+    }
+
+    /// What the control shows once a check settles: the found build, or
+    /// nothing.
+    private var settled: State {
+        guard let target else { return .idle }
+        return prepared == nil ? .available(target) : .ready(target)
+    }
+
+    private static func build(_ update: [String: Any]) -> Int {
+        (update["build"] as? NSNumber)?.intValue ?? 0
+    }
+
+    private func setTarget(_ update: [String: Any]) {
+        if let target, Self.build(target) != Self.build(update) { discardPrepared() }
+        target = update
+    }
+
+    private func discardPrepared() {
+        if let prepared { try? FileManager.default.removeItem(at: prepared.directory) }
+        prepared = nil
+    }
+
+    /// Swapping the bundle needs a folder this user can write to.
+    private var canInstall: Bool {
+        FileManager.default.isWritableFile(atPath: Bundle.main.bundleURL.deletingLastPathComponent().path)
+    }
+
+    /// Whether the build is staged; the review then offers Restart.
+    var isPrepared: Bool { prepared != nil }
+
+    /// Downloads, unpacks, and verifies `target` off the main thread, unless
+    /// it is already prepared or a download is running (whose result starts
+    /// the next one).
+    private func prepare() {
+        guard let update = target, preparing == nil, prepared == nil, canInstall else { return }
+        let build = Self.build(update)
+        preparing = build
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dbm-native-update-\(UUID().uuidString)")
+        DispatchQueue.global(qos: .utility).async {
+            let result = Result { try Updater.stage(update, in: directory) }
+            DispatchQueue.main.async { [weak self] in
+                self?.finishPreparing(build, directory: directory, result: result)
+            }
+        }
+    }
+
+    private func finishPreparing(_ build: Int, directory: URL, result: Result<URL, Error>) {
+        preparing = nil
+        let wanted = target.map(Self.build) == build
+        switch result {
+        case .success(let app) where wanted:
+            prepared = (build, app, directory)
+            if restartWhenReady {
+                restart()
+            } else if case .checking = state {
+                // The check's result shows it.
+            } else {
+                state = settled
+            }
+        case .success:
+            // A newer build was found meanwhile: prepare that one instead.
+            try? FileManager.default.removeItem(at: directory)
+            prepare()
+        case .failure(let error) where wanted:
+            // Preparing on its own fails quietly and the next check tries
+            // again; after the user chose to update, the error is shown.
+            guard restartWhenReady else { return }
+            restartWhenReady = false
+            state = .failed(error.localizedDescription)
+            onInstallFailed?(error.localizedDescription)
+        case .failure:
+            prepare()
+        }
+    }
+
+    /// The user chose to update: restart into it as soon as it is
+    /// prepared, which it usually already is.
     func install(_ update: [String: Any]) {
         if case .installing = state { return }
-        let current = Bundle.main.bundleURL
-        guard FileManager.default.isWritableFile(atPath: current.deletingLastPathComponent().path) else {
+        guard canInstall else {
             let message = "Move Anybase into a folder you can write to, such as Applications, to update it."
             state = .failed(message)
             onInstallFailed?(message)
@@ -152,27 +247,44 @@ final class Updater {
         }
         // The review just showed these highlights; the restarted build should
         // not open them again.
-        if update["highlights"] is [Any], let build = update["build"] as? NSNumber {
-            acknowledge(build.intValue)
+        if update["highlights"] is [Any] {
+            acknowledge(Self.build(update))
         }
+        setTarget(update)
         state = .installing
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dbm-native-update-\(UUID().uuidString)")
-        // Downloading, unpacking, and verifying take a while, so they run off
-        // the main thread; only the result and the relaunch come back to it.
-        DispatchQueue.global(qos: .userInitiated).async {
-            let failure = Updater.prepare(update, in: directory, current: current)
-            DispatchQueue.main.async { [weak self] in
-                if let failure {
-                    self?.state = .failed(failure.localizedDescription)
-                    self?.onInstallFailed?(failure.localizedDescription)
-                } else {
-                    // Open tabs come back in the restarted build.
-                    self?.beforeRestart?()
-                    exit(0)
-                }
-            }
+        restartWhenReady = true
+        if prepared != nil { restart() } else { prepare() }
+    }
+
+    /// Swaps the prepared bundle in once this process exits and reopens it.
+    private func restart() {
+        guard let prepared else { return }
+        guard FileManager.default.fileExists(atPath: prepared.app.path) else {
+            // macOS cleared the temporary folder meanwhile: prepare it again.
+            self.prepared = nil
+            prepare()
+            return
         }
+        do {
+            try Self.scheduleSwap(app: prepared.app, in: prepared.directory, current: Bundle.main.bundleURL, reopen: true)
+        } catch {
+            restartWhenReady = false
+            state = .failed(error.localizedDescription)
+            onInstallFailed?(error.localizedDescription)
+            return
+        }
+        // Open tabs come back in the restarted build.
+        beforeRestart?()
+        exit(0)
+    }
+
+    /// Quitting with a prepared build swaps it in once this process exits,
+    /// without reopening, so the next launch is the new version. Silent: if
+    /// the swap fails, the old copy stays and the next check offers the
+    /// update again.
+    func installOnQuit() {
+        guard let prepared, FileManager.default.fileExists(atPath: prepared.app.path) else { return }
+        try? Self.scheduleSwap(app: prepared.app, in: prepared.directory, current: Bundle.main.bundleURL, reopen: false)
     }
 
     // MARK: What's new
@@ -214,18 +326,34 @@ final class Updater {
         defaults.set(build, forKey: Self.acknowledgedKey)
     }
 
-    /// Downloads and stages the update, returning the error that stopped it.
-    private static func prepare(_ update: [String: Any], in directory: URL, current: URL) -> Error? {
+    /// Downloads, unpacks, and verifies the update in `directory`,
+    /// returning the new app bundle. A failure removes the folder.
+    private static func stage(_ update: [String: Any], in directory: URL) throws -> URL {
         do {
             let value = try Bridge.helper(["command": "updateDownload", "update": update, "directory": directory.path]).get()
             guard let archive = value as? String else {
                 throw BridgeFailure(message: "The update download returned no file.")
             }
-            try scheduleSwap(archive: archive, in: directory, current: current)
-            return nil
+            let app: URL
+            if archive.hasSuffix(".app") {
+                // A patch update rebuilt the app itself from this copy, file by file.
+                app = URL(fileURLWithPath: archive, isDirectory: true)
+            } else {
+                let unpacked = directory.appendingPathComponent("unpacked")
+                try run("/usr/bin/ditto", ["-x", "-k", archive, unpacked.path])
+                let contents = try FileManager.default.contentsOfDirectory(at: unpacked, includingPropertiesForKeys: nil)
+                guard let found = contents.first(where: { $0.pathExtension == "app" }) else {
+                    throw BridgeFailure(message: "The update archive does not contain the app.")
+                }
+                app = found
+            }
+            // Apple's signature on top of the release key's: the new bundle must
+            // be intact and Developer ID signed.
+            try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
+            return app
         } catch {
             try? FileManager.default.removeItem(at: directory)
-            return error
+            throw error
         }
     }
 
@@ -240,27 +368,10 @@ final class Updater {
         }
     }
 
-    /// Unpacks and verifies the new bundle, then starts a script that swaps
-    /// it in and reopens it once this process exits.
-    private static func scheduleSwap(archive: String, in directory: URL, current: URL) throws {
-        let app: URL
-        if archive.hasSuffix(".app") {
-            // A patch update rebuilt the app itself from this copy, file by file.
-            app = URL(fileURLWithPath: archive, isDirectory: true)
-        } else {
-            let unpacked = directory.appendingPathComponent("unpacked")
-            try run("/usr/bin/ditto", ["-x", "-k", archive, unpacked.path])
-            let contents = try FileManager.default.contentsOfDirectory(at: unpacked, includingPropertiesForKeys: nil)
-            guard let found = contents.first(where: { $0.pathExtension == "app" }) else {
-                throw BridgeFailure(message: "The update archive does not contain the app.")
-            }
-            app = found
-        }
-        // Apple's signature on top of the release key's: the new bundle must
-        // be intact and Developer ID signed.
-        try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
-        // Swap the bundle once this process exits, then reopen it. If the
-        // move fails, the old copy is put back and reopened.
+    /// Starts a script that swaps the verified `app` in once this process
+    /// exits and, with `reopen`, opens it. If the move fails, the old copy is
+    /// put back.
+    private static func scheduleSwap(app: URL, in directory: URL, current: URL, reopen: Bool) throws {
         let script = """
         while kill -0 "$DBM_PID" 2>/dev/null; do sleep 0.2; done
         rm -rf "$DBM_OLD"
@@ -268,7 +379,7 @@ final class Updater {
           if mv "$DBM_NEW" "$DBM_CURRENT"; then rm -rf "$DBM_OLD"; else mv "$DBM_OLD" "$DBM_CURRENT"; fi
         fi
         rm -rf "$DBM_STAGE"
-        /usr/bin/open -n "$DBM_CURRENT"
+        if [ "$DBM_REOPEN" = 1 ]; then /usr/bin/open -n "$DBM_CURRENT"; fi
         """
         let swap = Process()
         swap.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -279,6 +390,7 @@ final class Updater {
             "DBM_NEW": app.path,
             "DBM_OLD": current.path + ".previous",
             "DBM_STAGE": directory.path,
+            "DBM_REOPEN": reopen ? "1" : "0",
             "PATH": "/usr/bin:/bin",
         ]
         try swap.run()
@@ -291,6 +403,7 @@ final class Updater {
         case .checking: return "Checking…"
         case .upToDate: return "Up to date"
         case .available(let update): return "Update to v\(string(update["version"]))"
+        case .ready: return "Restart to update"
         case .installing: return "Installing…"
         case .failed: return "Retry update"
         }

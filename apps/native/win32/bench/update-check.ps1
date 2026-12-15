@@ -1,6 +1,7 @@
 # End-to-end check of the egui -> Win32 switch as users get it: installs an
 # older release with its NSIS setup, lets that build's own updater find the
-# latest release and install it from its "Update to v..." button, then checks
+# latest release and install it from its "Update to v..." button (or, once it
+# has downloaded the update in the background, "Restart to update"), then checks
 # that the relaunched dbm.exe is the latest DBM-Windows-x64.exe and that the
 # settings file (sidebar state, What's new acknowledgement) carried over.
 param(
@@ -76,13 +77,13 @@ function Wait-Window([int]$timeoutSeconds = 60) {
     throw "no Anybase window after $timeoutSeconds s"
 }
 
-# Clicks the first element whose name matches $pattern (-like).
-function Click-Named([IntPtr]$hwnd, [string]$pattern, [int]$timeoutSeconds = 90) {
+# Clicks the first element whose name matches one of $patterns (-like).
+function Click-Named([IntPtr]$hwnd, [string[]]$patterns, [int]$timeoutSeconds = 90) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt $timeoutSeconds) {
         $root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
         $hit = $root.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |
-            Where-Object { $_.Current.Name -like $pattern -and -not $_.Current.BoundingRectangle.IsEmpty } |
+            Where-Object { $name = $_.Current.Name; ($patterns | Where-Object { $name -like $_ }) -and -not $_.Current.BoundingRectangle.IsEmpty } |
             Select-Object -First 1
         if ($hit) {
             $r = $hit.Current.BoundingRectangle
@@ -98,7 +99,7 @@ function Click-Named([IntPtr]$hwnd, [string]$pattern, [int]$timeoutSeconds = 90)
     $tag = Get-Random
     Save-Screen $hwnd "missing-$tag.png"
     Dump-Tree $hwnd "missing-$tag-uia.txt"
-    throw "nothing named like '$pattern' after $timeoutSeconds s (see missing-$tag.*)"
+    throw "nothing named like '$($patterns -join "' or '")' after $timeoutSeconds s (see missing-$tag.*)"
 }
 
 $latest = gh release view --json tagName --jq .tagName
@@ -120,11 +121,11 @@ Start-Process $exe | Out-Null
 $old = Wait-Window
 Start-Sleep -Seconds 3
 Save-Screen $old.hwnd '1-old-app.png'
-$clicked = Click-Named $old.hwnd 'Update to v*'
+$clicked = Click-Named $old.hwnd @('Update to v*', 'Restart to update')
 Write-Host "clicked: $clicked"
 Start-Sleep -Seconds 1
 Save-Screen $old.hwnd '2-confirm.png'
-Click-Named $old.hwnd 'Update' 30 | Out-Null
+Click-Named $old.hwnd @('Update', 'Restart') 30 | Out-Null
 
 # The updater swaps dbm.exe and relaunches it with --after-update.
 $sw = [Diagnostics.Stopwatch]::StartNew()

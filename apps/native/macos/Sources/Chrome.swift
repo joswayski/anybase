@@ -571,7 +571,7 @@ final class TopBar: PanelView {
     func showUpdate(_ updater: Updater) {
         var actionable = false
         switch updater.state {
-        case .available, .failed: actionable = true
+        case .available, .ready, .failed: actionable = true
         default: break
         }
         updateButton.isHidden = !updater.enabled || !actionable
@@ -584,7 +584,7 @@ final class TopBar: PanelView {
         var available = false
         var busy = false
         switch updater.state {
-        case .available: available = true
+        case .available, .ready: available = true
         case .checking, .installing: busy = true
         default: break
         }

@@ -1100,6 +1100,9 @@ pub struct State {
     /// Tabs saved before the update that restarted the app, each reopened
     /// when its profile connects, and whether it was the active tab.
     pub restoring: Vec<(session::Tab, bool)>,
+    /// Profiles connected before an update's restart, reconnected once
+    /// profiles load.
+    pub reconnect: Vec<Uuid>,
     /// Restored table settings for a query tab's table viewer, applied when
     /// its re-run `SELECT *` opens the viewer.
     pub restoring_pages: HashMap<u64, session::Page>,
@@ -1152,6 +1155,7 @@ impl State {
             confirm_update: None,
             session_path: None,
             restoring: Vec::new(),
+            reconnect: Vec::new(),
             restoring_pages: HashMap::new(),
             restoring_edits: HashMap::new(),
             renaming: None,
@@ -1417,6 +1421,7 @@ impl State {
                         .iter()
                         .filter(|profile| {
                             profile.open_on_startup
+                                || self.reconnect.contains(&profile.id)
                                 || self
                                     .restoring
                                     .iter()
@@ -1428,6 +1433,7 @@ impl State {
                         self.send(Command::Connect(id), "Connecting", Some(id));
                     }
                 }
+                self.reconnect.clear();
             }
             Payload::Tested => {
                 let Some(form) = &mut self.profile_form else {
@@ -2797,6 +2803,7 @@ impl State {
     /// as their profiles connect.
     pub fn restore_session(&mut self, path: PathBuf) {
         if let Some(saved) = session::take(&path) {
+            self.reconnect = saved.connected;
             self.restoring = saved
                 .tabs
                 .into_iter()
@@ -2943,16 +2950,30 @@ impl State {
             .active_tab
             .and_then(|id| self.tabs.iter().position(|tab| tab.id == id));
         tabs.extend(self.restoring.iter().map(|(tab, _)| tab.clone()));
-        session::Session { tabs, active }
+        let connected = self
+            .workspaces
+            .keys()
+            .chain(&self.reconnect)
+            .copied()
+            .collect();
+        session::Session {
+            tabs,
+            active,
+            connected,
+        }
     }
 
-    /// The update is downloaded: save the open tabs and restart into it.
-    /// Returns only if the restart failed, with the failure dialog open.
+    /// The update is prepared and the user chose to restart: save the open
+    /// tabs (the window saved its size first), put the new build in place,
+    /// and start it. Returns only if that failed, with the failure dialog
+    /// open.
     pub fn restart_for_update(&mut self) {
         if let Some(path) = &self.session_path {
             let _ = session::save(path, &self.session());
         }
-        self.updates.restart();
+        if self.updates.install_prepared() && self.updates.relaunch() {
+            std::process::exit(0);
+        }
         if let Some(path) = &self.session_path {
             session::discard(path);
         }

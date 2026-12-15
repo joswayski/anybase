@@ -1,13 +1,17 @@
 //! Self-updates from the native preview channel (`crates/dbm-update`).
 //!
 //! Checks run on a background thread shortly after launch and every 30
-//! minutes. Installing downloads the signed executable (or, when running from
-//! an AppImage, the signed AppImage), verifies it against the release key,
-//! puts it in place of the running one, and restarts DBM.
-//! Development builds have no channel number and never check.
+//! minutes. A found update is prepared while the app keeps running: the
+//! signed executable (or, when running from an AppImage, the signed AppImage)
+//! is downloaded and verified against the release key into a private
+//! folder. "Restart to update" then only puts it in place of the running one
+//! and starts it, and quitting with a prepared update installs it so the next
+//! launch is the new build. Development builds have no channel number and
+//! never check.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::SystemTime;
 
 use dbm_update::{Available, Day, Release};
 
@@ -21,7 +25,11 @@ pub enum State {
     Idle,
     Checking,
     UpToDate,
+    /// Found and still downloading in the background.
     Available(Available),
+    /// Downloaded and verified: restarting only swaps it in.
+    Ready(Available),
+    /// The user chose to update; the app restarts once it is prepared.
     Installing,
     Failed(String),
 }
@@ -31,12 +39,21 @@ enum Event {
         result: Result<Option<Available>, String>,
         quiet: bool,
     },
-    Downloaded(Result<PathBuf, String>),
+    Prepared {
+        build: u64,
+        result: Result<Stage, String>,
+    },
     History {
         result: Result<Vec<Release>, String>,
         /// Opened after an update rather than from the Help menu.
         unread: bool,
     },
+}
+
+/// A verified download in its own private folder.
+struct Stage {
+    directory: PathBuf,
+    file: PathBuf,
 }
 
 /// The What's new dialog: release highlights grouped by UTC day.
@@ -58,9 +75,21 @@ pub struct Updates {
     /// The newest build whose highlights this install has shown or skipped.
     acknowledged: Option<u64>,
     acknowledged_changed: bool,
-    /// A verified download waiting for the app to save its tabs and call
-    /// [`Updates::restart`].
-    downloaded: Option<PathBuf>,
+    /// The newest build a check found, prepared in the background.
+    target: Option<Available>,
+    /// The build being downloaded and verified now.
+    preparing: Option<u64>,
+    /// `target`, downloaded and verified.
+    prepared: Option<Stage>,
+    /// The user chose to update: restart once `target` is prepared.
+    restart_requested: bool,
+    /// What [`Updates::install_prepared`] replaced: the installed path and,
+    /// on Windows, the renamed previous executable to put back if the new
+    /// build can't start.
+    swapped: Option<(PathBuf, Option<PathBuf>)>,
+    /// When the installed file was last written as this copy launched, so
+    /// quitting never overwrites a build another window installed since.
+    launched: Option<SystemTime>,
     checking: bool,
     next_check: f64,
     sender: Sender<Event>,
@@ -82,7 +111,12 @@ impl Updates {
             current: dbm_update::current_build(),
             acknowledged: None,
             acknowledged_changed: false,
-            downloaded: None,
+            target: None,
+            preparing: None,
+            prepared: None,
+            restart_requested: false,
+            swapped: None,
+            launched: installed_modified(),
             checking: false,
             next_check: FIRST_CHECK_AFTER,
             sender,
@@ -107,23 +141,22 @@ impl Updates {
                     if matches!(self.state, State::Installing) {
                         continue;
                     }
-                    self.state = match (result, quiet) {
-                        (Ok(Some(update)), _) => State::Available(update),
-                        (Ok(None), false) => State::UpToDate,
-                        (Err(error), false) => State::Failed(error),
+                    match (result, quiet) {
+                        (Ok(Some(update)), _) => self.offer(update),
+                        (Ok(None), false) if self.target.is_none() => {
+                            self.state = State::UpToDate;
+                        }
+                        (Err(error), false) => self.state = State::Failed(error),
                         // A quiet check that finds nothing leaves the control
                         // as it was.
-                        (_, true) => match std::mem::replace(&mut self.state, State::Idle) {
-                            State::Checking => State::Idle,
-                            other => other,
-                        },
-                    };
+                        _ => {
+                            if matches!(self.state, State::Checking) {
+                                self.state = self.settled();
+                            }
+                        }
+                    }
                 }
-                Event::Downloaded(Ok(path)) => self.downloaded = Some(path),
-                Event::Downloaded(Err(error)) => {
-                    self.state = State::Failed(error);
-                    self.failure_open = true;
-                }
+                Event::Prepared { build, result } => self.prepared(build, result),
                 Event::History { result, unread } => self.history_loaded(result, unread),
             }
         }
@@ -166,40 +199,204 @@ impl Updates {
         });
     }
 
+    /// Shows a found build and starts preparing it.
+    fn offer(&mut self, update: Available) {
+        self.set_target(update.clone());
+        self.state = if self.prepared.is_some() {
+            State::Ready(update)
+        } else {
+            State::Available(update)
+        };
+        self.prepare();
+    }
+
+    /// What the control shows once a check settles: the found build, or
+    /// nothing.
+    fn settled(&self) -> State {
+        match (&self.target, &self.prepared) {
+            (Some(update), Some(_)) => State::Ready(update.clone()),
+            (Some(update), None) => State::Available(update.clone()),
+            (None, _) => State::Idle,
+        }
+    }
+
+    fn set_target(&mut self, update: Available) {
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|target| target.build != update.build)
+        {
+            self.discard_prepared();
+        }
+        self.target = Some(update);
+    }
+
+    fn discard_prepared(&mut self) {
+        if let Some(stage) = self.prepared.take() {
+            let _ = std::fs::remove_dir_all(stage.directory);
+        }
+    }
+
+    /// Downloads and verifies `target` in the background, unless it is
+    /// already prepared or a download is running (whose result starts the
+    /// next one).
+    fn prepare(&mut self) {
+        let Some(update) = self.target.clone() else {
+            return;
+        };
+        if self.preparing.is_some() || self.prepared.is_some() {
+            return;
+        }
+        self.preparing = Some(update.build);
+        let sender = self.sender.clone();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let result = prepare_update_stage_dir(update.build).and_then(|directory| {
+                match dbm_update::download(&update, &directory) {
+                    Ok(file) => Ok(Stage { directory, file }),
+                    Err(error) => {
+                        let _ = std::fs::remove_dir_all(&directory);
+                        Err(error)
+                    }
+                }
+            });
+            let _ = sender.send(Event::Prepared {
+                build: update.build,
+                result,
+            });
+            wake();
+        });
+    }
+
+    fn prepared(&mut self, build: u64, result: Result<Stage, String>) {
+        self.preparing = None;
+        let wanted = self.target.as_ref().is_some_and(|t| t.build == build);
+        match result {
+            Ok(stage) if wanted => {
+                self.prepared = Some(stage);
+                if !matches!(self.state, State::Installing | State::Checking) {
+                    self.state = self.settled();
+                }
+            }
+            // A newer build was found meanwhile: prepare that one instead.
+            Ok(stage) => {
+                let _ = std::fs::remove_dir_all(stage.directory);
+                self.prepare();
+            }
+            Err(error) if wanted && self.restart_requested => {
+                self.restart_requested = false;
+                self.state = State::Failed(error);
+                self.failure_open = true;
+            }
+            // Preparing on its own fails quietly; the next check tries again,
+            // and choosing to update shows the error.
+            Err(_) if wanted => {}
+            Err(_) => self.prepare(),
+        }
+    }
+
+    /// The user chose to update to `update`: restart into it as soon as it
+    /// is prepared, which it usually already is.
     pub fn install(&mut self, update: Available) {
         if matches!(self.state, State::Installing) {
             return;
         }
         self.mark_reviewed(&update);
+        self.set_target(update);
         self.state = State::Installing;
-        let sender = self.sender.clone();
-        let wake = self.wake.clone();
-        std::thread::spawn(move || {
-            let result = match prepare_update_stage_dir(update.build) {
-                Ok(directory) => dbm_update::download(&update, &directory),
-                Err(error) => Err(error),
-            };
-            let _ = sender.send(Event::Downloaded(result));
-            wake();
-        });
+        self.restart_requested = true;
+        self.prepare();
     }
 
-    /// The update is downloaded and verified: the app saves its open tabs
-    /// (`crate::session`) and then calls [`Updates::restart`].
+    /// Whether the build is staged; the review dialog then offers Restart.
+    pub fn is_prepared(&self) -> bool {
+        self.prepared.is_some()
+    }
+
+    /// The user chose to update and it is prepared: the app saves its open
+    /// tabs (`crate::session`) and calls [`Updates::install_prepared`].
     pub fn ready_to_restart(&self) -> bool {
-        self.downloaded.is_some()
+        self.restart_requested && self.prepared.is_some()
     }
 
-    /// Puts the download in place and restarts into it. Returns only when
-    /// that failed, with the failure dialog open.
-    pub fn restart(&mut self) {
-        let Some(path) = self.downloaded.take() else {
+    /// Puts the prepared build in place of this copy. On success the app
+    /// saves its window, calls [`Updates::relaunch`], and exits. On failure
+    /// this copy is unchanged and keeps running with the failure dialog
+    /// open (or, if the download was cleared meanwhile, downloads it again
+    /// and asks to restart once more).
+    pub fn install_prepared(&mut self) -> bool {
+        let Some(stage) = self.prepared.take() else {
+            return false;
+        };
+        if !stage.file.is_file() {
+            // Another Anybase window cleared old update folders.
+            self.prepare();
+            return false;
+        }
+        match installed_path().and_then(|current| replace(&stage.file, &current)) {
+            Ok(swapped) => {
+                let _ = std::fs::remove_dir_all(&stage.directory);
+                self.swapped = Some(swapped);
+                true
+            }
+            Err(error) => {
+                self.prepared = Some(stage);
+                self.restart_requested = false;
+                self.state = State::Failed(error);
+                self.failure_open = true;
+                false
+            }
+        }
+    }
+
+    /// Starts the build [`Updates::install_prepared`] put in place, with
+    /// this launch's arguments and `--after-update`. Returns false when it
+    /// couldn't start; on Windows the previous build is put back first.
+    pub fn relaunch(&mut self) -> bool {
+        let Some((current, previous)) = self.swapped.take() else {
+            return false;
+        };
+        let started = std::process::Command::new(&current)
+            .args(
+                std::env::args_os()
+                    .skip(1)
+                    .filter(|arg| arg != "--after-update"),
+            )
+            .arg("--after-update")
+            .spawn();
+        match started {
+            Ok(_) => true,
+            Err(error) => {
+                if let Some(previous) = previous {
+                    let _ = std::fs::remove_file(&current);
+                    let _ = std::fs::rename(&previous, &current);
+                }
+                self.state = State::Failed(format!("Couldn't install the update: {error}"));
+                self.failure_open = true;
+                false
+            }
+        }
+    }
+
+    /// Quitting with a prepared build installs it, so the next launch is
+    /// already the new version. Silent: on any failure this copy stays as
+    /// it was and the next check offers the update again.
+    pub fn install_on_quit(&mut self) {
+        let Some(stage) = self.prepared.take() else {
             return;
         };
-        if let Err(error) = replace_and_restart(&path) {
-            self.state = State::Failed(error);
-            self.failure_open = true;
+        // Never overwrite a build another Anybase window installed since
+        // this one launched; it may be newer.
+        let unchanged = self
+            .launched
+            .is_none_or(|at| installed_modified() == Some(at));
+        if unchanged
+            && stage.file.is_file()
+            && let Ok(current) = installed_path()
+        {
+            let _ = replace(&stage.file, &current);
         }
+        let _ = std::fs::remove_dir_all(&stage.directory);
     }
 
     /// Starts What's new for this launch from the stored acknowledgement. A
@@ -293,6 +490,7 @@ impl Updates {
             State::Checking => "Checking…".into(),
             State::UpToDate => "Up to date".into(),
             State::Available(update) => format!("Update to v{}", update.version),
+            State::Ready(_) => "Restart to update".into(),
             State::Installing => "Installing…".into(),
             State::Failed(_) => "Retry update".into(),
         }
@@ -390,68 +588,66 @@ fn remove_stale_update_dirs() {
     }
 }
 
-/// Puts the verified download in place of this executable (or AppImage),
-/// starts it with the same arguments, and exits. The app saved its open tabs
-/// first.
-fn replace_and_restart(download: &Path) -> Result<(), String> {
+/// The file an update replaces: the AppImage this process runs from, or its
+/// executable.
+fn installed_path() -> Result<PathBuf, String> {
+    match appimage() {
+        Some(image) => Ok(image),
+        None => {
+            std::env::current_exe().map_err(|error| format!("Couldn't install the update: {error}"))
+        }
+    }
+}
+
+fn installed_modified() -> Option<SystemTime> {
+    std::fs::metadata(installed_path().ok()?)
+        .ok()?
+        .modified()
+        .ok()
+}
+
+/// Puts the verified `download` in place of `current`, the running
+/// executable or AppImage, and returns `current` with, on Windows, the
+/// renamed previous executable. On failure `current` is left as it was.
+fn replace(download: &Path, current: &Path) -> Result<(PathBuf, Option<PathBuf>), String> {
     let failed = |error: std::io::Error| format!("Couldn't install the update: {error}");
-    let current = match appimage() {
-        Some(image) => image,
-        None => std::env::current_exe().map_err(failed)?,
-    };
-    let mut windows_previous: Option<PathBuf> = None;
     if cfg!(windows) {
-        let previous = previous_executable(&current);
+        // A running .exe can be renamed but not overwritten.
+        let previous = previous_executable(current);
         let _ = std::fs::remove_file(&previous);
-        std::fs::rename(&current, &previous).map_err(failed)?;
-        let copy_result = std::fs::copy(download, &current).map(|_| {
-            if let Ok(file) = std::fs::File::open(&current) {
+        std::fs::rename(current, &previous).map_err(failed)?;
+        let copy_result = std::fs::copy(download, current).map(|_| {
+            if let Ok(file) = std::fs::File::open(current) {
                 let _ = file.sync_all();
             }
         });
         if let Err(error) = copy_result {
-            let _ = std::fs::remove_file(&current);
-            let _ = std::fs::rename(&previous, &current);
+            let _ = std::fs::remove_file(current);
+            let _ = std::fs::rename(&previous, current);
             return Err(failed(error));
         }
-        windows_previous = Some(previous);
-    } else {
-        // Copy beside the executable first so the final rename is atomic on
-        // one filesystem; the running process keeps its open inode.
-        let staged = current.with_extension("new");
-        let stage_result = (|| -> std::io::Result<()> {
-            std::fs::copy(download, &staged)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
-            }
-            if let Ok(file) = std::fs::File::open(&staged) {
-                let _ = file.sync_all();
-            }
-            std::fs::rename(&staged, &current)
-        })();
-        if let Err(error) = stage_result {
-            let _ = std::fs::remove_file(&staged);
-            return Err(failed(error));
-        }
+        return Ok((current.to_path_buf(), Some(previous)));
     }
-    if let Err(error) = std::process::Command::new(&current)
-        .args(
-            std::env::args_os()
-                .skip(1)
-                .filter(|arg| arg != "--after-update"),
-        )
-        .arg("--after-update")
-        .spawn()
-    {
-        if let Some(previous) = windows_previous {
-            let _ = std::fs::remove_file(&current);
-            let _ = std::fs::rename(&previous, &current);
+    // Copy beside the executable first so the final rename is atomic on
+    // one filesystem; the running process keeps its open inode.
+    let staged = current.with_extension("new");
+    let stage_result = (|| -> std::io::Result<()> {
+        std::fs::copy(download, &staged)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
         }
+        if let Ok(file) = std::fs::File::open(&staged) {
+            let _ = file.sync_all();
+        }
+        std::fs::rename(&staged, current)
+    })();
+    if let Err(error) = stage_result {
+        let _ = std::fs::remove_file(&staged);
         return Err(failed(error));
     }
-    std::process::exit(0);
+    Ok((current.to_path_buf(), None))
 }
 
 #[cfg(test)]
@@ -497,16 +693,88 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_failed_install_opens_the_failure_dialog_until_a_retry() {
+    /// A staged download in a fresh folder, as preparing leaves it.
+    fn stage() -> Stage {
+        let directory =
+            std::env::temp_dir().join(format!("dbm-update-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("dbm");
+        std::fs::write(&file, b"new build").unwrap();
+        Stage { directory, file }
+    }
+
+    /// Updates for build 30 with a download for `available()` running, so
+    /// tests feed its result instead of fetching.
+    fn preparing() -> Updates {
         let mut updates = Updates::new(std::sync::Arc::new(|| {}));
         updates.current = Some(30);
-        updates.state = State::Installing;
+        updates.preparing = Some(available(None).build);
+        updates
+    }
+
+    #[test]
+    fn a_found_update_is_prepared_before_the_user_chooses_to_restart() {
+        let mut updates = preparing();
+        let found = Event::Checked {
+            result: Ok(Some(available(None))),
+            quiet: true,
+        };
+        updates.sender.send(found).unwrap();
+        updates.poll(0.0);
+        assert_eq!(updates.label(), "Update to v2026.10.08.1");
+        let staged = stage();
+        let directory = staged.directory.clone();
         updates
             .sender
-            .send(Event::Downloaded(Err("signature mismatch".into())))
+            .send(Event::Prepared {
+                build: 2026100801,
+                result: Ok(staged),
+            })
             .unwrap();
+        updates.poll(1.0);
+        assert_eq!(updates.label(), "Restart to update");
+        // Prepared alone never restarts; choosing to update does, at once.
+        assert!(!updates.ready_to_restart());
+        let State::Ready(update) = &updates.state else {
+            panic!("expected a prepared update")
+        };
+        updates.install(update.clone());
+        assert!(updates.ready_to_restart());
+        assert!(updates.preparing.is_none(), "nothing downloads again");
+        // A later check for the same build keeps the download.
+        updates.restart_requested = false;
+        updates.state = State::Ready(available(None));
+        updates.offer(available(None));
+        assert!(updates.is_prepared() && directory.is_dir());
+        // A newer build replaces it, and its folder goes.
+        updates.preparing = Some(2026100802);
+        updates.offer(Available {
+            build: 2026100802,
+            version: "2026.10.08.2".into(),
+            ..available(None)
+        });
+        assert!(!updates.is_prepared() && !directory.exists());
+        assert_eq!(updates.label(), "Update to v2026.10.08.2");
+    }
+
+    #[test]
+    fn preparing_fails_quietly_until_the_user_chooses_to_update() {
+        let mut updates = preparing();
+        updates.offer(available(None));
+        let failed = || Event::Prepared {
+            build: 2026100801,
+            result: Err("signature mismatch".into()),
+        };
+        updates.sender.send(failed()).unwrap();
         updates.poll(0.0);
+        assert!(matches!(updates.state, State::Available(_)));
+        assert!(!updates.failure_open);
+        // Choosing to update downloads again, and that failure is shown.
+        updates.preparing = Some(2026100801);
+        updates.install(available(None));
+        assert!(matches!(updates.state, State::Installing));
+        updates.sender.send(failed()).unwrap();
+        updates.poll(1.0);
         assert!(matches!(&updates.state, State::Failed(m) if m == "signature mismatch"));
         assert!(updates.failure_open);
         // Trying again closes it; a failed quiet check never opens it.
@@ -520,9 +788,23 @@ mod tests {
                 quiet: true,
             })
             .unwrap();
-        updates.poll(1.0);
+        updates.poll(2.0);
         assert!(!updates.failure_open);
-        assert!(matches!(updates.state, State::Idle | State::Checking));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_swap_leaves_the_installed_build_in_place() {
+        let staged = stage();
+        let current = staged.directory.join("installed");
+        std::fs::write(&current, b"old build").unwrap();
+        let missing = staged.directory.join("gone");
+        assert!(replace(&missing, &current).is_err());
+        assert_eq!(std::fs::read(&current).unwrap(), b"old build");
+        assert!(!current.with_extension("new").exists());
+        replace(&staged.file, &current).unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), b"new build");
+        std::fs::remove_dir_all(staged.directory).unwrap();
     }
 
     #[test]

@@ -157,7 +157,9 @@ impl Workbench {
     fn update_control(&mut self, ui: &mut Ui) {
         let height = match self.updates.state {
             updates::State::Idle => 14.0,
-            updates::State::Available(_) | updates::State::Failed(_) => 34.0,
+            updates::State::Available(_) | updates::State::Ready(_) | updates::State::Failed(_) => {
+                34.0
+            }
             _ => 28.0,
         };
         let rect = ui.allocate(vec2(200.0, height));
@@ -168,8 +170,8 @@ impl Workbench {
             Rect::from_min_size(pos2(rect.right() - w, ui.cursor().y), vec2(w, 0.0))
         };
         match &self.updates.state {
-            updates::State::Available(_) | updates::State::Failed(_) => {
-                let available = matches!(self.updates.state, updates::State::Available(_));
+            updates::State::Available(_) | updates::State::Ready(_) | updates::State::Failed(_) => {
+                let available = !matches!(self.updates.state, updates::State::Failed(_));
                 let button = if available {
                     accent_button(&label)
                 } else {
@@ -181,7 +183,9 @@ impl Workbench {
                 let br = Rect::from_min_size(r.min, vec2(w, 24.0));
                 col.advance_past(br);
                 if button.show_in(&mut col, br).clicked {
-                    if let updates::State::Available(update) = &self.updates.state {
+                    if let updates::State::Available(update) | updates::State::Ready(update) =
+                        &self.updates.state
+                    {
                         self.confirm_update = Some(update.clone());
                     } else {
                         // Shows the error with Try again and the download fallback.

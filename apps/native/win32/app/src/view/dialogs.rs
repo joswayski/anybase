@@ -256,6 +256,8 @@ impl Workbench {
         }
         if let Some(update) = self.confirm_update.clone() {
             let tabs_open = !self.tabs.is_empty();
+            // Downloaded already: the restart only swaps it in.
+            let prepared = self.updates.is_prepared();
             let out = modal(ui, "Update available", 460.0, |ui| {
                 // The version sits right under the title.
                 ui.label_wrapped(
@@ -307,7 +309,8 @@ impl Workbench {
                     );
                 }
                 ui.add_space(14.0);
-                confirm_buttons(ui, primary_button("Update"), "Not now", true)
+                let action = if prepared { "Restart" } else { "Update" };
+                confirm_buttons(ui, primary_button(action), "Not now", true)
             });
             let escape = self.dialog_escape;
             if let Some(install) = out

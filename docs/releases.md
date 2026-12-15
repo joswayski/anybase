@@ -114,17 +114,35 @@ on demand from the Anybase menu on macOS or the top bar's Help menu on
 Windows and Linux. The top bar normally shows a small, non-clickable **Version
 <version>** label; manual checks show non-clickable status text above it.
 When the manifest lists a higher build number, an **Update to v<version>**
-button appears above the installed version. Failed manual checks offer
-**Retry update**. The button opens the update review (below) with **Update**
-and **Not now**. Installing downloads the platform's artifact, verifies its minisign signature
-against the public key in `crates/dbm-update` (including that the signed
-`file:` name in the trusted comment matches the artifact's URL, so release
-assets must keep the name they were signed under) — and, in builds compiled with
-`ANYBASE_UPDATE_MLDSA_PUBLIC_KEY`, also verifies the `<url>.mldsa65.sig` FIPS 204
-ML-DSA-65 post-quantum signature over the artifact name and SHA-256 — saves the
-open tabs, swaps it in, and restarts.
-When the release has a patch from the installed build, it downloads that
-instead (see [Patch updates](#patch-updates)).
+button appears above the installed version, and Anybase prepares the update in
+the background while it keeps running: it downloads the platform's artifact
+into a private folder, verifies its minisign signature against the public key
+in `crates/dbm-update` (including that the signed `file:` name in the trusted
+comment matches the artifact's URL, so release assets must keep the name they
+were signed under) and, in builds compiled with
+`ANYBASE_UPDATE_MLDSA_PUBLIC_KEY`, the `<url>.mldsa65.sig` FIPS 204 ML-DSA-65
+post-quantum signature over the artifact name and SHA-256. On macOS it also
+unpacks the bundle and checks its code signature. When the release has a
+patch from the installed build, it downloads that instead (see [Patch
+updates](#patch-updates)). Once prepared, the button reads **Restart to
+update**. A newer release found later replaces the prepared one.
+
+The button opens the update review (below) with **Update** (or **Restart**
+once prepared) and **Not now**. Restarting saves the open tabs, swaps the
+prepared build in, and starts it, so the window is gone for about a second
+instead of through a download. Choosing Update before the download finished
+shows **Installing…** and restarts as soon as it is ready. A background
+download that fails stays quiet and the next check tries again; after the user
+chose to update, the failure opens the dialog below. Failed manual checks
+offer **Retry update**.
+
+**Quitting installs a prepared update.** When Anybase quits normally with an
+update prepared, it swaps the new build in without reopening, so the next
+launch is already the new version and opens What's new for it. That install is
+silent: if it fails, the old copy stays as it was and the next check offers the
+update again. On Windows and Linux it is skipped when another Anybase window
+already replaced the installed file since this one launched, so an older
+window can't put back an older build.
 
 If an install fails, Anybase opens a dialog with the error, **Try again**,
 and **Download from anyba.se**, the same fallback Captures uses: the user can
@@ -133,19 +151,25 @@ Clicking the **Retry update** button it leaves behind reopens it.
 **Download the latest version** sits beside **Check for updates…** in the
 same menu.
 
-- **macOS:** the new bundle must also pass `codesign --verify`, and is swapped
-  in after Anybase quits. The restart launches a fresh instance and activates
-  its main window; clicking the Dock icon also restores and activates the
-  window. The app must sit in a folder the user can write to, such as
-  `/Applications`.
+- **macOS:** the new bundle must also pass `codesign --verify` before it
+  counts as prepared, and a script swaps it in after Anybase exits, putting
+  the old bundle back if the move fails. The restart launches a fresh instance
+  and activates its main window; clicking the Dock icon also restores and
+  activates the window. The window frame is saved as it changes. The app must
+  sit in a folder the user can write to, such as `/Applications`; otherwise
+  nothing is prepared and Update explains why.
 - **Windows:** the running executable is renamed aside and removed on the next
-  launch. The restarted app restores its window and requests foreground focus
-  once, without taking focus again on later frames.
+  launch; if the copy fails, the old one is renamed back. A restart closes the
+  window the normal way first, so its position and size are saved, then starts
+  the new build. The restarted app restores its window and requests foreground
+  focus once, without taking focus again on later frames.
 - **Linux:** the running executable is replaced; a copy running from an
   AppImage replaces the AppImage at `$APPIMAGE` instead, through the
-  `linux-x86_64-appimage` manifest entry. The restarted app restores its window
-  and requests foreground focus once; Wayland compositors control focus and
-  may ignore that request.
+  `linux-x86_64-appimage` manifest entry. The new file is copied beside the old
+  one and renamed over it, so a failure leaves the old one. The restarted app
+  restores its window size and maximized state (GTK 4 can't place windows, so
+  the compositor picks the position) and requests foreground focus once;
+  Wayland compositors control focus and may ignore that request.
 
 `native-latest.json` lists the build number, version text, notes, each
 platform's URL and signature, and `releases`: recent releases' highlights
@@ -159,12 +183,14 @@ first, with a title an older release repeats kept once. If the offered
 release has no highlights listed, it shows the plain notes instead. With tabs
 open, it says they reopen after the update.
 
-**Open tabs survive the restart**, as Captures reopens open captures: just
-before the new build replaces it, the app writes its tabs to
+**Open tabs and connections survive the restart**, as Captures reopens open
+captures: just before the new build replaces it, the app writes its tabs and
+connected profiles to
 `update-session.json` beside its settings (`~/Library/Application
 Support/io.github.dbm` on macOS, `%APPDATA%\DBM\data` on Windows,
 `~/.local/share/dbm` on Linux; user-only permissions on Unix). The restarted app
-reads and deletes it, connects each profile that had tabs, and reopens them
+reads and deletes it, reconnects each profile that was connected or had tabs,
+and reopens the tabs
 in place: query text, titles, collapsed state, the active tab, and table tabs'
 page, page size, filters, and sort. Results are fetched again; a query tab
 showing the editable table viewer re-runs its `SELECT *`. Staged edits and

@@ -48,11 +48,12 @@ pub trait App {
     fn snapshot_path(&mut self) -> Option<PathBuf> {
         None
     }
-    /// Asked after each frame: quit now (snapshots done).
+    /// Asked after each frame: close the window now (snapshots done, or
+    /// restarting into an update), as a confirmed close request would.
     fn should_exit(&self) -> bool {
         false
     }
-    /// The window is closing; save state.
+    /// The window is closing and its placement is saved; save state.
     fn on_exit(&mut self) {}
 }
 
@@ -381,8 +382,7 @@ pub fn run(options: Options, make: impl FnOnce(Waker) -> Box<dyn App>) -> Result
                     s.frame();
                 }
                 if s.app.should_exit() {
-                    s.closing = true;
-                    let _ = DestroyWindow(s.hwnd);
+                    s.close();
                     return 0;
                 }
                 let wait = if s.minimized {
@@ -638,7 +638,7 @@ impl State {
     }
 
     fn close(&mut self) {
-        self.app.on_exit();
+        // Placement first: `on_exit` may start a new copy that reads it.
         if let Some(path) = &self.placement_file {
             unsafe {
                 let mut wp = WINDOWPLACEMENT {
@@ -665,6 +665,7 @@ impl State {
                 }
             }
         }
+        self.app.on_exit();
         self.closing = true;
         unsafe {
             let _ = DestroyWindow(self.hwnd);

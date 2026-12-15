@@ -1,9 +1,9 @@
 import Foundation
 
-/// Open tabs kept across an update's restart, as Captures keeps open
-/// captures. The app writes them just before the new build replaces it; the
-/// restarted app reopens each tab when its profile connects, then deletes
-/// the file. Query text, table paging, filters, sort, and staged row edits
+/// Open tabs and connections kept across an update's restart, as Captures
+/// keeps open captures. The app writes them just before the new build
+/// replaces it; the restarted app reconnects the profiles and reopens each
+/// tab when its profile connects, then deletes the file. Query text, table paging, filters, sort, and staged row edits
 /// come back; results are fetched again. Same JSON shape as
 /// `apps/native/desktop/src/session.rs`. The file stays on this machine.
 enum Session {

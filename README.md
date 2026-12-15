@@ -37,7 +37,7 @@ available for [early-access testing](#mobile-status).
 - Remembered database selections and per-connection **Open on startup** settings.
 - Your connections, history, and data stay on your machine: no telemetry,
   accounts, or sync.
-- Updates install in the app and show what changed.
+- Updates download in the background, install with a quick restart or when you quit, and show what changed.
 
 See [docs/features.md](docs/features.md) for the full feature list and what is
 planned.

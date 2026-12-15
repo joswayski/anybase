@@ -51,7 +51,10 @@ What the app does today, what is deliberately not built yet, and what it stores 
   `main`. The update review lists the highlights of every release being
   installed that apply to this app (a Windows-only change isn't listed on
   macOS), linking each version's release;
-  open tabs, unsaved queries, and staged edits reopen after the restart; and **What's new** (Anybase menu on macOS, Help menu on
+  updates download and verify in the background, so **Restart to update** only
+  swaps the new build in and reopens it in about a second, and quitting with
+  one ready installs it for the next launch; the window, connections, open
+  tabs, unsaved queries, and staged edits come back after the restart; and **What's new** (Anybase menu on macOS, Help menu on
   Windows and Linux) shows recent releases grouped by day; it opens once after an
   update with highlights you haven't seen.
 - Database list, schemas, tables/views, a sidebar filter for tables and keys,

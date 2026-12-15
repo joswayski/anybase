@@ -213,20 +213,24 @@ impl App {
     }
 
     fn on_wake(&self) {
-        let next_check = self.quiet_with(|state, now| {
-            if state.drain() {
-                crate::memory::trim_soon();
-            }
-            if state.demo {
-                return None;
-            }
-            let next = state.updates.poll(now);
-            if state.updates.ready_to_restart() {
-                state.restart_for_update();
-            }
-            next
-        });
-        if let Some(delay) = next_check.flatten() {
+        let (next_check, restart) = self
+            .quiet_with(|state, now| {
+                if state.drain() {
+                    crate::memory::trim_soon();
+                }
+                if state.demo {
+                    return (None, false);
+                }
+                let next = state.updates.poll(now);
+                (next, state.updates.ready_to_restart())
+            })
+            .unwrap_or((None, false));
+        if restart {
+            // The new build opens at the same size.
+            self.save_settings();
+            self.quiet(|state| state.restart_for_update());
+        }
+        if let Some(delay) = next_check {
             self.schedule(self.now() + delay.as_secs_f64());
         }
         self.queue_render();
@@ -391,6 +395,13 @@ impl App {
             app.update(|state| close = state.close_requested());
             if close {
                 app.save_settings();
+                // A prepared update installs now; the next launch is the new
+                // build.
+                app.quiet(|state| {
+                    if !state.demo {
+                        state.updates.install_on_quit();
+                    }
+                });
                 glib::Propagation::Proceed
             } else {
                 glib::Propagation::Stop
@@ -773,7 +784,7 @@ impl App {
         column.set_valign(gtk::Align::Center);
         let label = updates.label();
         match &updates.state {
-            Update::Available(update) => {
+            Update::Available(update) | Update::Ready(update) => {
                 let button = ui::button("accent-button", None, &label, "");
                 button.add_css_class("small");
                 let app = self.clone();

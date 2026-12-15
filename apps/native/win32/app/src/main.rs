@@ -34,11 +34,23 @@ fn main() {
         }
 
         fn should_exit(&self) -> bool {
-            self.snapshots.as_ref().is_some_and(snapshots::Walk::done)
+            self.view.app.relaunching || self.snapshots.as_ref().is_some_and(snapshots::Walk::done)
         }
 
         fn on_exit(&mut self) {
             self.view.store.flush();
+            let app = &mut self.view.app;
+            if app.demo {
+                return;
+            }
+            if app.relaunching {
+                // The window placement is saved. If the new build can't
+                // start, the old one is back in place and the saved tabs
+                // reopen at the next launch.
+                app.updates.relaunch();
+            } else {
+                app.updates.install_on_quit();
+            }
         }
     }
 

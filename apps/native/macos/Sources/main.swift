@@ -50,6 +50,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     /// each reopened when its profile connects.
     private var restoring: [[String: Any]] = []
     private var restoringActive: Int?
+    /// Profiles connected before an update's restart, reconnected once
+    /// profiles load.
+    private var reconnect: Set<String> = []
     /// Saved table settings for a query tab's table viewer, applied when its
     /// re-run `SELECT *` opens the viewer.
     private var restoringPages: [UUID: [String: Any]] = [:]
@@ -69,6 +72,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if !demo, let saved = Session.take() {
             restoring = saved["tabs"] as? [[String: Any]] ?? []
             restoringActive = optionalInt(saved["active"])
+            reconnect = Set(saved["connected"] as? [String] ?? [])
             // Indexes are positions in the saved list.
             for index in restoring.indices { restoring[index]["_index"] = index }
         }
@@ -101,14 +105,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             showUpdateFailed(message)
             return
         }
-        guard case .available(let update) = updater.state else {
+        let update: [String: Any]
+        switch updater.state {
+        case .available(let found), .ready(let found): update = found
+        default:
             updater.check()
             return
         }
         let alert = NSAlert()
         alert.messageText = "Update available"
         alert.accessoryView = ReleaseNotes.accessory(ReleaseNotes.review(update, tabsOpen: !tabs.isEmpty))
-        alert.addButton(withTitle: "Update")
+        // Downloaded already: the restart only swaps it in.
+        alert.addButton(withTitle: updater.isPrepared ? "Restart" : "Update")
         alert.addButton(withTitle: "Not now")
         alert.beginSheetModal(for: window) { [weak self] response in
             if response == .alertFirstButtonReturn { self?.updater.install(update) }
@@ -238,7 +246,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
-    func applicationWillTerminate(_ notification: Notification) { bridge.stop() }
+    func applicationWillTerminate(_ notification: Notification) {
+        bridge.stop()
+        // A prepared update installs now; the next launch is the new build.
+        if !demo { updater.installOnQuit() }
+    }
 
     // MARK: Requests
 
@@ -319,9 +331,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 if openOnStartup && !self.demo {
                     // Profiles with tabs to restore connect too.
                     let restoring = Set(self.restoring.map { string($0["profileId"]) })
-                    for profile in self.profiles where profile.openOnStartup || restoring.contains(profile.id) {
+                    for profile in self.profiles
+                    where profile.openOnStartup || restoring.contains(profile.id) || self.reconnect.contains(profile.id) {
                         self.connect(profile.id, activate: false)
                     }
+                    self.reconnect = []
                 }
             case .failure(let error):
                 self.showError(error.localizedDescription)
@@ -471,8 +485,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     // MARK: Update session
 
-    /// Open tabs, with tabs still waiting for their profile, for the
-    /// restarted app.
+    /// Open tabs, with tabs still waiting for their profile, and the
+    /// connected profiles, for the restarted app.
     private func saveSession() {
         guard !demo else { return }
         var saved: [[String: Any]] = tabs.map { tab in
@@ -492,7 +506,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
         let active = activeTab.flatMap { active in tabs.firstIndex { $0 === active } }
         saved += restoring.map { $0.filter { $0.key != "_index" } }
-        Session.save(["tabs": saved, "active": active.map { $0 as Any } ?? NSNull()])
+        let connected = Array(Set(workspaces.keys).union(reconnect))
+        Session.save(["tabs": saved, "active": active.map { $0 as Any } ?? NSNull(), "connected": connected])
     }
 
     /// Reopens the saved tabs of a profile that just connected.

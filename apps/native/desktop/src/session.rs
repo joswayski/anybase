@@ -1,8 +1,9 @@
-//! Open tabs kept across an update's restart, as Captures keeps open
-//! captures: the app writes them just before the new build replaces it, and
-//! the restarted app reopens them once, then deletes the file. Query text,
-//! table paging, filters, sort, and staged row edits come back; results are
-//! fetched again. The file stays on this machine, beside the app's settings.
+//! Open tabs and connections kept across an update's restart, as Captures
+//! keeps open captures: the app writes them just before the new build
+//! replaces it, and the restarted app reopens them once, then deletes the
+//! file. Connections reconnect; query text, table paging, filters, sort, and
+//! staged row edits come back; results are fetched again. The file stays on
+//! this machine, beside the app's settings.
 
 use std::path::Path;
 
@@ -21,6 +22,9 @@ pub struct Session {
     /// Index into `tabs` of the tab that was showing.
     #[serde(default)]
     pub active: Option<usize>,
+    /// Profiles that were connected, including ones with no open tab.
+    #[serde(default)]
+    pub connected: Vec<Uuid>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -280,6 +284,7 @@ mod tests {
                 }),
             }],
             active: Some(0),
+            connected: vec![Uuid::new_v4()],
         };
         save(&path, &session).unwrap();
         let restored = take(&path).expect("the saved session");

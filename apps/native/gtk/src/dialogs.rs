@@ -184,7 +184,15 @@ pub fn build(app: &App, state: &State) -> Option<gtk::Widget> {
     } else if let Some(confirm) = &state.confirm_query {
         (query_dialog(app, &confirm.sql), 480)
     } else if let Some(update) = &state.confirm_update {
-        (update_dialog(app, update, !state.tabs.is_empty()), 460)
+        (
+            update_dialog(
+                app,
+                update,
+                !state.tabs.is_empty(),
+                state.updates.is_prepared(),
+            ),
+            460,
+        )
     } else if let Some(error) = update_failure(state) {
         (update_failed_dialog(app, error), 440)
     } else if !matches!(state.updates.whats_new, WhatsNew::Closed) {
@@ -481,7 +489,13 @@ pub fn open_download_page(app: &App) {
 const RESTORE_NOTE: &str =
     "Your open tabs will reopen after the update. Unsaved queries and staged edits are kept.";
 
-fn update_dialog(app: &App, update: &dbm_update::Available, tabs_open: bool) -> gtk::Box {
+/// `prepared`: downloaded already, so the restart only swaps it in.
+fn update_dialog(
+    app: &App,
+    update: &dbm_update::Available,
+    tabs_open: bool,
+    prepared: bool,
+) -> gtk::Box {
     let content = ui::vbox(2);
     let heading = title("Update available");
     heading.set_margin_bottom(0);
@@ -512,7 +526,8 @@ fn update_dialog(app: &App, update: &dbm_update::Available, tabs_open: bool) -> 
     let later = ui::button("secondary-button", None, "Not now", "");
     let handle = app.clone();
     later.connect_clicked(move |_| handle.update(|state| state.confirm_update = None));
-    let install = ui::button("primary", None, "Update", "");
+    let action = if prepared { "Restart" } else { "Update" };
+    let install = ui::button("primary", None, action, "");
     let handle = app.clone();
     let update = update.clone();
     install.connect_clicked(move |_| {
