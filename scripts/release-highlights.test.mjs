@@ -300,8 +300,8 @@ test("OpenRouter writes the highlights when Gemini fails or answers invalidly", 
         assert.equal(url, "https://openrouter.ai/api/v1/chat/completions");
         assert.equal(options.headers.Authorization, "Bearer router-key");
         assert.equal(body.messages[1].content, requests[0].contents[0].parts[0].text);
-        if (body.model === "particle-ai/particle-1:free") return new Response("gone", { status: 404 });
-        assert.equal(body.model, "nvidia/nemotron-3.5-super-vl:free");
+        if (body.model === "nvidia/nemotron-3.5-super-vl:free") return new Response("gone", { status: 404 });
+        assert.equal(body.model, "baidu/ernie-5.5-flash-preview:free");
         const content = JSON.stringify({ highlights: [highlight(after)] });
         return Response.json({ choices: [{ finish_reason: "stop", message: { content } }] });
       },
@@ -312,7 +312,7 @@ test("OpenRouter writes the highlights when Gemini fails or answers invalidly", 
     ]);
     assert.deepEqual(
       requests.slice(1).map(({ model }) => model),
-      ["particle-ai/particle-1:free", "nvidia/nemotron-3.5-super-vl:free"],
+      ["nvidia/nemotron-3.5-super-vl:free", "baidu/ernie-5.5-flash-preview:free"],
     );
   }
 });

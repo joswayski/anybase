@@ -340,8 +340,7 @@ override `gemini-4-hydrogen` and `medium`.
 The optional repository secret `OPENROUTER_API_KEY`
 (`gh secret set OPENROUTER_API_KEY --repo joswayski/dbm`) adds a fallback: when
 Claude and Gemini fail, such as when its credits run out, or its answer fails validation,
-the same prompt goes to free OpenRouter models (`particle-ai/particle-1:free`,
-`nvidia/nemotron-3.5-super-vl:free`, `baidu/ernie-5.5-flash-preview:free`,
+the same prompt goes to free OpenRouter models (`nvidia/nemotron-3.5-super-vl:free`, `baidu/ernie-5.5-flash-preview:free`,
 `openrouter/free`) in order with the same schema and checks. The variable
 `DBM_RELEASE_NOTES_FALLBACK_MODEL` overrides that list with one or a
 comma-separated list of OpenRouter model IDs whose providers support structured
