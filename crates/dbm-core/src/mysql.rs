@@ -4,11 +4,12 @@ use std::time::{Duration, Instant};
 use crate::error::{AppError, AppResult};
 use crate::export::RowSink;
 use crate::models::{
-    COUNTED_ROWS_LIMIT, CompletionCatalog, CompletionColumn, CompletionTable, ConnectionProfile,
-    DatabaseEngine, DatabaseRef, EditableQueryResult, FilterCondition, FilterOperator,
-    MutationBatch, MutationResult, OrderSpec, QueryColumn, QueryResponse, RowMutation, SchemaNode,
-    TableColumn, TableMetadata, TablePage, TablePageRequest, TlsMode, build_editable_query_result,
-    escape_like, is_editable_query_sql, is_mutating_sql, json_integer, json_unsigned, page_total,
+    COUNTED_ROWS_LIMIT, CompletionCatalog, CompletionColumn, CompletionForeignKey, CompletionTable,
+    ConnectionProfile, DatabaseEngine, DatabaseRef, EditableQueryResult, FilterCondition,
+    FilterOperator, MutationBatch, MutationResult, OrderSpec, QueryColumn, QueryResponse,
+    RowMutation, SchemaNode, TableColumn, TableMetadata, TablePage, TablePageRequest, TlsMode,
+    build_editable_query_result, escape_like, is_editable_query_sql, is_mutating_sql, json_integer,
+    json_unsigned, page_total,
 };
 use mysql_async::consts::ColumnType;
 use mysql_async::prelude::Queryable;
@@ -158,6 +159,7 @@ impl MysqlSession {
 
     pub async fn completion_catalog(&self) -> AppResult<CompletionCatalog> {
         const MAX_COMPLETION_COLUMNS: u64 = 50_000;
+        const MAX_COMPLETION_FKS: u64 = 10_000;
         let mut conn = self.conn().await?;
         let database = if self.profile.default_database.is_empty() {
             current_database(&mut conn, &self.profile.default_database).await?
@@ -183,6 +185,19 @@ impl MysqlSession {
                 (&database, MAX_COMPLETION_COLUMNS),
             )
             .await?;
+        let fk_rows: Vec<Row> = conn
+            .exec(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME,
+                        REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+                 FROM information_schema.KEY_COLUMN_USAGE
+                 WHERE TABLE_SCHEMA = ?
+                   AND REFERENCED_TABLE_NAME IS NOT NULL
+                 ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION
+                 LIMIT ?",
+                (&database, MAX_COMPLETION_FKS),
+            )
+            .await
+            .unwrap_or_default();
 
         let mut tables = Vec::with_capacity(table_rows.len());
         let mut table_index = HashMap::with_capacity(table_rows.len());
@@ -217,10 +232,51 @@ impl MysqlSession {
                     .push(CompletionColumn { name, data_type });
             }
         }
+        let mut foreign_keys: Vec<CompletionForeignKey> = Vec::new();
+        let mut fk_index: HashMap<(String, String, String), usize> = HashMap::new();
+        for row in fk_rows {
+            let (
+                Some(from_schema),
+                Some(from_table),
+                Some(constraint),
+                Some(from_col),
+                Some(to_schema),
+                Some(to_table),
+                Some(to_col),
+            ) = (
+                string_cell(&row, 0),
+                string_cell(&row, 1),
+                string_cell(&row, 2),
+                string_cell(&row, 3),
+                string_cell(&row, 4),
+                string_cell(&row, 5),
+                string_cell(&row, 6),
+            )
+            else {
+                continue;
+            };
+            let key = (from_schema.clone(), from_table.clone(), constraint);
+            if let Some(&idx) = fk_index.get(&key) {
+                foreign_keys[idx].from_columns.push(from_col);
+                foreign_keys[idx].to_columns.push(to_col);
+            } else {
+                let idx = foreign_keys.len();
+                fk_index.insert(key, idx);
+                foreign_keys.push(CompletionForeignKey {
+                    from_schema,
+                    from_table,
+                    from_columns: vec![from_col],
+                    to_schema,
+                    to_table,
+                    to_columns: vec![to_col],
+                });
+            }
+        }
         Ok(CompletionCatalog {
             schemas: vec![database.clone()],
             default_schemas: vec![database],
             tables,
+            foreign_keys,
         })
     }
 

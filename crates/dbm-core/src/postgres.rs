@@ -5,11 +5,12 @@ use std::time::{Duration, Instant};
 use crate::error::{AppError, AppResult};
 use crate::export::RowSink;
 use crate::models::{
-    COUNTED_ROWS_LIMIT, CompletionCatalog, CompletionColumn, CompletionTable, ConnectionProfile,
-    DatabaseEngine, DatabaseRef, EditableQueryResult, FilterCondition, FilterOperator,
-    MutationBatch, MutationResult, OrderSpec, QueryColumn, QueryResponse, RowMutation, SchemaNode,
-    TableColumn, TableMetadata, TablePage, TablePageRequest, TlsMode, build_editable_query_result,
-    escape_like, is_editable_query_sql, is_mutating_sql, json_integer, page_total,
+    COUNTED_ROWS_LIMIT, CompletionCatalog, CompletionColumn, CompletionForeignKey, CompletionTable,
+    ConnectionProfile, DatabaseEngine, DatabaseRef, EditableQueryResult, FilterCondition,
+    FilterOperator, MutationBatch, MutationResult, OrderSpec, QueryColumn, QueryResponse,
+    RowMutation, SchemaNode, TableColumn, TableMetadata, TablePage, TablePageRequest, TlsMode,
+    build_editable_query_result, escape_like, is_editable_query_sql, is_mutating_sql, json_integer,
+    page_total,
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures_util::TryStreamExt;
@@ -156,28 +157,30 @@ impl PgSession {
 
     pub async fn completion_catalog(&self) -> AppResult<CompletionCatalog> {
         const MAX_COMPLETION_COLUMNS: i64 = 50_000;
-        let (search_path_rows, schema_rows, rel_rows, col_rows) = futures_util::future::try_join4(
-            self.client.query("SELECT current_schemas(false)", &[]),
-            self.client.query(
-                "SELECT nspname
+        const MAX_COMPLETION_FKS: i64 = 10_000;
+        let (search_path_rows, schema_rows, rel_rows, col_rows, fk_rows) =
+            futures_util::future::try_join5(
+                self.client.query("SELECT current_schemas(false)", &[]),
+                self.client.query(
+                    "SELECT nspname
                      FROM pg_namespace
                      WHERE nspname NOT LIKE 'pg\\_%'
                        AND nspname <> 'information_schema'
                      ORDER BY nspname",
-                &[],
-            ),
-            self.client.query(
-                "SELECT n.nspname, c.relname, c.relkind::text
+                    &[],
+                ),
+                self.client.query(
+                    "SELECT n.nspname, c.relname, c.relkind::text
                      FROM pg_class c
                      JOIN pg_namespace n ON n.oid = c.relnamespace
                      WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
                        AND n.nspname NOT LIKE 'pg\\_%'
                        AND n.nspname <> 'information_schema'
                      ORDER BY n.nspname, c.relname",
-                &[],
-            ),
-            self.client.query(
-                "SELECT n.nspname,
+                    &[],
+                ),
+                self.client.query(
+                    "SELECT n.nspname,
                             c.relname,
                             a.attname::text,
                             CASE
@@ -195,10 +198,35 @@ impl PgSession {
                        AND NOT a.attisdropped
                      ORDER BY n.nspname, c.relname, a.attnum
                      LIMIT $1",
-                &[&MAX_COMPLETION_COLUMNS],
-            ),
-        )
-        .await?;
+                    &[&MAX_COMPLETION_COLUMNS],
+                ),
+                self.client.query(
+                    "SELECT fn.nspname,
+                            fc.relname,
+                            array_agg(fa.attname::text ORDER BY u.ord),
+                            tn.nspname,
+                            tc.relname,
+                            array_agg(ta.attname::text ORDER BY u.ord)
+                     FROM pg_constraint con
+                     JOIN pg_class fc ON fc.oid = con.conrelid
+                     JOIN pg_namespace fn ON fn.oid = fc.relnamespace
+                     JOIN pg_class tc ON tc.oid = con.confrelid
+                     JOIN pg_namespace tn ON tn.oid = tc.relnamespace
+                     CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS u(fatt, tatt, ord)
+                     JOIN pg_attribute fa ON fa.attrelid = con.conrelid AND fa.attnum = u.fatt
+                     JOIN pg_attribute ta ON ta.attrelid = con.confrelid AND ta.attnum = u.tatt
+                     WHERE con.contype = 'f'
+                       AND fn.nspname NOT LIKE 'pg\\_%'
+                       AND fn.nspname <> 'information_schema'
+                       AND tn.nspname NOT LIKE 'pg\\_%'
+                       AND tn.nspname <> 'information_schema'
+                     GROUP BY con.oid, fn.nspname, fc.relname, tn.nspname, tc.relname
+                     ORDER BY fn.nspname, fc.relname, tn.nspname, tc.relname
+                     LIMIT $1",
+                    &[&MAX_COMPLETION_FKS],
+                ),
+            )
+            .await?;
 
         let mut default_schemas: Vec<String> = search_path_rows
             .first()
@@ -248,10 +276,31 @@ impl PgSession {
             }
         }
 
+        let mut foreign_keys = Vec::with_capacity(fk_rows.len());
+        for row in fk_rows {
+            let from_schema: String = row.try_get(0)?;
+            let from_table: String = row.try_get(1)?;
+            let from_columns: Vec<String> = row.try_get(2)?;
+            let to_schema: String = row.try_get(3)?;
+            let to_table: String = row.try_get(4)?;
+            let to_columns: Vec<String> = row.try_get(5)?;
+            if !from_columns.is_empty() && from_columns.len() == to_columns.len() {
+                foreign_keys.push(CompletionForeignKey {
+                    from_schema,
+                    from_table,
+                    from_columns,
+                    to_schema,
+                    to_table,
+                    to_columns,
+                });
+            }
+        }
+
         Ok(CompletionCatalog {
             schemas,
             default_schemas,
             tables,
+            foreign_keys,
         })
     }
 

@@ -110,6 +110,18 @@ private final class CompletionListView: NSView {
         }
     }
 
+    static func preferredWidth(for items: [Helpers.CompletionItem]) -> CGFloat {
+        var widest: CGFloat = 280
+        for item in items.prefix(24) {
+            let labelWidth = ceil((item.label as NSString).size(withAttributes: Self.labelAttributes).width)
+            let detailWidth: CGFloat = item.detail.isEmpty
+                ? 0
+                : ceil((item.detail as NSString).size(withAttributes: Self.detailAttributes).width) + 16
+            widest = max(widest, labelWidth + detailWidth + 28)
+        }
+        return min(widest, 540)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard !items.isEmpty else { return }
         let first = max(0, Int(floor(dirtyRect.minY / Self.rowHeight)))
@@ -210,10 +222,11 @@ private final class CompletionPopup {
 
     func show(items: [Helpers.CompletionItem], caretScreenRect: NSRect, parent: NSWindow) {
         let visibleRows = min(items.count, CompletionListView.maxVisibleRows)
-        let popupWidth: CGFloat = 320
-        let popupHeight = CGFloat(visibleRows) * CompletionListView.rowHeight + 8
         let screenFrame = (parent.screen ?? NSScreen.main)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let maxWidth = max(220, min(540, screenFrame.width - 16))
+        let popupWidth = min(CompletionListView.preferredWidth(for: items), maxWidth)
+        let popupHeight = CGFloat(visibleRows) * CompletionListView.rowHeight + 8
         let pad: CGFloat = 6
         let x = min(
             max(caretScreenRect.minX, screenFrame.minX + pad),

@@ -576,11 +576,24 @@ pub struct CompletionTable {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CompletionForeignKey {
+    pub from_schema: String,
+    pub from_table: String,
+    pub from_columns: Vec<String>,
+    pub to_schema: String,
+    pub to_table: String,
+    pub to_columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CompletionCatalog {
     pub schemas: Vec<String>,
     /// Unqualified resolution order (PostgreSQL `search_path`, active MySQL database).
     pub default_schemas: Vec<String>,
     pub tables: Vec<CompletionTable>,
+    #[serde(default)]
+    pub foreign_keys: Vec<CompletionForeignKey>,
 }
 
 impl CompletionCatalog {
@@ -632,6 +645,7 @@ impl CompletionCatalog {
             schemas,
             default_schemas,
             tables,
+            foreign_keys: Vec::new(),
         }
     }
 

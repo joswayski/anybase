@@ -499,6 +499,36 @@ fn typing_alias_dot_opens_table_columns_and_tab_inserts_column() {
 }
 
 #[test]
+fn typing_join_space_suggests_fk_tables_and_on_clauses() {
+    let mut h = Harness::connected();
+    h.settle();
+    h.key(Modifiers::COMMAND, Key::A);
+    h.text("SELECT * FROM users u JOIN ");
+    let open = h
+        .view
+        .app
+        .completion
+        .as_ref()
+        .expect("JOIN space should open FK join suggestions");
+    assert!(
+        open.items
+            .iter()
+            .any(|item| item.label == "orders ON orders.user_id = u.id"
+                && item.detail == "fk · users"),
+        "items={:?}",
+        open.items
+    );
+    // Filter down to orders and accept with Tab.
+    h.text("ord");
+    h.key(Modifiers::NONE, Key::Tab);
+    assert_eq!(
+        h.sql(),
+        "SELECT * FROM users u JOIN orders ON orders.user_id = u.id"
+    );
+    assert!(h.view.app.completion.is_none());
+}
+
+#[test]
 fn closing_table_tab_frees_inspector_scroll_state() {
     let mut h = Harness::connected();
     let tab = h.open_users();

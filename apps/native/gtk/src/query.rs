@@ -317,8 +317,8 @@ impl QueryView {
         completion_scroller.set_vscrollbar_policy(gtk::PolicyType::Automatic);
         completion_scroller.set_propagate_natural_height(true);
         completion_scroller.set_propagate_natural_width(true);
-        completion_scroller.set_min_content_width(240);
-        completion_scroller.set_max_content_width(420);
+        completion_scroller.set_min_content_width(260);
+        completion_scroller.set_max_content_width(540);
         completion_scroller.set_max_content_height(224);
         completion_scroller.set_child(Some(&completion_list));
         let completion = gtk::Popover::new();

@@ -10,10 +10,10 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    CompletionCatalog, CompletionColumn, ConnectionProfile, DatabaseEngine, DatabaseRef,
-    FilterCondition, FilterOperator, MutationResult, OrderSpec, ProfileSummary, QueryColumn,
-    QueryHistoryEntry, QueryRequest, QueryResponse, SaveProfileInput, SchemaNode, TableColumn,
-    TableMetadata, TablePage, TablePageRequest, TlsMode, WorkspaceInfo,
+    CompletionCatalog, CompletionColumn, CompletionForeignKey, ConnectionProfile, DatabaseEngine,
+    DatabaseRef, FilterCondition, FilterOperator, MutationResult, OrderSpec, ProfileSummary,
+    QueryColumn, QueryHistoryEntry, QueryRequest, QueryResponse, SaveProfileInput, SchemaNode,
+    TableColumn, TableMetadata, TablePage, TablePageRequest, TlsMode, WorkspaceInfo,
     build_editable_query_result, is_editable_query_sql,
 };
 use crate::sql_text::{display_value, resolve_full_table_select};
@@ -239,7 +239,8 @@ impl DemoStore {
 
     pub fn completion_catalog(&self, id: Uuid) -> CompletionCatalog {
         let mut catalog = CompletionCatalog::from_schema_tree(&self.schema_tree(id));
-        if self.engine(id) != DatabaseEngine::Redis {
+        let engine = self.engine(id);
+        if engine != DatabaseEngine::Redis {
             for table in &mut catalog.tables {
                 let (columns, _, _) = fixture_table(&table.schema, &table.name);
                 table.columns = columns
@@ -249,6 +250,37 @@ impl DemoStore {
                         data_type: column.data_type,
                     })
                     .collect();
+            }
+            let fk =
+                |schema: &str, from_table: &str, from_col: &str, to_table: &str, to_col: &str| {
+                    CompletionForeignKey {
+                        from_schema: schema.into(),
+                        from_table: from_table.into(),
+                        from_columns: vec![from_col.into()],
+                        to_schema: schema.into(),
+                        to_table: to_table.into(),
+                        to_columns: vec![to_col.into()],
+                    }
+                };
+            match engine {
+                DatabaseEngine::Postgres => {
+                    catalog.foreign_keys = vec![
+                        fk("public", "orders", "user_id", "users", "id"),
+                        fk("public", "invoices", "user_id", "users", "id"),
+                        fk("public", "sessions", "user_id", "users", "id"),
+                        fk("public", "accounts", "owner_id", "users", "id"),
+                        fk("public", "api_keys", "account_id", "accounts", "id"),
+                    ];
+                }
+                DatabaseEngine::Mysql => {
+                    let schema = catalog
+                        .default_schemas
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "warehouse".into());
+                    catalog.foreign_keys = vec![fk(&schema, "orders", "user_id", "users", "id")];
+                }
+                DatabaseEngine::Redis => {}
             }
         }
         catalog

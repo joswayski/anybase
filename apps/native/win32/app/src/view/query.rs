@@ -686,7 +686,22 @@ impl Workbench {
             let screen = ui.ctx.screen_rect();
             let detail_font = theme::ui(11.0);
             let visible_rows = open.items.len().min(max_visible_rows);
-            let popup_w = 320.0_f32.min((screen.width() - 16.0).max(200.0));
+            let content_w = open
+                .items
+                .iter()
+                .take(24)
+                .map(|item| {
+                    let lw = ui.ctx.fonts.width(&item.label, font);
+                    let dw = if item.detail.is_empty() {
+                        0.0
+                    } else {
+                        ui.ctx.fonts.width(&item.detail, detail_font) + 16.0
+                    };
+                    lw + dw + 28.0
+                })
+                .fold(280.0_f32, f32::max);
+            let max_w = (screen.width() - 16.0).clamp(220.0, 540.0);
+            let popup_w = content_w.clamp(280.0_f32.min(max_w), max_w);
             let size = vec2(popup_w, visible_rows as f32 * item_h + 8.0);
             let pad = 6.0;
             let px = (o.x + x).clamp(

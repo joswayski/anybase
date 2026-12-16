@@ -436,6 +436,8 @@ struct TableBinding {
     /// Inline columns for a derived table / subquery alias (`FROM (SELECT ...) sub`).
     inline_columns: Option<Vec<CompletionColumn>>,
     depth: usize,
+    /// Byte offset where this table reference starts in the SQL text.
+    token_from: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -844,6 +846,7 @@ fn parse_bindings(
             }
             // Derived table: `FROM (SELECT ...) [AS] alias`
             if tokens[i].kind == TokKind::LParen {
+                let binding_from = tokens[i].from;
                 let open_depth = depths[i];
                 let body_start = i + 1;
                 i += 1;
@@ -871,12 +874,14 @@ fn parse_bindings(
                         alias: Some(alias_name),
                         inline_columns: Some(cols),
                         depth: clause_depth,
+                        token_from: binding_from,
                     });
                 }
             } else if let Some(first) = tokens[i].ident_name() {
                 if tokens[i].lower_word().is_some_and(is_alias_stopper) {
                     break;
                 }
+                let binding_from = tokens[i].from;
                 let (schema, table) = if tokens.get(i + 1).is_some_and(|t| t.kind == TokKind::Dot)
                     && let Some(second) = tokens.get(i + 2).and_then(SqlToken::ident_name)
                 {
@@ -913,6 +918,7 @@ fn parse_bindings(
                     alias,
                     inline_columns: None,
                     depth: clause_depth,
+                    token_from: binding_from,
                 });
             } else {
                 break;
@@ -992,6 +998,10 @@ fn complete_sql(
     }
 
     // Unqualified completion: determine clause context.
+    let trailing_inline_space = before_tokens.last().is_some_and(|last| {
+        let gap = &text[last.to..replace_from];
+        !gap.is_empty() && matches!(gap.as_bytes().last(), Some(b' ' | b'\t'))
+    });
     let context = detect_clause_context(before_tokens, &scope);
     complete_unqualified(
         engine,
@@ -999,6 +1009,7 @@ fn complete_sql(
         prefix,
         replace_from,
         cursor,
+        trailing_inline_space,
         &scope,
         catalog,
         explicit,
@@ -1158,6 +1169,12 @@ enum ClauseContext {
         schema: Option<String>,
         table: String,
     },
+    /// Immediately after `JOIN` (suggests FK/inferred join clauses + tables).
+    JoinTable,
+    /// Immediately after `JOIN <table> [alias] ON` (suggests FK/inferred join conditions).
+    JoinOn {
+        on_from: usize,
+    },
     Table,
     Alias,
     Column,
@@ -1179,10 +1196,24 @@ fn detect_clause_context(before: &[SqlToken], scope: &StatementScope) -> ClauseC
         return ClauseContext::Alias;
     }
 
+    // Immediately after `JOIN` (or `JOIN ONLY` / `JOIN LATERAL`) -> JoinTable position.
+    if last.is_word("join")
+        || (matches!(last.lower_word(), Some("only" | "lateral"))
+            && before.len() >= 2
+            && before[before.len() - 2].is_word("join"))
+    {
+        return ClauseContext::JoinTable;
+    }
+
+    // Immediately after `ON` following a `JOIN <table> [alias]` -> JoinOn position.
+    if last.is_word("on") && is_join_on_clause(before) {
+        return ClauseContext::JoinOn { on_from: last.from };
+    }
+
     // Immediately after a table-introducing keyword -> Table position.
     if matches!(
         last.lower_word(),
-        Some("from" | "join" | "into" | "update" | "truncate" | "table" | "only" | "lateral")
+        Some("from" | "into" | "update" | "truncate" | "table" | "only" | "lateral")
     ) {
         return ClauseContext::Table;
     }
@@ -1262,6 +1293,41 @@ fn detect_clause_context(before: &[SqlToken], scope: &StatementScope) -> ClauseC
     }
 }
 
+fn is_join_on_clause(before: &[SqlToken]) -> bool {
+    let mut paren = 0i32;
+    let mut saw_table = false;
+    for tok in before[..before.len().saturating_sub(1)].iter().rev() {
+        match tok.kind {
+            TokKind::RParen => {
+                paren += 1;
+                saw_table = true;
+                continue;
+            }
+            TokKind::LParen => {
+                if paren == 0 {
+                    return false;
+                }
+                paren -= 1;
+                continue;
+            }
+            _ if paren > 0 => continue,
+            _ => {}
+        }
+        if let Some(kw) = tok.lower_word() {
+            match kw {
+                "join" => return saw_table,
+                "select" | "from" | "where" | "on" | "group" | "order" | "having" | "limit"
+                | "set" | "values" | "conflict" | "delete" | "update" => return false,
+                _ => {}
+            }
+        }
+        if tok.ident_name().is_some() {
+            saw_table = true;
+        }
+    }
+    false
+}
+
 fn detect_insert_column_list(before: &[SqlToken]) -> Option<(Option<String>, String)> {
     // Look for an unclosed `(` preceded by `INSERT INTO [schema.]table`.
     let mut paren = 0i32;
@@ -1311,6 +1377,7 @@ fn complete_unqualified(
     prefix: &str,
     replace_from: usize,
     cursor: usize,
+    trailing_inline_space: bool,
     scope: &StatementScope,
     catalog: Option<&CompletionCatalog>,
     explicit: bool,
@@ -1348,114 +1415,52 @@ fn complete_unqualified(
                 items,
             })
         }
-        ClauseContext::Table => {
-            if !explicit && prefix.is_empty() {
+        ClauseContext::JoinTable => {
+            if !explicit && prefix.is_empty() && !trailing_inline_space {
                 return None;
             }
-            let mut items = Vec::new();
-            let mut seen = HashSet::new();
-            // 1. CTEs
-            for cte in &scope.ctes {
-                if match_rank(&cte.name, &lower_prefix).is_some()
-                    && seen.insert(cte.name.to_ascii_lowercase())
-                {
-                    items.push((
-                        0u8,
-                        match_rank(&cte.name, &lower_prefix).unwrap_or(2),
-                        CompletionItem {
-                            label: cte.name.clone(),
-                            insert_text: format_identifier(engine, &cte.name),
-                            kind: CompletionKind::Table,
-                            detail: "cte".into(),
-                        },
-                    ));
-                }
-            }
-            // 2. Tables and views from catalog (default schemas first).
-            if let Some(catalog) = catalog {
-                for tbl in &catalog.tables {
-                    let is_default = catalog
-                        .default_schemas
-                        .iter()
-                        .any(|s| s.eq_ignore_ascii_case(&tbl.schema));
-                    let rank = match_rank(&tbl.name, &lower_prefix);
-                    if let Some(rank) = rank {
-                        let (label, insert_text, group) = if is_default {
-                            (tbl.name.clone(), format_identifier(engine, &tbl.name), 1u8)
-                        } else {
-                            (
-                                format!("{}.{}", tbl.schema, tbl.name),
-                                format!(
-                                    "{}.{}",
-                                    format_identifier(engine, &tbl.schema),
-                                    format_identifier(engine, &tbl.name)
-                                ),
-                                2u8,
-                            )
-                        };
-                        if seen.insert(label.to_ascii_lowercase()) {
-                            items.push((
-                                group,
-                                rank,
-                                CompletionItem {
-                                    label,
-                                    insert_text,
-                                    kind: if tbl.kind == "view" {
-                                        CompletionKind::View
-                                    } else {
-                                        CompletionKind::Table
-                                    },
-                                    detail: tbl.kind.clone(),
-                                },
-                            ));
-                        }
-                    }
-                }
-                // 3. Schemas
-                for schema in &catalog.schemas {
-                    if let Some(rank) = match_rank(schema, &lower_prefix)
-                        && seen.insert(format!("schema:{}", schema.to_ascii_lowercase()))
-                    {
-                        items.push((
-                            3u8,
-                            rank,
-                            CompletionItem {
-                                label: schema.clone(),
-                                insert_text: format_identifier(engine, schema),
-                                kind: CompletionKind::Schema,
-                                detail: "schema".into(),
-                            },
-                        ));
-                    }
-                }
-            }
-            // 4. Keywords if prefix >= 2 or explicit
-            if explicit || prefix.len() >= 2 {
-                for kw_item in matching_keywords(prefix, &lower_prefix, SQL_KEYWORDS, explicit) {
-                    if seen.insert(format!("kw:{}", kw_item.label.to_ascii_lowercase())) {
-                        items.push((4u8, 0, kw_item));
-                    }
-                }
-            }
-            items.sort_by(|a, b| {
-                a.1.cmp(&b.1)
-                    .then_with(|| a.0.cmp(&b.0))
-                    .then_with(|| a.2.label.len().cmp(&b.2.label.len()))
-                    .then_with(|| a.2.label.cmp(&b.2.label))
-            });
-            let result: Vec<CompletionItem> = items
-                .into_iter()
-                .take(MAX_GENERAL_ITEMS)
-                .map(|(_, _, item)| item)
-                .collect();
-            if !explicit && is_exact_single_match(&result, prefix) {
-                return None;
-            }
-            (!result.is_empty()).then_some(CompletionResult {
+            complete_join_table(
+                engine,
+                prefix,
+                &lower_prefix,
                 replace_from,
-                replace_to: cursor,
-                items: result,
-            })
+                cursor,
+                scope,
+                catalog,
+                explicit,
+            )
+        }
+        ClauseContext::JoinOn { on_from } => {
+            if !explicit && prefix.is_empty() && !trailing_inline_space {
+                return None;
+            }
+            complete_join_on(
+                engine,
+                on_from,
+                prefix,
+                &lower_prefix,
+                replace_from,
+                cursor,
+                scope,
+                catalog,
+                explicit,
+            )
+        }
+        ClauseContext::Table => {
+            if !explicit && prefix.is_empty() && !trailing_inline_space {
+                return None;
+            }
+            complete_table_list(
+                engine,
+                prefix,
+                &lower_prefix,
+                replace_from,
+                cursor,
+                scope,
+                catalog,
+                explicit,
+                Vec::new(),
+            )
         }
         ClauseContext::Column => {
             if !explicit && prefix.len() < 2 {
@@ -1633,6 +1638,595 @@ fn complete_unqualified(
             })
         }
     }
+}
+
+// ---- JOIN / ON / FROM table completion helpers -----------------------------
+
+#[derive(Clone, Debug)]
+struct JoinCondition {
+    /// Formatted `left_qual.col = right_qual.col [AND ...]` expression.
+    clause: String,
+    /// `0` = declared FK, `1` = exact `_id` match, `2` = suffix `_id` match.
+    tier: u8,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_join_table(
+    engine: DatabaseEngine,
+    prefix: &str,
+    lower_prefix: &str,
+    replace_from: usize,
+    cursor: usize,
+    scope: &StatementScope,
+    catalog: Option<&CompletionCatalog>,
+    explicit: bool,
+) -> Option<CompletionResult> {
+    let mut prior_items: Vec<(u8, u8, CompletionItem)> = Vec::new();
+    let mut seen_clauses = HashSet::new();
+
+    if let Some(catalog) = catalog {
+        let existing: Vec<&TableBinding> = visible_bindings(&scope.bindings, scope.cursor_depth)
+            .into_iter()
+            .filter(|b| b.token_from < replace_from)
+            .collect();
+
+        if !existing.is_empty() {
+            let already_joined_names: HashSet<String> = existing
+                .iter()
+                .map(|b| b.table.to_ascii_lowercase())
+                .collect();
+
+            for tbl in &catalog.tables {
+                if tbl.kind == "key" {
+                    continue;
+                }
+                let is_default = catalog
+                    .default_schemas
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&tbl.schema));
+                let table_match = match_rank(&tbl.name, lower_prefix).or_else(|| {
+                    (!is_default)
+                        .then(|| match_rank(&format!("{}.{}", tbl.schema, tbl.name), lower_prefix))
+                        .flatten()
+                });
+                let Some(rank) = table_match else {
+                    continue;
+                };
+                let table_expr = if is_default {
+                    format_identifier(engine, &tbl.name)
+                } else {
+                    format!(
+                        "{}.{}",
+                        format_identifier(engine, &tbl.schema),
+                        format_identifier(engine, &tbl.name)
+                    )
+                };
+                let table_qual = format_identifier(engine, &tbl.name);
+                let already_joined = already_joined_names.contains(&tbl.name.to_ascii_lowercase());
+
+                for binding in &existing {
+                    let Some(other_tbl) =
+                        find_catalog_table(catalog, binding.schema.as_deref(), &binding.table)
+                    else {
+                        continue;
+                    };
+                    // Skip trivial self-join suggestions unless user explicitly typed the table's prefix.
+                    if already_joined
+                        && tbl.schema.eq_ignore_ascii_case(&other_tbl.schema)
+                        && tbl.name.eq_ignore_ascii_case(&other_tbl.name)
+                    {
+                        continue;
+                    }
+                    let other_qual = format_identifier(
+                        engine,
+                        binding.alias.as_deref().unwrap_or(&binding.table),
+                    );
+                    let conditions = collect_join_conditions_for_pair(
+                        engine,
+                        catalog,
+                        tbl,
+                        &table_qual,
+                        other_tbl,
+                        &other_qual,
+                    );
+                    for cond in conditions {
+                        let clause = format!("{table_expr} ON {}", cond.clause);
+                        if seen_clauses.insert(clause.to_ascii_lowercase()) {
+                            let detail = if cond.tier == 0 {
+                                format!("fk · {}", other_tbl.name)
+                            } else {
+                                format!("join · {}", other_tbl.name)
+                            };
+                            // Rank: unjoined FK (0) < unjoined inferred (1..2) < already-joined FK (3) < already-joined inferred (4..5)
+                            let group = if already_joined {
+                                3 + cond.tier
+                            } else {
+                                cond.tier
+                            };
+                            prior_items.push((
+                                group,
+                                rank,
+                                CompletionItem {
+                                    label: clause.clone(),
+                                    insert_text: clause,
+                                    kind: if tbl.kind == "view" {
+                                        CompletionKind::View
+                                    } else {
+                                        CompletionKind::Table
+                                    },
+                                    detail,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    complete_table_list(
+        engine,
+        prefix,
+        lower_prefix,
+        replace_from,
+        cursor,
+        scope,
+        catalog,
+        explicit,
+        prior_items,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_join_on(
+    engine: DatabaseEngine,
+    on_from: usize,
+    prefix: &str,
+    lower_prefix: &str,
+    replace_from: usize,
+    cursor: usize,
+    scope: &StatementScope,
+    catalog: Option<&CompletionCatalog>,
+    explicit: bool,
+) -> Option<CompletionResult> {
+    let mut scored: Vec<(u8, u8, usize, CompletionItem)> = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(catalog) = catalog {
+        let prior: Vec<&TableBinding> = visible_bindings(&scope.bindings, scope.cursor_depth)
+            .into_iter()
+            .filter(|b| b.token_from < on_from)
+            .collect();
+        // The newly joined table is the one with the largest `token_from` before `ON`.
+        if let Some(joined) = prior.iter().max_by_key(|b| b.token_from).copied()
+            && let Some(joined_tbl) =
+                find_catalog_table(catalog, joined.schema.as_deref(), &joined.table)
+        {
+            let joined_qual =
+                format_identifier(engine, joined.alias.as_deref().unwrap_or(&joined.table));
+            for (o_idx, &other) in prior.iter().enumerate() {
+                if other.token_from == joined.token_from {
+                    continue;
+                }
+                let Some(other_tbl) =
+                    find_catalog_table(catalog, other.schema.as_deref(), &other.table)
+                else {
+                    continue;
+                };
+                let other_qual =
+                    format_identifier(engine, other.alias.as_deref().unwrap_or(&other.table));
+                let conditions = collect_join_conditions_for_pair(
+                    engine,
+                    catalog,
+                    joined_tbl,
+                    &joined_qual,
+                    other_tbl,
+                    &other_qual,
+                );
+                for cond in conditions {
+                    if let Some(rank) = match_rank(&cond.clause, lower_prefix)
+                        && seen.insert(cond.clause.to_ascii_lowercase())
+                    {
+                        scored.push((
+                            cond.tier,
+                            rank,
+                            o_idx,
+                            CompletionItem {
+                                label: cond.clause.clone(),
+                                insert_text: cond.clause,
+                                kind: CompletionKind::Column,
+                                detail: if cond.tier == 0 {
+                                    "fk".into()
+                                } else {
+                                    "join".into()
+                                },
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // If the user started typing (or pressed Ctrl+Space), also include normal scoped aliases & columns.
+    if explicit || prefix.len() >= 2 {
+        let visible = visible_bindings(&scope.bindings, scope.cursor_depth);
+        let multi = visible.len() > 1;
+        for (b_idx, binding) in visible.iter().enumerate() {
+            let display = binding.alias.as_deref().unwrap_or(&binding.table);
+            if let Some(rank) = match_rank(display, lower_prefix)
+                && seen.insert(format!("alias:{}", display.to_ascii_lowercase()))
+            {
+                scored.push((
+                    4,
+                    rank,
+                    b_idx,
+                    CompletionItem {
+                        label: display.to_owned(),
+                        insert_text: format_identifier(engine, display),
+                        kind: CompletionKind::Alias,
+                        detail: if binding.alias.is_some() {
+                            binding.table.clone()
+                        } else {
+                            "table".into()
+                        },
+                    },
+                ));
+            }
+        }
+        for binding in &visible {
+            let owner = binding.alias.as_deref().unwrap_or(&binding.table);
+            let cols = resolve_binding_columns(binding, &scope.ctes, catalog);
+            for (c_idx, col) in cols.iter().enumerate() {
+                if let Some(rank) = match_rank(&col.name, lower_prefix)
+                    && seen.insert(format!(
+                        "col:{}:{}",
+                        owner.to_ascii_lowercase(),
+                        col.name.to_ascii_lowercase()
+                    ))
+                {
+                    scored.push((
+                        5,
+                        rank,
+                        c_idx,
+                        CompletionItem {
+                            label: col.name.clone(),
+                            insert_text: format_identifier(engine, &col.name),
+                            kind: CompletionKind::Column,
+                            detail: format_column_detail(&col.data_type, multi.then_some(owner)),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let items: Vec<CompletionItem> = scored
+        .into_iter()
+        .take(MAX_GENERAL_ITEMS)
+        .map(|(_, _, _, item)| item)
+        .collect();
+    if !explicit && !prefix.is_empty() && is_exact_single_match(&items, prefix) {
+        return None;
+    }
+    (!items.is_empty()).then_some(CompletionResult {
+        replace_from,
+        replace_to: cursor,
+        items,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_table_list(
+    engine: DatabaseEngine,
+    prefix: &str,
+    lower_prefix: &str,
+    replace_from: usize,
+    cursor: usize,
+    scope: &StatementScope,
+    catalog: Option<&CompletionCatalog>,
+    explicit: bool,
+    mut items: Vec<(u8, u8, CompletionItem)>,
+) -> Option<CompletionResult> {
+    let mut seen: HashSet<String> = items
+        .iter()
+        .map(|(_, _, item)| item.label.to_ascii_lowercase())
+        .collect();
+    // Base group offset after any FK/inferred join suggestions (groups 0..=5).
+    const CTE_GROUP: u8 = 6;
+    const DEFAULT_TABLE_GROUP: u8 = 7;
+    const OTHER_TABLE_GROUP: u8 = 8;
+    const SCHEMA_GROUP: u8 = 9;
+    const KEYWORD_GROUP: u8 = 10;
+
+    // 1. CTEs
+    for cte in &scope.ctes {
+        if let Some(rank) = match_rank(&cte.name, lower_prefix)
+            && seen.insert(cte.name.to_ascii_lowercase())
+        {
+            items.push((
+                CTE_GROUP,
+                rank,
+                CompletionItem {
+                    label: cte.name.clone(),
+                    insert_text: format_identifier(engine, &cte.name),
+                    kind: CompletionKind::Table,
+                    detail: "cte".into(),
+                },
+            ));
+        }
+    }
+    // 2. Tables and views from catalog (default schemas first).
+    if let Some(catalog) = catalog {
+        for tbl in &catalog.tables {
+            if tbl.kind == "key" {
+                continue;
+            }
+            let is_default = catalog
+                .default_schemas
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&tbl.schema));
+            let rank = match_rank(&tbl.name, lower_prefix).or_else(|| {
+                (!is_default)
+                    .then(|| match_rank(&format!("{}.{}", tbl.schema, tbl.name), lower_prefix))
+                    .flatten()
+            });
+            if let Some(rank) = rank {
+                let (label, insert_text, group) = if is_default {
+                    (
+                        tbl.name.clone(),
+                        format_identifier(engine, &tbl.name),
+                        DEFAULT_TABLE_GROUP,
+                    )
+                } else {
+                    (
+                        format!("{}.{}", tbl.schema, tbl.name),
+                        format!(
+                            "{}.{}",
+                            format_identifier(engine, &tbl.schema),
+                            format_identifier(engine, &tbl.name)
+                        ),
+                        OTHER_TABLE_GROUP,
+                    )
+                };
+                if seen.insert(label.to_ascii_lowercase()) {
+                    items.push((
+                        group,
+                        rank,
+                        CompletionItem {
+                            label,
+                            insert_text,
+                            kind: if tbl.kind == "view" {
+                                CompletionKind::View
+                            } else {
+                                CompletionKind::Table
+                            },
+                            detail: tbl.kind.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        // 3. Schemas
+        for schema in &catalog.schemas {
+            if let Some(rank) = match_rank(schema, lower_prefix)
+                && seen.insert(format!("schema:{}", schema.to_ascii_lowercase()))
+            {
+                items.push((
+                    SCHEMA_GROUP,
+                    rank,
+                    CompletionItem {
+                        label: schema.clone(),
+                        insert_text: format_identifier(engine, schema),
+                        kind: CompletionKind::Schema,
+                        detail: "schema".into(),
+                    },
+                ));
+            }
+        }
+    }
+    // 4. Keywords if prefix >= 2 or explicit
+    if explicit || prefix.len() >= 2 {
+        for kw_item in matching_keywords(prefix, lower_prefix, SQL_KEYWORDS, explicit) {
+            if seen.insert(format!("kw:{}", kw_item.label.to_ascii_lowercase())) {
+                items.push((KEYWORD_GROUP, 0, kw_item));
+            }
+        }
+    }
+    items.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.2.label.len().cmp(&b.2.label.len()))
+            .then_with(|| a.2.label.cmp(&b.2.label))
+    });
+    let result: Vec<CompletionItem> = items
+        .into_iter()
+        .take(MAX_GENERAL_ITEMS)
+        .map(|(_, _, item)| item)
+        .collect();
+    if !explicit && !prefix.is_empty() && is_exact_single_match(&result, prefix) {
+        return None;
+    }
+    (!result.is_empty()).then_some(CompletionResult {
+        replace_from,
+        replace_to: cursor,
+        items: result,
+    })
+}
+
+/// Finds join conditions linking `left_tbl` (qualified as `left_qual`) to
+/// `right_tbl` (qualified as `right_qual`): declared FKs first, then inferred
+/// `<stem>_id = id` matches when no FK covers that pair.
+fn collect_join_conditions_for_pair(
+    engine: DatabaseEngine,
+    catalog: &CompletionCatalog,
+    left_tbl: &CompletionTable,
+    left_qual: &str,
+    right_tbl: &CompletionTable,
+    right_qual: &str,
+) -> Vec<JoinCondition> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    // 1. Declared foreign keys in either direction.
+    for fk in &catalog.foreign_keys {
+        if fk.from_columns.is_empty() || fk.from_columns.len() != fk.to_columns.len() {
+            continue;
+        }
+        let pairs: Option<Vec<(&str, &str)>> =
+            if fk.from_schema.eq_ignore_ascii_case(&left_tbl.schema)
+                && fk.from_table.eq_ignore_ascii_case(&left_tbl.name)
+                && fk.to_schema.eq_ignore_ascii_case(&right_tbl.schema)
+                && fk.to_table.eq_ignore_ascii_case(&right_tbl.name)
+            {
+                Some(
+                    fk.from_columns
+                        .iter()
+                        .zip(&fk.to_columns)
+                        .map(|(a, b)| (a.as_str(), b.as_str()))
+                        .collect(),
+                )
+            } else if fk.from_schema.eq_ignore_ascii_case(&right_tbl.schema)
+                && fk.from_table.eq_ignore_ascii_case(&right_tbl.name)
+                && fk.to_schema.eq_ignore_ascii_case(&left_tbl.schema)
+                && fk.to_table.eq_ignore_ascii_case(&left_tbl.name)
+            {
+                Some(
+                    fk.to_columns
+                        .iter()
+                        .zip(&fk.from_columns)
+                        .map(|(a, b)| (a.as_str(), b.as_str()))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+
+        if let Some(pairs) = pairs {
+            let clause = pairs
+                .into_iter()
+                .map(|(lc, rc)| {
+                    format!(
+                        "{left_qual}.{} = {right_qual}.{}",
+                        format_identifier(engine, lc),
+                        format_identifier(engine, rc)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            if seen.insert(clause.to_ascii_lowercase()) {
+                out.push(JoinCondition { clause, tier: 0 });
+            }
+        }
+    }
+
+    // 2. Fallback heuristic for schemas without explicit FK constraints:
+    // match `<stem>_id` on one table to `id` on the other.
+    if out.is_empty() {
+        let right_id = right_tbl
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case("id"))
+            .map(|c| c.name.as_str());
+        if let Some(right_id) = right_id {
+            for col in &left_tbl.columns {
+                if let Some(stem) = strip_id_suffix(&col.name)
+                    && let Some(match_tier) = table_matches_stem(&right_tbl.name, stem)
+                {
+                    let clause = format!(
+                        "{left_qual}.{} = {right_qual}.{}",
+                        format_identifier(engine, &col.name),
+                        format_identifier(engine, right_id)
+                    );
+                    if seen.insert(clause.to_ascii_lowercase()) {
+                        out.push(JoinCondition {
+                            clause,
+                            tier: 1 + match_tier,
+                        });
+                    }
+                }
+            }
+        }
+        let left_id = left_tbl
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case("id"))
+            .map(|c| c.name.as_str());
+        if let Some(left_id) = left_id {
+            for col in &right_tbl.columns {
+                if let Some(stem) = strip_id_suffix(&col.name)
+                    && let Some(match_tier) = table_matches_stem(&left_tbl.name, stem)
+                {
+                    let clause = format!(
+                        "{left_qual}.{} = {right_qual}.{}",
+                        format_identifier(engine, left_id),
+                        format_identifier(engine, &col.name)
+                    );
+                    if seen.insert(clause.to_ascii_lowercase()) {
+                        out.push(JoinCondition {
+                            clause,
+                            tier: 1 + match_tier,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn strip_id_suffix(col: &str) -> Option<&str> {
+    let lower_end = col.len().checked_sub(3)?;
+    col.get(lower_end..)
+        .is_some_and(|s| s.eq_ignore_ascii_case("_id"))
+        .then(|| &col[..lower_end])
+        .filter(|stem| stem.len() >= 2)
+}
+
+/// Returns `Some(0)` for an exact/plural match on the full table name,
+/// `Some(1)` for an underscore-separated suffix match (`chat_sessions` for
+/// `session`), or `None` if it does not match.
+fn table_matches_stem(table_name: &str, stem: &str) -> Option<u8> {
+    if stem.len() < 2 {
+        return None;
+    }
+    let table = table_name.to_ascii_lowercase();
+    let stem = stem.to_ascii_lowercase();
+    if singular_matches_word(&table, &stem) {
+        return Some(0);
+    }
+    if let Some((_, tail)) = table.rsplit_once('_')
+        && singular_matches_word(tail, &stem)
+    {
+        return Some(1);
+    }
+    None
+}
+
+fn singular_matches_word(word: &str, stem: &str) -> bool {
+    if word == stem {
+        return true;
+    }
+    if word.len() == stem.len() + 1 && word.starts_with(stem) && word.ends_with('s') {
+        return true;
+    }
+    if word.len() == stem.len() + 2 && word.starts_with(stem) && word.ends_with("es") {
+        return true;
+    }
+    if let Some(base) = stem.strip_suffix('y')
+        && word.len() == base.len() + 3
+        && word.starts_with(base)
+        && word.ends_with("ies")
+    {
+        return true;
+    }
+    false
 }
 
 // ---- Lookup & formatting helpers -------------------------------------------
@@ -2090,6 +2684,12 @@ mod tests {
                 },
                 CompletionTable {
                     schema: "public".into(),
+                    name: "channels".into(),
+                    kind: "table".into(),
+                    columns: vec![col("id", "text"), col("name", "text")],
+                },
+                CompletionTable {
+                    schema: "public".into(),
                     name: "active_users".into(),
                     kind: "view".into(),
                     columns: vec![col("id", "bigint"), col("email", "text")],
@@ -2098,7 +2698,11 @@ mod tests {
                     schema: "billing".into(),
                     name: "invoices".into(),
                     kind: "table".into(),
-                    columns: vec![col("invoice_id", "uuid"), col("amount", "numeric")],
+                    columns: vec![
+                        col("invoice_id", "uuid"),
+                        col("user_id", "bigint"),
+                        col("amount", "numeric"),
+                    ],
                 },
                 CompletionTable {
                     schema: "public".into(),
@@ -2107,6 +2711,14 @@ mod tests {
                     columns: vec![col("UserId", "bigint"), col("user", "text")],
                 },
             ],
+            foreign_keys: vec![crate::models::CompletionForeignKey {
+                from_schema: "billing".into(),
+                from_table: "invoices".into(),
+                from_columns: vec!["user_id".into()],
+                to_schema: "public".into(),
+                to_table: "users".into(),
+                to_columns: vec!["id".into()],
+            }],
         }
     }
 
@@ -2162,7 +2774,7 @@ mod tests {
         let sql2 = "SELECT billing.invoices. FROM billing.invoices";
         let cursor = "SELECT billing.invoices.".len();
         let res2 = complete(PG, sql2, cursor, Some(&catalog), false).unwrap();
-        assert_eq!(labels(Some(res2)), vec!["invoice_id", "amount"]);
+        assert_eq!(labels(Some(res2)), vec!["invoice_id", "user_id", "amount"]);
     }
 
     #[test]
@@ -2312,6 +2924,7 @@ mod tests {
                     columns: vec![],
                 },
             ],
+            foreign_keys: vec![],
         };
         let cmd = complete(RD, "hge", 3, Some(&catalog), false).unwrap();
         assert!(cmd.items.iter().any(|i| i.label == "hget"));
@@ -2319,5 +2932,56 @@ mod tests {
         let key = complete(RD, "GET gr", 6, Some(&catalog), false).unwrap();
         assert_eq!(key.items[0].label, "greeting");
         assert_eq!(key.items[0].detail, "string");
+    }
+
+    #[test]
+    fn join_space_suggests_fk_and_inferred_tables_with_on_clauses() {
+        let catalog = sample_catalog();
+        let sql = "SELECT m.external_id\n\
+                   FROM users u\n\
+                   JOIN chat_sessions s ON s.user_id = u.id\n\
+                   JOIN messages m ON m.session_id = s.id\n\
+                   join \n\
+                   WHERE u.id = 117";
+        let cursor = sql.find("join ").unwrap() + "join ".len();
+        let res = complete(PG, sql, cursor, Some(&catalog), false).expect("join suggestions");
+        let items = labels(Some(res.clone()));
+        // Declared FK (`billing.invoices` -> `users`) ranks first.
+        assert_eq!(items[0], "billing.invoices ON invoices.user_id = u.id");
+        assert_eq!(res.items[0].detail, "fk · users");
+        // Inferred `_id` join (`channels.id = m.channel_id`) also appears!
+        assert!(
+            items.contains(&"channels ON channels.id = m.channel_id".to_owned()),
+            "items={items:?}"
+        );
+        // Plain table names still appear for custom joins.
+        assert!(items.contains(&"channels".to_owned()));
+    }
+
+    #[test]
+    fn join_on_space_suggests_fk_and_inferred_conditions_using_aliases() {
+        let catalog = sample_catalog();
+        // Declared FK with user-chosen alias `inv`.
+        let sql1 = "SELECT * FROM users u JOIN billing.invoices inv ON ";
+        let res1 = complete(PG, sql1, sql1.len(), Some(&catalog), false).unwrap();
+        assert_eq!(res1.items[0].label, "inv.user_id = u.id");
+        assert_eq!(res1.items[0].detail, "fk");
+
+        // Inferred suffix `_id` match (`messages.session_id` -> `chat_sessions.id`).
+        let sql2 = "SELECT * FROM chat_sessions s JOIN messages m ON ";
+        let res2 = complete(PG, sql2, sql2.len(), Some(&catalog), false).unwrap();
+        assert_eq!(res2.items[0].label, "m.session_id = s.id");
+        assert_eq!(res2.items[0].detail, "join");
+    }
+
+    #[test]
+    fn from_space_auto_opens_tables_but_bare_newline_does_not() {
+        let catalog = sample_catalog();
+        let with_space = "SELECT * FROM ";
+        let res = complete(PG, with_space, with_space.len(), Some(&catalog), false).unwrap();
+        assert!(labels(Some(res)).contains(&"users".to_owned()));
+
+        let bare_newline = "SELECT * FROM\n";
+        assert!(complete(PG, bare_newline, bare_newline.len(), Some(&catalog), false).is_none());
     }
 }
