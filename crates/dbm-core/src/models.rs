@@ -557,6 +557,114 @@ pub struct TableMetadata {
     pub has_xmin: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionColumn {
+    pub name: String,
+    pub data_type: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionTable {
+    pub schema: String,
+    pub name: String,
+    /// `"table"`, `"view"`, or `"key"` (for Redis).
+    pub kind: String,
+    pub columns: Vec<CompletionColumn>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionCatalog {
+    pub schemas: Vec<String>,
+    /// Unqualified resolution order (PostgreSQL `search_path`, active MySQL database).
+    pub default_schemas: Vec<String>,
+    pub tables: Vec<CompletionTable>,
+}
+
+impl CompletionCatalog {
+    /// Seeds a completion catalog from the sidebar schema tree (schemas,
+    /// tables/views, or Redis keys) before or without column metadata.
+    pub fn from_schema_tree(nodes: &[SchemaNode]) -> Self {
+        let mut schemas = Vec::new();
+        let mut tables = Vec::new();
+        fn visit(
+            nodes: &[SchemaNode],
+            schemas: &mut Vec<String>,
+            tables: &mut Vec<CompletionTable>,
+        ) {
+            for node in nodes {
+                match node.kind.as_str() {
+                    "schema" => {
+                        if let Some(schema) = &node.schema
+                            && schema != "keys"
+                            && !schemas.contains(schema)
+                        {
+                            schemas.push(schema.clone());
+                        }
+                    }
+                    "table" | "view" | "key" => {
+                        if let (Some(schema), Some(table)) = (&node.schema, &node.table) {
+                            if schema == "keys" && table == "all" {
+                                continue;
+                            }
+                            tables.push(CompletionTable {
+                                schema: schema.clone(),
+                                name: table.clone(),
+                                kind: node.kind.clone(),
+                                columns: Vec::new(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                visit(&node.children, schemas, tables);
+            }
+        }
+        visit(nodes, &mut schemas, &mut tables);
+        let default_schemas = if schemas.iter().any(|s| s == "public") {
+            vec!["public".to_owned()]
+        } else {
+            schemas.first().cloned().into_iter().collect()
+        };
+        Self {
+            schemas,
+            default_schemas,
+            tables,
+        }
+    }
+
+    /// Updates or inserts one table's columns from an already-loaded [`TableMetadata`].
+    pub fn merge_table_metadata(&mut self, metadata: &TableMetadata) {
+        let columns: Vec<CompletionColumn> = metadata
+            .columns
+            .iter()
+            .map(|c| CompletionColumn {
+                name: c.name.clone(),
+                data_type: c.data_type.clone(),
+            })
+            .collect();
+        if let Some(existing) = self
+            .tables
+            .iter_mut()
+            .find(|t| t.schema == metadata.schema && t.name == metadata.table)
+        {
+            existing.columns = columns;
+            return;
+        }
+        if !self.schemas.contains(&metadata.schema) {
+            self.schemas.push(metadata.schema.clone());
+        }
+        self.tables.push(CompletionTable {
+            schema: metadata.schema.clone(),
+            name: metadata.table.clone(),
+            kind: "table".into(),
+            columns,
+        });
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FilterOperator {

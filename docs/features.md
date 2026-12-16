@@ -136,7 +136,10 @@ What the app does today, what is deliberately not built yet, and what it stores 
   and arrays. Integers beyond ±2^53 are shown and edited as exact text.
 - MySQL binary values (`BINARY`, `VARBINARY`, `BLOB`) that are not plain text
   are shown as `\x` hex, and hex entered that way is saved and filtered as bytes.
-- SQL tabs with syntax highlighting and keyword completion, query result
+- SQL tabs with syntax highlighting and schema-aware autocomplete (schemas,
+  tables, views, CTEs, aliases, columns with data types after `.` or inline,
+  keywords, and functions; plus Redis commands and scanned keys, with
+  Ctrl+Space to open suggestions anytime), query result
   grids, a 10,000-row safety cap, and per-profile history. Connecting a profile opens a query tab so you can run
   SQL immediately. Redis connections open a command workbench (`PING` by
   default) instead of SQL, running the command on the cursor's line, one

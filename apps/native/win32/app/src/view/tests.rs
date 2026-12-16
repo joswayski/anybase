@@ -446,7 +446,7 @@ fn clicking_sql_completion_inserts_word_and_supports_undo() {
         .completion
         .as_ref()
         .expect("completion popup should open after typing SEL");
-    let expected = open.items[0].clone();
+    let expected = open.items[0].insert_text.clone();
     let item_id = Id::new(("sql-editor", tab)).with(("completion", 0usize));
     let item_rect = h
         .last_a11y
@@ -473,6 +473,29 @@ fn clicking_sql_completion_inserts_word_and_supports_undo() {
     // Undo brings back the typed prefix.
     h.key(Modifiers::COMMAND, Key::Z);
     assert_eq!(h.sql(), "SEL");
+}
+
+#[test]
+fn typing_alias_dot_opens_table_columns_and_tab_inserts_column() {
+    let mut h = Harness::connected();
+    h.settle();
+    h.key(Modifiers::COMMAND, Key::A);
+    h.text("SELECT * FROM users u WHERE u.");
+    let open = h
+        .view
+        .app
+        .completion
+        .as_ref()
+        .expect("dot completion should open for alias u");
+    let labels: Vec<&str> = open.items.iter().map(|i| i.label.as_str()).collect();
+    assert!(labels.contains(&"id"));
+    assert!(labels.contains(&"email"));
+    assert!(labels.contains(&"created_at"));
+    // Move to the second column (`email`) and accept with Tab.
+    h.key(Modifiers::NONE, Key::ArrowDown);
+    h.key(Modifiers::NONE, Key::Tab);
+    assert_eq!(h.sql(), "SELECT * FROM users u WHERE u.email");
+    assert!(h.view.app.completion.is_none());
 }
 
 #[test]

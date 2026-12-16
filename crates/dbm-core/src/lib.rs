@@ -10,6 +10,7 @@ mod mysql;
 mod postgres;
 mod redis;
 pub mod session;
+pub mod sql_complete;
 pub mod sql_text;
 pub mod state;
 pub mod storage;

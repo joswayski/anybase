@@ -3,8 +3,8 @@ use std::time::Duration;
 use crate::error::{AppError, AppResult};
 use crate::export::RowSink;
 use crate::models::{
-    ConnectionProfile, DatabaseEngine, DatabaseRef, MutationBatch, MutationResult, QueryResponse,
-    SchemaNode, TablePage, TablePageRequest,
+    CompletionCatalog, ConnectionProfile, DatabaseEngine, DatabaseRef, MutationBatch,
+    MutationResult, QueryResponse, SchemaNode, TablePage, TablePageRequest,
 };
 use crate::mysql::MysqlSession;
 use crate::postgres::PgSession;
@@ -95,6 +95,14 @@ impl DbSession {
             Self::Postgres(session) => session.schema_tree().await,
             Self::Mysql(session) => session.schema_tree().await,
             Self::Redis(session) => session.schema_tree().await,
+        }
+    }
+
+    pub async fn completion_catalog(&self) -> AppResult<CompletionCatalog> {
+        match self {
+            Self::Postgres(session) => session.completion_catalog().await,
+            Self::Mysql(session) => session.completion_catalog().await,
+            Self::Redis(session) => session.completion_catalog().await,
         }
     }
 

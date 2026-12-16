@@ -4,11 +4,11 @@ use std::time::{Duration, Instant};
 use crate::error::{AppError, AppResult};
 use crate::export::RowSink;
 use crate::models::{
-    COUNTED_ROWS_LIMIT, ConnectionProfile, DatabaseEngine, DatabaseRef, EditableQueryResult,
-    FilterCondition, FilterOperator, MutationBatch, MutationResult, OrderSpec, QueryColumn,
-    QueryResponse, RowMutation, SchemaNode, TableColumn, TableMetadata, TablePage,
-    TablePageRequest, TlsMode, build_editable_query_result, escape_like, is_editable_query_sql,
-    is_mutating_sql, json_integer, json_unsigned, page_total,
+    COUNTED_ROWS_LIMIT, CompletionCatalog, CompletionColumn, CompletionTable, ConnectionProfile,
+    DatabaseEngine, DatabaseRef, EditableQueryResult, FilterCondition, FilterOperator,
+    MutationBatch, MutationResult, OrderSpec, QueryColumn, QueryResponse, RowMutation, SchemaNode,
+    TableColumn, TableMetadata, TablePage, TablePageRequest, TlsMode, build_editable_query_result,
+    escape_like, is_editable_query_sql, is_mutating_sql, json_integer, json_unsigned, page_total,
 };
 use mysql_async::consts::ColumnType;
 use mysql_async::prelude::Queryable;
@@ -154,6 +154,74 @@ impl MysqlSession {
             table: None,
             children,
         }])
+    }
+
+    pub async fn completion_catalog(&self) -> AppResult<CompletionCatalog> {
+        const MAX_COMPLETION_COLUMNS: u64 = 50_000;
+        let mut conn = self.conn().await?;
+        let database = if self.profile.default_database.is_empty() {
+            current_database(&mut conn, &self.profile.default_database).await?
+        } else {
+            self.profile.default_database.clone()
+        };
+        let table_rows: Vec<Row> = conn
+            .exec(
+                "SELECT TABLE_NAME, TABLE_TYPE
+                 FROM information_schema.TABLES
+                 WHERE TABLE_SCHEMA = ?
+                 ORDER BY TABLE_NAME",
+                (&database,),
+            )
+            .await?;
+        let col_rows: Vec<Row> = conn
+            .exec(
+                "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE
+                 FROM information_schema.COLUMNS
+                 WHERE TABLE_SCHEMA = ?
+                 ORDER BY TABLE_NAME, ORDINAL_POSITION
+                 LIMIT ?",
+                (&database, MAX_COMPLETION_COLUMNS),
+            )
+            .await?;
+
+        let mut tables = Vec::with_capacity(table_rows.len());
+        let mut table_index = HashMap::with_capacity(table_rows.len());
+        for row in table_rows {
+            let Some(name) = string_cell(&row, 0) else {
+                continue;
+            };
+            let table_type = string_cell(&row, 1).unwrap_or_default();
+            let idx = tables.len();
+            table_index.insert(name.clone(), idx);
+            tables.push(CompletionTable {
+                schema: database.clone(),
+                name,
+                kind: if table_type.eq_ignore_ascii_case("VIEW")
+                    || table_type.eq_ignore_ascii_case("SYSTEM VIEW")
+                {
+                    "view".into()
+                } else {
+                    "table".into()
+                },
+                columns: Vec::new(),
+            });
+        }
+        for row in col_rows {
+            let (Some(table), Some(name)) = (string_cell(&row, 0), string_cell(&row, 1)) else {
+                continue;
+            };
+            let data_type = string_cell(&row, 2).unwrap_or_default();
+            if let Some(&idx) = table_index.get(&table) {
+                tables[idx]
+                    .columns
+                    .push(CompletionColumn { name, data_type });
+            }
+        }
+        Ok(CompletionCatalog {
+            schemas: vec![database.clone()],
+            default_schemas: vec![database],
+            tables,
+        })
     }
 
     pub async fn table_metadata(&self, schema: &str, table: &str) -> AppResult<TableMetadata> {

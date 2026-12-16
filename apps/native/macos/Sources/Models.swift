@@ -640,9 +640,46 @@ enum Helpers {
         return (string(diff["prefix"]), string(diff["removed"]), string(diff["added"]), string(diff["suffix"]))
     }
 
+    struct CompletionItem {
+        let label: String
+        let insertText: String
+        let kind: String
+        let detail: String
+    }
+
+    struct CompletionResult {
+        let replaceRange: NSRange
+        let items: [CompletionItem]
+    }
+
     static func completions(engine: Engine, prefix: String) -> [String] {
         guard case .success(let value) = Bridge.helper(["command": "completions", "engine": engine.rawValue, "prefix": prefix]) else { return [] }
         return value as? [String] ?? []
+    }
+
+    static func completeSql(profileID: String?, engine: Engine, text: String, cursor: Int, explicit: Bool) -> CompletionResult? {
+        var payload: [String: Any] = [
+            "command": "completeSql",
+            "engine": engine.rawValue,
+            "text": text,
+            "cursor": cursor,
+            "explicit": explicit,
+        ]
+        if let profileID { payload["profile_id"] = profileID }
+        guard case .success(let value) = Bridge.helper(payload),
+              let dict = value as? [String: Any] else { return nil }
+        let from = int(dict["replaceFrom"])
+        let to = int(dict["replaceTo"])
+        let items = array(dict["items"]).map { item in
+            CompletionItem(
+                label: string(item["label"]),
+                insertText: string(item["insertText"]),
+                kind: string(item["kind"]),
+                detail: string(item["detail"])
+            )
+        }
+        guard !items.isEmpty else { return nil }
+        return CompletionResult(replaceRange: NSRange(location: from, length: max(0, to - from)), items: items)
     }
 
     static func requiresConfirmation(engine: Engine, text: String) -> Bool {

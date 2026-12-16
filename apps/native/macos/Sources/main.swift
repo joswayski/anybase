@@ -600,6 +600,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             case .success(let value):
                 let next = array(value).map(SchemaNode.init)
                 self.schemas[id] = next
+                if self.profile(id)?.engine != .redis {
+                    self.send(["command": "loadCompletionCatalog", "profile_id": id], profile: id) { _ in }
+                }
                 if announce {
                     let kind = self.profile(id)?.engine == .redis ? "Keyspace" : "Schema"
                     let previousRaw = previous.map(\.raw)

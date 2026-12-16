@@ -10,10 +10,11 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    ConnectionProfile, DatabaseEngine, DatabaseRef, FilterCondition, FilterOperator,
-    MutationResult, OrderSpec, ProfileSummary, QueryColumn, QueryHistoryEntry, QueryRequest,
-    QueryResponse, SaveProfileInput, SchemaNode, TableColumn, TableMetadata, TablePage,
-    TablePageRequest, TlsMode, WorkspaceInfo, build_editable_query_result, is_editable_query_sql,
+    CompletionCatalog, CompletionColumn, ConnectionProfile, DatabaseEngine, DatabaseRef,
+    FilterCondition, FilterOperator, MutationResult, OrderSpec, ProfileSummary, QueryColumn,
+    QueryHistoryEntry, QueryRequest, QueryResponse, SaveProfileInput, SchemaNode, TableColumn,
+    TableMetadata, TablePage, TablePageRequest, TlsMode, WorkspaceInfo,
+    build_editable_query_result, is_editable_query_sql,
 };
 use crate::sql_text::{display_value, resolve_full_table_select};
 
@@ -234,6 +235,23 @@ impl DemoStore {
                     .collect(),
             )],
         }
+    }
+
+    pub fn completion_catalog(&self, id: Uuid) -> CompletionCatalog {
+        let mut catalog = CompletionCatalog::from_schema_tree(&self.schema_tree(id));
+        if self.engine(id) != DatabaseEngine::Redis {
+            for table in &mut catalog.tables {
+                let (columns, _, _) = fixture_table(&table.schema, &table.name);
+                table.columns = columns
+                    .into_iter()
+                    .map(|column| CompletionColumn {
+                        name: column.name,
+                        data_type: column.data_type,
+                    })
+                    .collect();
+            }
+        }
+        catalog
     }
 
     /// Any SELECT answers with the preview's revenue report; other reads get

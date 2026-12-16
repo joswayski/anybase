@@ -25,9 +25,9 @@ pub struct ExecutionTarget {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Range {
-    from: usize,
-    to: usize,
+pub(crate) struct Range {
+    pub(crate) from: usize,
+    pub(crate) to: usize,
 }
 
 /// The text Command/Ctrl+Enter runs: the trimmed selection when there is one,
@@ -62,7 +62,7 @@ pub fn execution_target(
     })
 }
 
-fn floor_char_boundary(text: &str, index: usize) -> usize {
+pub(crate) fn floor_char_boundary(text: &str, index: usize) -> usize {
     let mut index = index.min(text.len());
     while !text.is_char_boundary(index) {
         index -= 1;
@@ -161,7 +161,7 @@ fn redis_line_at_cursor(text: &str, cursor: usize) -> Option<Range> {
     None
 }
 
-fn statement_ranges(engine: DatabaseEngine, text: &str) -> Vec<Range> {
+pub(crate) fn statement_ranges(engine: DatabaseEngine, text: &str) -> Vec<Range> {
     let bytes = text.as_bytes();
     let mut ranges = Vec::new();
     let mut start = 0;
@@ -188,7 +188,7 @@ fn statement_ranges(engine: DatabaseEngine, text: &str) -> Vec<Range> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Segment {
+pub(crate) enum Segment {
     Code,
     Comment,
     /// A string literal, including PostgreSQL dollar-quoted bodies.
@@ -209,7 +209,11 @@ enum Segment {
 ///   executable comment is code because the server runs it.
 ///
 /// Unterminated quotes and comments run to the end of the text.
-fn visit_sql_segments(engine: DatabaseEngine, text: &str, on_segment: impl FnMut(Segment, Range)) {
+pub(crate) fn visit_sql_segments(
+    engine: DatabaseEngine,
+    text: &str,
+    on_segment: impl FnMut(Segment, Range),
+) {
     visit_sql_segments_with(engine, text, BackslashRule::ServerDefault, on_segment);
 }
 
@@ -778,7 +782,7 @@ pub struct Token {
     pub kind: TokenKind,
 }
 
-const SQL_KEYWORDS: &[&str] = &[
+pub(crate) const SQL_KEYWORDS: &[&str] = &[
     "add",
     "all",
     "alter",
@@ -870,7 +874,7 @@ const SQL_KEYWORDS: &[&str] = &[
 ];
 
 /// Redis commands the editor completes, as in the desktop app's Redis dialect.
-const REDIS_COMMANDS: &[&str] = &[
+pub(crate) const REDIS_COMMANDS: &[&str] = &[
     "acl",
     "append",
     "asking",

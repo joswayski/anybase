@@ -12,9 +12,10 @@ use uuid::Uuid;
 use crate::error::{AppError, AppResult};
 use crate::export::RowSink;
 use crate::models::{
-    ConnectionProfile, DatabaseRef, FilterCondition, FilterOperator, MutationBatch, MutationResult,
-    OrderSpec, QueryColumn, QueryResponse, RowMutation, SchemaNode, TableColumn, TableMetadata,
-    TablePage, TablePageRequest, TlsMode, json_integer, parse_redis_database,
+    CompletionCatalog, ConnectionProfile, DatabaseRef, FilterCondition, FilterOperator,
+    MutationBatch, MutationResult, OrderSpec, QueryColumn, QueryResponse, RowMutation, SchemaNode,
+    TableColumn, TableMetadata, TablePage, TablePageRequest, TlsMode, json_integer,
+    parse_redis_database,
 };
 
 const MAX_PAGE_SIZE: u32 = 1_000;
@@ -148,6 +149,11 @@ impl RedisSession {
             });
         }
         Ok(nodes)
+    }
+
+    pub async fn completion_catalog(&self) -> AppResult<CompletionCatalog> {
+        let nodes = self.schema_tree().await?;
+        Ok(CompletionCatalog::from_schema_tree(&nodes))
     }
 
     pub async fn table_page(&self, request: &TablePageRequest) -> AppResult<TablePage> {

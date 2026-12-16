@@ -6,9 +6,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use dbm_core::models::DatabaseEngine;
+use dbm_core::sql_complete::complete as complete_sql;
 use dbm_core::sql_text::{
-    ExecutionKind, ExecutionTarget, TokenKind, completions, csv_document, execution_target,
-    highlight,
+    ExecutionKind, ExecutionTarget, TokenKind, csv_document, execution_target, highlight,
 };
 use dbm_ui::a11y::{Node, Role};
 use dbm_ui::icons::{self, Icon};
@@ -467,6 +467,11 @@ impl Workbench {
         let run_pressed = (focused || ui.ctx.focused().is_none())
             && !self.modal_open()
             && ui.ctx.consume_key(Modifiers::COMMAND, Key::Enter);
+        let explicit_complete =
+            focused && !self.modal_open() && ui.ctx.consume_key(Modifiers::COMMAND, Key::Space);
+        let completion_scroll_id = editor_id.with("completion-scroll");
+        let item_h = 24.0;
+        let max_visible_rows = 9usize;
         let mut completion = self
             .completion
             .take()
@@ -479,22 +484,44 @@ impl Workbench {
                 open.items.clear();
             } else {
                 let count = open.items.len().max(1);
+                let mut moved = false;
                 if ui.ctx.consume_key(none, Key::ArrowDown) {
                     open.selected = (open.selected + 1) % count;
+                    moved = true;
                 }
                 if ui.ctx.consume_key(none, Key::ArrowUp) {
                     open.selected = (open.selected + count - 1) % count;
+                    moved = true;
+                }
+                if moved {
+                    let st = ScrollArea::state(ui, completion_scroll_id);
+                    let visible_h = open.items.len().min(max_visible_rows) as f32 * item_h;
+                    let row_top = open.selected as f32 * item_h;
+                    let row_bottom = row_top + item_h;
+                    let mut y = st.offset.y;
+                    if row_top < y {
+                        y = row_top;
+                    } else if row_bottom > y + visible_h {
+                        y = (row_bottom - visible_h).max(0.0);
+                    }
+                    ScrollArea::set_offset(ui, completion_scroll_id, vec2(0.0, y));
                 }
                 if ui.ctx.consume_key(none, Key::Enter) || ui.ctx.consume_key(none, Key::Tab) {
                     accept = Some(open.selected);
                 }
             }
         }
+        let profile_id = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.profile_id);
+        let catalog = profile_id.and_then(|id| self.catalogs.get(&id).cloned());
         let tab = self.tabs.iter_mut().find(|t| t.id == tab_id)?;
         let end = tab.selection.1.min(tab.sql.len());
         let accepted = accept.zip(completion.as_ref()).and_then(|(index, open)| {
             let replaceable = open.start <= end && tab.sql.is_char_boundary(open.start);
-            Some((open.start, open.items.get(index)?.clone())).filter(|_| replaceable)
+            Some((open.start, open.items.get(index)?.insert_text.clone())).filter(|_| replaceable)
         });
         if let Some((start, word)) = accepted {
             EditState::with_mut(ui, editor_id, |st| {
@@ -637,38 +664,30 @@ impl Workbench {
         if digits_changed || selection_mode_changed || empty_changed {
             ui.ctx.request_rerun();
         }
-        // Open or refine keyword completion after typing an identifier.
+        // Open or refine schema-aware completion after typing or Ctrl+Space.
         let (from, to) = tab.selection;
-        if out.response.changed && from == to {
-            let start = tab.sql[..to]
-                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .map_or(0, |i| i + 1);
-            let prefix = &tab.sql[start..to];
-            let typed_letter = prefix
-                .chars()
-                .last()
-                .is_some_and(|c| c.is_ascii_alphabetic());
-            let mut items = if prefix.len() >= 2 && typed_letter {
-                completions(engine, prefix)
-            } else {
-                Vec::new()
-            };
-            items.truncate(12);
-            completion = (!items.is_empty()).then_some(Completion {
-                tab: tab_id,
-                start,
-                items,
-                selected: 0,
-            });
-        } else if tab.selection != previous && !out.response.changed {
+        if (out.response.changed || explicit_complete) && from == to {
+            completion = complete_sql(engine, &tab.sql, to, catalog.as_deref(), explicit_complete)
+                .map(|result| {
+                    ScrollArea::set_offset(ui, completion_scroll_id, Vec2::ZERO);
+                    Completion {
+                        tab: tab_id,
+                        start: result.replace_from,
+                        items: result.items,
+                        selected: 0,
+                    }
+                });
+        } else if (out.response.changed || tab.selection != previous) && !explicit_complete {
             completion = None;
         }
         if let Some(open) = &completion {
             let (line, x) = locate(&ui.ctx.fonts, &tab.sql, &lines, font, to);
             let o = out.text_origin;
             let screen = ui.ctx.screen_rect();
-            let item_h = 22.0;
-            let size = vec2(180.0, open.items.len() as f32 * item_h + 8.0);
+            let detail_font = theme::ui(11.0);
+            let visible_rows = open.items.len().min(max_visible_rows);
+            let popup_w = 320.0_f32.min((screen.width() - 16.0).max(200.0));
+            let size = vec2(popup_w, visible_rows as f32 * item_h + 8.0);
             let pad = 6.0;
             let px = (o.x + x).clamp(
                 screen.left() + pad,
@@ -695,49 +714,93 @@ impl Workbench {
             let mut picked = None;
             ui.area(Layer::Popup, area, |ui| {
                 let _ = ui.interact(area, editor_id.with("completion-bg"), Sense::HOVER);
+                ui.painter().shadow(
+                    area,
+                    6.0,
+                    vec2(0.0, 10.0),
+                    28.0,
+                    Color32::from_black_alpha(120),
+                );
                 ui.painter().rect(
                     area,
                     6.0,
                     theme::POPOVER,
                     Stroke::new(1.0, theme::BORDER_STRONG),
                 );
-                for (index, item) in open.items.iter().enumerate() {
-                    let r = Rect::from_min_size(
-                        pos2(area.left() + 4.0, area.top() + 4.0 + index as f32 * item_h),
-                        vec2(size.x - 8.0, item_h),
-                    );
-                    let id = editor_id.with(("completion", index));
-                    let resp = ui.interact(r, id, Sense::CLICK.unfocusable());
-                    let selected = index == open.selected;
-                    ui.a11y_with(|| {
-                        let mut node = Node::new(id.0, Role::ListItem, item, r);
-                        node.selected = Some(selected);
-                        node
+                let inner = area.shrink(4.0);
+                let mut list_ui = ui.child(inner, Dir::Down);
+                list_ui.spacing.y = 0.0;
+                ScrollArea::vertical(completion_scroll_id)
+                    .max_height(inner.height())
+                    .show_rows(&mut list_ui, item_h, open.items.len(), |ui, range| {
+                        for index in range {
+                            let item = &open.items[index];
+                            let r = ui.allocate(vec2(ui.available_width(), item_h));
+                            let id = editor_id.with(("completion", index));
+                            let resp = ui.interact(r, id, Sense::CLICK.unfocusable());
+                            let selected = index == open.selected;
+                            ui.a11y_with(|| {
+                                let name = if item.detail.is_empty() {
+                                    item.label.clone()
+                                } else {
+                                    format!("{} ({})", item.label, item.detail)
+                                };
+                                let mut node = Node::new(id.0, Role::ListItem, name, r);
+                                node.selected = Some(selected);
+                                node
+                            });
+                            let mut p = ui.painter();
+                            if selected {
+                                p.rect_filled(r, 4.0, theme::ACCENT_STRONG);
+                            } else if resp.hovered {
+                                p.rect_filled(r, 4.0, Color32::from_white_alpha(16));
+                            }
+                            let detail_max = (r.width() * 0.42).max(60.0);
+                            let detail_w = if item.detail.is_empty() {
+                                0.0
+                            } else {
+                                p.fonts().width(&item.detail, detail_font).min(detail_max)
+                            };
+                            let label_max = (r.width()
+                                - 16.0
+                                - if detail_w > 0.0 { detail_w + 10.0 } else { 0.0 })
+                            .max(40.0);
+                            p.text_truncated(
+                                r.left() + 8.0,
+                                r.center().y,
+                                &item.label,
+                                font,
+                                if selected {
+                                    Color32::WHITE
+                                } else {
+                                    theme::TEXT
+                                },
+                                label_max,
+                            );
+                            if !item.detail.is_empty() {
+                                p.text_truncated(
+                                    r.right() - 8.0 - detail_w,
+                                    r.center().y,
+                                    &item.detail,
+                                    detail_font,
+                                    if selected {
+                                        Color32::from_white_alpha(200)
+                                    } else {
+                                        theme::FAINT
+                                    },
+                                    detail_max,
+                                );
+                            }
+                            if resp.pressed || resp.clicked {
+                                picked = Some(index);
+                            }
+                        }
                     });
-                    let mut p = ui.painter();
-                    if selected || resp.hovered {
-                        p.rect_filled(r, 5.0, theme::ACCENT_STRONG);
-                    }
-                    p.text_mid(
-                        r.left() + 8.0,
-                        r.center().y,
-                        item,
-                        font,
-                        if selected || resp.hovered {
-                            Color32::WHITE
-                        } else {
-                            theme::TEXT
-                        },
-                    );
-                    if resp.pressed || resp.clicked {
-                        picked = Some(index);
-                    }
-                }
             });
             if let Some(index) = picked
                 && open.start <= to
                 && tab.sql.is_char_boundary(open.start)
-                && let Some(word) = open.items.get(index).cloned()
+                && let Some(word) = open.items.get(index).map(|i| i.insert_text.clone())
             {
                 EditState::with_mut(ui, editor_id, |st| {
                     st.replace_range(&mut tab.sql, open.start..to, &word);

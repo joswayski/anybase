@@ -7,7 +7,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use dbm_core::models::DatabaseEngine;
-use dbm_core::sql_text::{ExecutionKind, TokenKind, completions, execution_target, highlight};
+use dbm_core::sql_complete::{CompletionItem, complete as complete_sql};
+use dbm_core::sql_text::{ExecutionKind, TokenKind, execution_target, highlight};
 use gtk::prelude::*;
 
 use crate::app::{App, set_text};
@@ -66,9 +67,10 @@ pub struct QueryView {
     grid: ResultGrid,
     table: RefCell<Option<Rc<TableView>>>,
     completion: gtk::Popover,
+    completion_scroller: gtk::ScrolledWindow,
     completion_list: gtk::ListBox,
-    /// The open completion: where the word starts (bytes) and its items.
-    completion_state: RefCell<Option<(usize, Vec<String>)>>,
+    /// The open completion: replacement range (bytes) and its items.
+    completion_state: RefCell<Option<(usize, usize, Vec<CompletionItem>)>>,
     /// Set while the view writes the buffer itself.
     writing: Cell<bool>,
     /// Coalesces highlight / active-statement / run-button updates per idle turn.
@@ -310,12 +312,21 @@ impl QueryView {
         let completion_list = gtk::ListBox::new();
         completion_list.add_css_class("completion");
         completion_list.set_selection_mode(gtk::SelectionMode::Single);
+        let completion_scroller = gtk::ScrolledWindow::new();
+        completion_scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
+        completion_scroller.set_vscrollbar_policy(gtk::PolicyType::Automatic);
+        completion_scroller.set_propagate_natural_height(true);
+        completion_scroller.set_propagate_natural_width(true);
+        completion_scroller.set_min_content_width(240);
+        completion_scroller.set_max_content_width(420);
+        completion_scroller.set_max_content_height(224);
+        completion_scroller.set_child(Some(&completion_list));
         let completion = gtk::Popover::new();
         completion.set_has_arrow(false);
         completion.set_autohide(false);
         completion.set_can_focus(false);
         completion.set_position(gtk::PositionType::Bottom);
-        completion.set_child(Some(&completion_list));
+        completion.set_child(Some(&completion_scroller));
         completion.set_parent(&editor);
         ui::release_when_closed(&completion);
         let start_iter = buffer.start_iter();
@@ -365,6 +376,7 @@ impl QueryView {
             grid,
             table: RefCell::new(None),
             completion,
+            completion_scroller,
             completion_list,
             completion_state: RefCell::new(None),
             writing: Cell::new(false),
@@ -458,7 +470,7 @@ impl QueryView {
             let (from, to) = view.selection_bytes(&text);
             let typed = !view.writing.get();
             if typed {
-                view.refine_completion(&text, from, to);
+                view.refine_completion(&handle, &text, from, to, false);
             }
             view.buffer_revision
                 .set(view.buffer_revision.get().wrapping_add(1));
@@ -499,6 +511,15 @@ impl QueryView {
                         state.run_query(tab_id, sql, false, false);
                     }
                 });
+                return gtk::glib::Propagation::Stop;
+            }
+            if control && key == gtk::gdk::Key::space {
+                let text = view
+                    .buffer
+                    .text(&view.buffer.start_iter(), &view.buffer.end_iter(), false)
+                    .to_string();
+                let (from, to) = view.selection_bytes(&text);
+                view.refine_completion(&handle, &text, from, to, true);
                 return gtk::glib::Propagation::Stop;
             }
             if view.completion_key(key) {
@@ -875,37 +896,37 @@ impl QueryView {
 
     // ---- completion -----------------------------------------------------
 
-    /// Opens or refines keyword completion after typing an identifier.
-    fn refine_completion(&self, text: &str, from: usize, to: usize) {
+    /// Opens or refines schema-aware completion at the cursor.
+    fn refine_completion(&self, app: &App, text: &str, from: usize, to: usize, explicit: bool) {
         if from != to {
             self.close_completion();
             return;
         }
-        let start = completion_word_start(text, to);
-        let to = text.floor_char_boundary(to.min(text.len()));
-        let prefix = &text[start..to];
-        let typed_letter = prefix
-            .chars()
-            .last()
-            .is_some_and(|c| c.is_ascii_alphabetic());
-        let mut items = if prefix.len() >= 2 && typed_letter {
-            completions(self.engine, prefix)
-        } else {
-            Vec::new()
-        };
-        items.truncate(12);
-        if items.is_empty() {
+        let catalog = app.state.try_borrow().ok().and_then(|state| {
+            let profile_id = state.tab(self.tab_id)?.profile_id;
+            state.catalogs.get(&profile_id).cloned()
+        });
+        let Some(result) = complete_sql(self.engine, text, to, catalog.as_deref(), explicit) else {
             self.close_completion();
             return;
-        }
+        };
         ui::clear_list(&self.completion_list);
-        for item in &items {
-            let label = ui::label(item, &[]);
-            self.completion_list.append(&label);
+        for item in &result.items {
+            let row = ui::hbox(12);
+            let name = ui::ellipsized(&item.label, &["completion-label"]);
+            name.set_hexpand(true);
+            row.append(&name);
+            if !item.detail.is_empty() {
+                let detail = ui::ellipsized(&item.detail, &["completion-detail"]);
+                detail.set_xalign(1.0);
+                row.append(&detail);
+            }
+            self.completion_list.append(&row);
         }
         if let Some(row) = self.completion_list.row_at_index(0) {
             self.completion_list.select_row(Some(&row));
         }
+        self.completion_scroller.vadjustment().set_value(0.0);
         let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
         let location = self.editor.iter_location(&cursor);
         let (x, y) = self.editor.buffer_to_window_coords(
@@ -915,7 +936,8 @@ impl QueryView {
         );
         self.completion
             .set_pointing_to(Some(&gtk::gdk::Rectangle::new(x, y, 1, location.height())));
-        *self.completion_state.borrow_mut() = Some((start, items));
+        *self.completion_state.borrow_mut() =
+            Some((result.replace_from, result.replace_to, result.items));
         self.completion.popup();
     }
 
@@ -930,7 +952,7 @@ impl QueryView {
             .completion_state
             .borrow()
             .as_ref()
-            .map(|(_, i)| i.len())
+            .map(|(_, _, i)| i.len())
         else {
             return false;
         };
@@ -941,6 +963,18 @@ impl QueryView {
         let select = |index: usize| {
             if let Some(row) = self.completion_list.row_at_index(index as i32) {
                 self.completion_list.select_row(Some(&row));
+                if let Some(bounds) = row.compute_bounds(&self.completion_list) {
+                    let adj = self.completion_scroller.vadjustment();
+                    let top = f64::from(bounds.y());
+                    let bottom = top + f64::from(bounds.height());
+                    let view_top = adj.value();
+                    let view_bottom = view_top + adj.page_size();
+                    if top < view_top {
+                        adj.set_value(top);
+                    } else if bottom > view_bottom {
+                        adj.set_value((bottom - adj.page_size()).max(0.0));
+                    }
+                }
             }
         };
         match key {
@@ -956,11 +990,11 @@ impl QueryView {
     }
 
     fn accept_completion(&self, index: usize) {
-        let Some((start, items)) = self.completion_state.borrow_mut().take() else {
+        let Some((start, _, items)) = self.completion_state.borrow_mut().take() else {
             return;
         };
         self.completion.popdown();
-        let Some(word) = items.get(index) else { return };
+        let Some(item) = items.get(index) else { return };
         let text = self
             .buffer
             .text(&self.buffer.start_iter(), &self.buffer.end_iter(), false)
@@ -977,7 +1011,7 @@ impl QueryView {
         self.writing.set(true);
         self.buffer.begin_user_action();
         self.buffer.delete(&mut from, &mut end);
-        self.buffer.insert(&mut from, word);
+        self.buffer.insert(&mut from, &item.insert_text);
         self.buffer.end_user_action();
         self.writing.set(false);
         self.editor.grab_focus();
@@ -1249,6 +1283,7 @@ fn build_history_row(entry: &dbm_core::models::QueryHistoryEntry) -> gtk::ListBo
 /// Byte offset where the ASCII identifier immediately preceding `to` begins.
 /// Uses UTF-8 character lengths so multibyte characters before the cursor
 /// never split a UTF-8 sequence.
+#[cfg(test)]
 fn completion_word_start(text: &str, to: usize) -> usize {
     let to = text.floor_char_boundary(to.min(text.len()));
     text[..to]

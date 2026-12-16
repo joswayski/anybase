@@ -5,11 +5,11 @@ use std::time::{Duration, Instant};
 use crate::error::{AppError, AppResult};
 use crate::export::RowSink;
 use crate::models::{
-    COUNTED_ROWS_LIMIT, ConnectionProfile, DatabaseEngine, DatabaseRef, EditableQueryResult,
-    FilterCondition, FilterOperator, MutationBatch, MutationResult, OrderSpec, QueryColumn,
-    QueryResponse, RowMutation, SchemaNode, TableColumn, TableMetadata, TablePage,
-    TablePageRequest, TlsMode, build_editable_query_result, escape_like, is_editable_query_sql,
-    is_mutating_sql, json_integer, page_total,
+    COUNTED_ROWS_LIMIT, CompletionCatalog, CompletionColumn, CompletionTable, ConnectionProfile,
+    DatabaseEngine, DatabaseRef, EditableQueryResult, FilterCondition, FilterOperator,
+    MutationBatch, MutationResult, OrderSpec, QueryColumn, QueryResponse, RowMutation, SchemaNode,
+    TableColumn, TableMetadata, TablePage, TablePageRequest, TlsMode, build_editable_query_result,
+    escape_like, is_editable_query_sql, is_mutating_sql, json_integer, page_total,
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures_util::TryStreamExt;
@@ -152,6 +152,107 @@ impl PgSession {
             }
         }
         Ok(schemas)
+    }
+
+    pub async fn completion_catalog(&self) -> AppResult<CompletionCatalog> {
+        const MAX_COMPLETION_COLUMNS: i64 = 50_000;
+        let (search_path_rows, schema_rows, rel_rows, col_rows) = futures_util::future::try_join4(
+            self.client.query("SELECT current_schemas(false)", &[]),
+            self.client.query(
+                "SELECT nspname
+                     FROM pg_namespace
+                     WHERE nspname NOT LIKE 'pg\\_%'
+                       AND nspname <> 'information_schema'
+                     ORDER BY nspname",
+                &[],
+            ),
+            self.client.query(
+                "SELECT n.nspname, c.relname, c.relkind::text
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                       AND n.nspname NOT LIKE 'pg\\_%'
+                       AND n.nspname <> 'information_schema'
+                     ORDER BY n.nspname, c.relname",
+                &[],
+            ),
+            self.client.query(
+                "SELECT n.nspname,
+                            c.relname,
+                            a.attname::text,
+                            CASE
+                                WHEN t.typtype IN ('e', 'd') THEN t.typname::text
+                                ELSE pg_catalog.format_type(a.atttypid, -1)
+                            END
+                     FROM pg_attribute a
+                     JOIN pg_class c ON c.oid = a.attrelid
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     JOIN pg_type t ON t.oid = a.atttypid
+                     WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                       AND n.nspname NOT LIKE 'pg\\_%'
+                       AND n.nspname <> 'information_schema'
+                       AND a.attnum > 0
+                       AND NOT a.attisdropped
+                     ORDER BY n.nspname, c.relname, a.attnum
+                     LIMIT $1",
+                &[&MAX_COMPLETION_COLUMNS],
+            ),
+        )
+        .await?;
+
+        let mut default_schemas: Vec<String> = search_path_rows
+            .first()
+            .and_then(|row| row.try_get::<_, Vec<String>>(0).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|name| !name.starts_with("pg_") && name != "information_schema")
+            .collect();
+        if default_schemas.is_empty() {
+            default_schemas.push("public".into());
+        }
+
+        let schemas = schema_rows
+            .into_iter()
+            .map(|row| row.try_get::<_, String>(0).map_err(AppError::from))
+            .collect::<AppResult<Vec<_>>>()?;
+
+        let mut tables = Vec::with_capacity(rel_rows.len());
+        let mut table_index = HashMap::with_capacity(rel_rows.len());
+        for row in rel_rows {
+            let schema: String = row.try_get(0)?;
+            let name: String = row.try_get(1)?;
+            let relkind: String = row.try_get(2)?;
+            let idx = tables.len();
+            table_index.insert((schema.clone(), name.clone()), idx);
+            tables.push(CompletionTable {
+                schema,
+                name,
+                kind: if relkind == "v" || relkind == "m" {
+                    "view".into()
+                } else {
+                    "table".into()
+                },
+                columns: Vec::new(),
+            });
+        }
+
+        for row in col_rows {
+            let schema: String = row.try_get(0)?;
+            let table: String = row.try_get(1)?;
+            let name: String = row.try_get(2)?;
+            let data_type: String = row.try_get(3)?;
+            if let Some(&idx) = table_index.get(&(schema, table)) {
+                tables[idx]
+                    .columns
+                    .push(CompletionColumn { name, data_type });
+            }
+        }
+
+        Ok(CompletionCatalog {
+            schemas,
+            default_schemas,
+            tables,
+        })
     }
 
     pub async fn table_metadata(&self, schema: &str, table: &str) -> AppResult<TableMetadata> {

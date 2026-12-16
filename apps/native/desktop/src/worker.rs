@@ -13,8 +13,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use dbm_core::demo::{self, DemoStore, profile_from_input};
 use dbm_core::models::{
-    ConnectionProfile, MutationBatch, MutationResult, QueryHistoryEntry, QueryRequest,
-    QueryResponse, SaveProfileInput, SchemaNode, TablePage, TablePageRequest, WorkspaceInfo,
+    CompletionCatalog, ConnectionProfile, MutationBatch, MutationResult, QueryHistoryEntry,
+    QueryRequest, QueryResponse, SaveProfileInput, SchemaNode, TablePage, TablePageRequest,
+    WorkspaceInfo,
 };
 use dbm_core::session::DbSession;
 use dbm_core::state::AppState;
@@ -33,6 +34,7 @@ pub enum Command {
     SwitchDatabase(Uuid, String),
     Disconnect(Uuid),
     Schema(Uuid),
+    CompletionCatalog(Uuid),
     Query(QueryRequest),
     History(Uuid, String),
     Table(TablePageRequest),
@@ -65,7 +67,8 @@ impl Command {
             | Self::Connect(id)
             | Self::SwitchDatabase(id, _)
             | Self::Disconnect(id)
-            | Self::Schema(id) => Lane::Profile(*id),
+            | Self::Schema(id)
+            | Self::CompletionCatalog(id) => Lane::Profile(*id),
             Self::Query(request) => Lane::Profile(request.profile_id),
             Self::Table(request) => Lane::Profile(request.profile_id),
             Self::Mutate(batch) => Lane::Profile(batch.profile_id),
@@ -93,6 +96,7 @@ pub enum Payload {
     Workspace(WorkspaceInfo),
     Disconnected(Uuid),
     Schema(Uuid, Vec<SchemaNode>),
+    CompletionCatalog(Uuid, CompletionCatalog),
     Query(QueryResponse),
     History(Uuid, String, Vec<QueryHistoryEntry>),
     Table(TablePage),
@@ -364,6 +368,13 @@ async fn execute_live(state: &Arc<AppState>, command: Command) -> Result<Payload
                 .await
                 .map_err(string_error)?,
         ),
+        Command::CompletionCatalog(id) => Payload::CompletionCatalog(
+            id,
+            state
+                .with_session_retry(id, |s| async move { s.completion_catalog().await })
+                .await
+                .map_err(string_error)?,
+        ),
         Command::Query(request) => {
             Payload::Query(state.run_query(request).await.map_err(string_error)?)
         }
@@ -481,6 +492,9 @@ impl DemoBackend {
             }
             Command::Disconnect(id) => Payload::Disconnected(id),
             Command::Schema(id) => Payload::Schema(id, store.schema_tree(id)),
+            Command::CompletionCatalog(id) => {
+                Payload::CompletionCatalog(id, store.completion_catalog(id))
+            }
             Command::Query(request) => Payload::Query(store.run_query(&request)),
             Command::History(id, database) => {
                 Payload::History(id, database, store.history(id, 100))

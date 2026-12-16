@@ -8,16 +8,268 @@ protocol QueryHost: TableHost {
     func isRunning(_ tab: WorkTab) -> String?
 }
 
+/// Scrollable Graphite completion list drawn inside `CompletionPopup`.
+private final class CompletionListView: NSView {
+    static let rowHeight: CGFloat = 24
+    static let maxVisibleRows: Int = 9
+
+    var items: [Helpers.CompletionItem] = [] {
+        didSet {
+            selectedIndex = 0
+            hoveredIndex = -1
+            let height = max(Self.rowHeight, CGFloat(items.count) * Self.rowHeight)
+            frame = NSRect(x: 0, y: 0, width: bounds.width, height: height)
+            needsDisplay = true
+        }
+    }
+    var selectedIndex: Int = 0
+    private var hoveredIndex: Int = -1
+    var onPick: ((Int) -> Void)?
+
+    private static let labelAttributes: [NSAttributedString.Key: Any] = [
+        .font: Graphite.mono(12.5),
+        .foregroundColor: Graphite.text,
+        .paragraphStyle: Graphite.truncateLeft,
+    ]
+    private static let selectedLabelAttributes: [NSAttributedString.Key: Any] = [
+        .font: Graphite.mono(12.5),
+        .foregroundColor: NSColor.white,
+        .paragraphStyle: Graphite.truncateLeft,
+    ]
+    private static let detailAttributes: [NSAttributedString.Key: Any] = [
+        .font: Graphite.mono(11),
+        .foregroundColor: Graphite.faint,
+        .paragraphStyle: Graphite.truncateRight,
+    ]
+    private static let selectedDetailAttributes: [NSAttributedString.Key: Any] = [
+        .font: Graphite.mono(11),
+        .foregroundColor: NSColor(white: 1, alpha: 0.78),
+        .paragraphStyle: Graphite.truncateRight,
+    ]
+
+    override var isFlipped: Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    func select(_ index: Int) {
+        guard !items.isEmpty else { return }
+        let count = items.count
+        let next = ((index % count) + count) % count
+        if next != selectedIndex {
+            let old = selectedIndex
+            selectedIndex = next
+            setNeedsDisplay(rowRect(old))
+            setNeedsDisplay(rowRect(next))
+        }
+        scrollToVisible(rowRect(selectedIndex))
+    }
+
+    private func rowRect(_ index: Int) -> NSRect {
+        NSRect(x: 0, y: CGFloat(index) * Self.rowHeight, width: bounds.width, height: Self.rowHeight)
+    }
+
+    private func rowIndex(at point: NSPoint) -> Int? {
+        guard point.y >= 0 else { return nil }
+        let idx = Int(point.y / Self.rowHeight)
+        return idx >= 0 && idx < items.count ? idx : nil
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let next = rowIndex(at: point) ?? -1
+        if next != hoveredIndex {
+            let old = hoveredIndex
+            hoveredIndex = next
+            if old >= 0 { setNeedsDisplay(rowRect(old)) }
+            if next >= 0 { setNeedsDisplay(rowRect(next)) }
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if hoveredIndex >= 0 {
+            let old = hoveredIndex
+            hoveredIndex = -1
+            setNeedsDisplay(rowRect(old))
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if let idx = rowIndex(at: point) {
+            selectedIndex = idx
+            onPick?(idx)
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !items.isEmpty else { return }
+        let first = max(0, Int(floor(dirtyRect.minY / Self.rowHeight)))
+        let last = min(items.count - 1, Int(ceil(dirtyRect.maxY / Self.rowHeight)))
+        guard first <= last else { return }
+        let width = bounds.width
+        for index in first...last {
+            let item = items[index]
+            let rect = rowRect(index)
+            let isSelected = index == selectedIndex
+            if isSelected {
+                Graphite.accentStrong.setFill()
+                NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).fill()
+            } else if index == hoveredIndex {
+                Graphite.hoverWash.setFill()
+                NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).fill()
+            }
+            let detail = item.detail as NSString
+            let detailMax = max(60, width * 0.42)
+            let detailWidth: CGFloat = item.detail.isEmpty
+                ? 0
+                : min(detailMax, ceil(detail.size(withAttributes: Self.detailAttributes).width))
+            let labelWidth = max(40, width - 16 - (detailWidth > 0 ? detailWidth + 10 : 0))
+            let labelRect = NSRect(x: 8, y: rect.minY + 4, width: labelWidth, height: 16)
+            (item.label as NSString).draw(
+                in: labelRect,
+                withAttributes: isSelected ? Self.selectedLabelAttributes : Self.labelAttributes
+            )
+            if detailWidth > 0 {
+                let detailRect = NSRect(x: width - 8 - detailWidth, y: rect.minY + 5, width: detailWidth, height: 15)
+                detail.draw(
+                    in: detailRect,
+                    withAttributes: isSelected ? Self.selectedDetailAttributes : Self.detailAttributes
+                )
+            }
+        }
+    }
+}
+
+/// Non-activating Graphite popover floating beside the SQL editor caret.
+private final class CompletionPopup {
+    private let panel: NSPanel
+    private let scrollView: NSScrollView
+    private let listView: CompletionListView
+    private weak var attachedParent: NSWindow?
+
+    var isOpen: Bool { panel.isVisible }
+    var selectedIndex: Int { listView.selectedIndex }
+    var onPick: ((Int) -> Void)? {
+        get { listView.onPick }
+        set { listView.onPick = newValue }
+    }
+
+    init() {
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 120),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: true
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = true
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.level = .popUpMenu
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 120))
+        container.wantsLayer = true
+        container.autoresizingMask = [.width, .height]
+        container.layer?.backgroundColor = Graphite.popover.cgColor
+        container.layer?.borderColor = Graphite.borderStrong.cgColor
+        container.layer?.borderWidth = 1
+        container.layer?.cornerRadius = 6
+        container.layer?.masksToBounds = true
+
+        let listView = CompletionListView(frame: NSRect(x: 0, y: 0, width: 312, height: 24))
+        let scrollView = NSScrollView(frame: NSRect(x: 4, y: 4, width: 312, height: 112))
+        scrollView.autoresizingMask = [.width, .height]
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.documentView = listView
+
+        container.addSubview(scrollView)
+        panel.contentView = container
+
+        self.panel = panel
+        self.scrollView = scrollView
+        self.listView = listView
+    }
+
+    deinit {
+        close()
+    }
+
+    func show(items: [Helpers.CompletionItem], caretScreenRect: NSRect, parent: NSWindow) {
+        let visibleRows = min(items.count, CompletionListView.maxVisibleRows)
+        let popupWidth: CGFloat = 320
+        let popupHeight = CGFloat(visibleRows) * CompletionListView.rowHeight + 8
+        let screenFrame = (parent.screen ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let pad: CGFloat = 6
+        let x = min(
+            max(caretScreenRect.minX, screenFrame.minX + pad),
+            max(screenFrame.minX + pad, screenFrame.maxX - popupWidth - pad)
+        )
+        let belowY = caretScreenRect.minY - popupHeight - 2
+        let aboveY = caretScreenRect.maxY + 2
+        let y: CGFloat
+        if belowY >= screenFrame.minY + pad {
+            y = belowY
+        } else if aboveY + popupHeight <= screenFrame.maxY - pad {
+            y = aboveY
+        } else {
+            y = max(screenFrame.minY + pad, min(belowY, screenFrame.maxY - popupHeight - pad))
+        }
+        panel.setFrame(NSRect(x: x, y: y, width: popupWidth, height: popupHeight), display: true)
+        listView.frame = NSRect(x: 0, y: 0, width: popupWidth - 8, height: CGFloat(items.count) * CompletionListView.rowHeight)
+        listView.items = items
+        scrollView.documentView?.scroll(.zero)
+        if attachedParent !== parent {
+            if let old = attachedParent { old.removeChildWindow(panel) }
+            parent.addChildWindow(panel, ordered: .above)
+            attachedParent = parent
+        }
+        panel.orderFront(nil)
+    }
+
+    func moveSelection(by delta: Int) {
+        listView.select(listView.selectedIndex + delta)
+    }
+
+    func close() {
+        if let parent = attachedParent {
+            parent.removeChildWindow(panel)
+            attachedParent = nil
+        }
+        if panel.isVisible {
+            panel.orderOut(nil)
+        }
+    }
+}
+
 /// SQL/Redis editor: shared-core highlighting, the statement Command+Enter
-/// would run outlined, and keyword completion as you type.
+/// would run outlined, and schema-aware completion as you type.
 final class SQLTextView: NSTextView {
     var engine = Engine.postgres
+    var profileID: String?
     var onRun: (() -> Void)?
     var onChange: (() -> Void)?
     var onActiveStatementUpdated: (() -> Void)?
     private(set) var activeRange: NSRange?
-    private var completing = false
-    private var cachedCompletion: (range: NSRange, items: [String])?
+    private let completionPopup = CompletionPopup()
+    private var activeCompletion: Helpers.CompletionResult?
+    private var isApplyingCompletion = false
+    private var textChangedInKeyDown = false
+    private var completionWired = false
     private var lastCurrentLineRect: NSRect?
     private var editVersion: UInt64 = 0
     private var cachedTargetKey: (engine: Engine, editVersion: UInt64, selection: NSRange)?
@@ -46,34 +298,137 @@ final class SQLTextView: NSTextView {
 
     override func didChangeText() {
         editVersion &+= 1
+        textChangedInKeyDown = true
         super.didChangeText()
     }
 
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags.contains(.command), event.keyCode == 36 || event.keyCode == 76 {
+            dismissCompletion()
             onRun?()
             return
         }
         if flags == .control, event.charactersIgnoringModifiers == " " {
-            complete(nil)
+            updateCompletion(explicit: true)
             return
         }
-        super.keyDown(with: event)
-        if let characters = event.characters, characters.count == 1, characters.first!.isLetter, flags.isDisjoint(with: [.command, .control]) {
-            let range = rangeForUserCompletion
-            let prefix = range.location == NSNotFound ? "" : rawNSString.substring(with: range)
-            // Only open the list when something matches, so typing never beeps.
-            if range.length >= 2, !completing {
-                let items = Helpers.completions(engine: engine, prefix: prefix)
-                if !items.isEmpty {
-                    cachedCompletion = (range, items)
-                    completing = true
-                    complete(nil)
-                    completing = false
-                    cachedCompletion = nil
-                }
+        if completionPopup.isOpen {
+            if event.keyCode == 53 { // Escape
+                dismissCompletion()
+                return
             }
+            if event.keyCode == 125 { // Down Arrow
+                completionPopup.moveSelection(by: 1)
+                return
+            }
+            if event.keyCode == 126 { // Up Arrow
+                completionPopup.moveSelection(by: -1)
+                return
+            }
+            if (event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 48),
+               flags.isDisjoint(with: [.command, .control, .option]) {
+                acceptCompletion(at: completionPopup.selectedIndex)
+                return
+            }
+        }
+        textChangedInKeyDown = false
+        super.keyDown(with: event)
+        if textChangedInKeyDown {
+            if flags.isDisjoint(with: [.command, .control]) {
+                updateCompletion(explicit: false)
+            } else {
+                dismissCompletion()
+            }
+        } else {
+            dismissCompletion()
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        dismissCompletion()
+        super.mouseDown(with: event)
+    }
+
+    override func resignFirstResponder() -> Bool {
+        dismissCompletion()
+        return super.resignFirstResponder()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            dismissCompletion()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    func dismissCompletion() {
+        activeCompletion = nil
+        completionPopup.close()
+    }
+
+    private func updateCompletion(explicit: Bool) {
+        guard !isApplyingCompletion, let window else {
+            dismissCompletion()
+            return
+        }
+        if !completionWired {
+            completionWired = true
+            completionPopup.onPick = { [weak self] index in
+                self?.acceptCompletion(at: index)
+            }
+        }
+        let selection = selectedRange()
+        guard selection.length == 0 else {
+            dismissCompletion()
+            return
+        }
+        guard let result = Helpers.completeSql(
+            profileID: profileID,
+            engine: engine,
+            text: string,
+            cursor: selection.location,
+            explicit: explicit
+        ) else {
+            dismissCompletion()
+            return
+        }
+        activeCompletion = result
+        let caretRect = caretScreenRect(at: selection.location, in: window)
+        completionPopup.show(items: result.items, caretScreenRect: caretRect, parent: window)
+    }
+
+    private func caretScreenRect(at location: Int, in window: NSWindow) -> NSRect {
+        let clamped = min(max(0, location), rawNSString.length)
+        let rect = firstRect(forCharacterRange: NSRange(location: clamped, length: 0), actualRange: nil)
+        if rect != .zero {
+            return rect
+        }
+        if let line = currentLineRect {
+            let inWindow = convert(NSRect(x: textContainerOrigin.x, y: line.minY, width: 1, height: line.height), to: nil)
+            return window.convertToScreen(inWindow)
+        }
+        let fallback = convert(NSRect(x: textContainerOrigin.x, y: textContainerOrigin.y, width: 1, height: 18), to: nil)
+        return window.convertToScreen(fallback)
+    }
+
+    private func acceptCompletion(at index: Int) {
+        guard let result = activeCompletion, result.items.indices.contains(index) else {
+            dismissCompletion()
+            return
+        }
+        let item = result.items[index]
+        let replaceRange = result.replaceRange
+        dismissCompletion()
+        guard replaceRange.location != NSNotFound,
+              NSMaxRange(replaceRange) <= rawNSString.length else { return }
+        isApplyingCompletion = true
+        defer { isApplyingCompletion = false }
+        if shouldChangeText(in: replaceRange, replacementString: item.insertText) {
+            replaceCharacters(in: replaceRange, with: item.insertText)
+            didChangeText()
+            let newCursor = replaceRange.location + (item.insertText as NSString).length
+            setSelectedRange(NSRange(location: newCursor, length: 0))
         }
     }
 
@@ -195,14 +550,6 @@ final class SQLTextView: NSTextView {
         let glyph = layoutManager.glyphIndexForCharacter(at: min(location, max(0, text.length - 1)))
         let line = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
         return NSRect(x: 0, y: line.minY + origin.y, width: bounds.width, height: line.height)
-    }
-
-    override func completions(forPartialWordRange charRange: NSRange, indexOfSelectedItem index: UnsafeMutablePointer<Int>) -> [String]? {
-        index.pointee = -1
-        if let cached = cachedCompletion, NSEqualRanges(cached.range, charRange) {
-            return cached.items
-        }
-        return Helpers.completions(engine: engine, prefix: rawNSString.substring(with: charRange))
     }
 
     func scheduleRehighlight() {
@@ -597,6 +944,7 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
         runButton.minHeight = 30
 
         editor.engine = engine
+        editor.profileID = tab.profileID
         editor.delegate = self
         editor.isRichText = false
         editor.allowsUndo = true
@@ -917,12 +1265,8 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
         updateEditorActions()
     }
 
-    func textView(_ textView: NSTextView, completions words: [String], forPartialWordRange charRange: NSRange,
-                  indexOfSelectedItem index: UnsafeMutablePointer<Int>?) -> [String] {
-        words
-    }
-
     private func load(sql: String) {
+        editor.dismissCompletion()
         editor.string = sql
         editor.bumpEditVersion()
         tab.sql = sql

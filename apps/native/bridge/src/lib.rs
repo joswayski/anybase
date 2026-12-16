@@ -13,7 +13,7 @@ use std::ffi::CStr;
 use std::ffi::{CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use dbm_core::{
@@ -22,10 +22,11 @@ use dbm_core::{
     demo::{self, DemoStore, profile_from_input},
     export::{export_csv, export_table},
     models::{
-        DatabaseEngine, MutationBatch, QueryRequest, SaveProfileInput, SchemaNode, TableColumn,
-        TablePageRequest, TlsMode, WorkspaceInfo,
+        CompletionCatalog, DatabaseEngine, MutationBatch, QueryRequest, SaveProfileInput,
+        SchemaNode, TableColumn, TableMetadata, TablePageRequest, TlsMode, WorkspaceInfo,
     },
     session::DbSession,
+    sql_complete::{CompletionItem, complete as complete_sql},
     sql_text::{
         ExecutionKind, TokenKind, Utf16Offsets, byte_to_utf16, completions, csv_document,
         describe_schema_refresh, execution_target, highlight, inline_diff, requires_confirmation,
@@ -85,6 +86,71 @@ struct Utf16Token {
 struct SchemaRefreshSummary {
     changed: bool,
     message: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogSummary {
+    tables: usize,
+    columns: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Utf16CompletionResult {
+    replace_from: usize,
+    replace_to: usize,
+    items: Vec<CompletionItem>,
+}
+
+/// Cached schema/column catalogs keyed by profile ID so keystroke completions
+/// run entirely in Rust without serializing the catalog across the C ABI.
+static COMPLETION_CATALOGS: LazyLock<RwLock<HashMap<Uuid, Arc<CompletionCatalog>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn set_completion_catalog(profile_id: Uuid, catalog: CompletionCatalog) -> CatalogSummary {
+    let summary = CatalogSummary {
+        tables: catalog.tables.len(),
+        columns: catalog.tables.iter().map(|t| t.columns.len()).sum(),
+    };
+    if let Ok(mut guard) = COMPLETION_CATALOGS.write() {
+        guard.insert(profile_id, Arc::new(catalog));
+    }
+    summary
+}
+
+fn seed_completion_catalog_from_tree(profile_id: Uuid, tree: &[SchemaNode]) {
+    if let Ok(mut guard) = COMPLETION_CATALOGS.write()
+        && !guard.contains_key(&profile_id)
+    {
+        guard.insert(
+            profile_id,
+            Arc::new(CompletionCatalog::from_schema_tree(tree)),
+        );
+    }
+}
+
+fn merge_completion_table_metadata(profile_id: Uuid, metadata: &TableMetadata) {
+    if let Ok(mut guard) = COMPLETION_CATALOGS.write()
+        && let Some(existing) = guard.get_mut(&profile_id)
+    {
+        let mut updated = (**existing).clone();
+        updated.merge_table_metadata(metadata);
+        *existing = Arc::new(updated);
+    }
+}
+
+fn clear_completion_catalog(profile_id: Uuid) {
+    if let Ok(mut guard) = COMPLETION_CATALOGS.write() {
+        guard.remove(&profile_id);
+    }
+}
+
+fn get_completion_catalog(profile_id: Uuid) -> Option<Arc<CompletionCatalog>> {
+    COMPLETION_CATALOGS
+        .read()
+        .ok()
+        .and_then(|guard| guard.get(&profile_id).cloned())
 }
 
 fn ok_json<T: Serialize>(value: T) -> Result<Vec<u8>, String> {
@@ -187,6 +253,9 @@ enum Request {
     LoadSchemaTree {
         profile_id: Uuid,
     },
+    LoadCompletionCatalog {
+        profile_id: Uuid,
+    },
     LoadTablePage {
         request: TablePageRequest,
     },
@@ -257,6 +326,14 @@ enum Request {
     Completions {
         engine: DatabaseEngine,
         prefix: String,
+    },
+    CompleteSql {
+        profile_id: Option<Uuid>,
+        engine: DatabaseEngine,
+        text: String,
+        cursor: usize,
+        #[serde(default)]
+        explicit: bool,
     },
     DescribeSchemaRefresh {
         previous: Vec<SchemaNode>,
@@ -446,6 +523,28 @@ fn parse_request(bytes: &[u8]) -> Result<Request, serde_json::Error> {
             let wire: Wire = serde_json::from_slice(bytes)?;
             Ok(Request::Query {
                 request: wire.request,
+            })
+        }
+        "completeSql" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Wire {
+                #[serde(rename = "command")]
+                _command: serde::de::IgnoredAny,
+                profile_id: Option<Uuid>,
+                engine: DatabaseEngine,
+                text: String,
+                cursor: usize,
+                #[serde(default)]
+                explicit: bool,
+            }
+            let wire: Wire = serde_json::from_slice(bytes)?;
+            Ok(Request::CompleteSql {
+                profile_id: wire.profile_id,
+                engine: wire.engine,
+                text: wire.text,
+                cursor: wire.cursor,
+                explicit: wire.explicit,
             })
         }
         "requiresConfirmation" => {
@@ -641,6 +740,7 @@ async fn dispatch(state: &AppState, request: Request) -> Result<Vec<u8>, String>
         Request::ListProfiles {} => ok_json(state.profile_summaries().map_err(message)?),
         Request::SaveProfile { input } => {
             let profile = state.save_profile(input).map_err(message)?;
+            clear_completion_catalog(profile.id);
             state.disconnect(profile.id).await;
             ok_json(profile)
         }
@@ -662,6 +762,7 @@ async fn dispatch(state: &AppState, request: Request) -> Result<Vec<u8>, String>
             ok_json(Value::Null)
         }
         Request::DeleteProfile { profile_id } => {
+            clear_completion_catalog(profile_id);
             state.disconnect(profile_id).await;
             state
                 .credentials
@@ -687,6 +788,7 @@ async fn dispatch(state: &AppState, request: Request) -> Result<Vec<u8>, String>
             profile_id,
             database,
         } => {
+            clear_completion_catalog(profile_id);
             let session = state
                 .connect_database(profile_id, &database)
                 .await
@@ -696,6 +798,7 @@ async fn dispatch(state: &AppState, request: Request) -> Result<Vec<u8>, String>
             ok_json(WorkspaceInfo { profile, databases })
         }
         Request::Disconnect { profile_id } => {
+            clear_completion_catalog(profile_id);
             state.disconnect(profile_id).await;
             ok_json(Value::Null)
         }
@@ -707,24 +810,37 @@ async fn dispatch(state: &AppState, request: Request) -> Result<Vec<u8>, String>
                 .await
                 .map_err(message)?,
         ),
-        Request::LoadSchemaTree { profile_id } => ok_json(
-            state
+        Request::LoadSchemaTree { profile_id } => {
+            let tree = state
                 .with_session_retry(
                     profile_id,
                     |session| async move { session.schema_tree().await },
                 )
                 .await
-                .map_err(message)?,
-        ),
-        Request::LoadTablePage { request } => ok_json(
-            state
+                .map_err(message)?;
+            seed_completion_catalog_from_tree(profile_id, &tree);
+            ok_json(tree)
+        }
+        Request::LoadCompletionCatalog { profile_id } => {
+            let catalog = state
+                .with_session_retry(profile_id, |session| async move {
+                    session.completion_catalog().await
+                })
+                .await
+                .map_err(message)?;
+            ok_json(set_completion_catalog(profile_id, catalog))
+        }
+        Request::LoadTablePage { request } => {
+            let page = state
                 .with_session_retry(request.profile_id, |session| {
                     let request = &request;
                     async move { session.table_page(request).await }
                 })
                 .await
-                .map_err(message)?,
-        ),
+                .map_err(message)?;
+            merge_completion_table_metadata(request.profile_id, &page.metadata);
+            ok_json(page)
+        }
         Request::Query { mut request } => {
             request.max_rows = Some(request.max_rows.unwrap_or(10_000).clamp(1, 10_000));
             ok_json(state.run_query(request).await.map_err(message)?)
@@ -828,6 +944,23 @@ fn helper_value(request: Request) -> Result<Vec<u8>, String> {
                 .and_then(|progress| progress.get(&path).copied()),
         ),
         Request::Completions { engine, prefix } => ok_json(completions(engine, &prefix)),
+        Request::CompleteSql {
+            profile_id,
+            engine,
+            text,
+            cursor,
+            explicit,
+        } => {
+            let byte_cursor = utf16_to_byte(&text, cursor);
+            let catalog = profile_id.and_then(get_completion_catalog);
+            let result = complete_sql(engine, &text, byte_cursor, catalog.as_deref(), explicit)
+                .map(|result| Utf16CompletionResult {
+                    replace_from: byte_to_utf16(&text, result.replace_from),
+                    replace_to: byte_to_utf16(&text, result.replace_to),
+                    items: result.items,
+                });
+            ok_json(result)
+        }
         Request::InlineDiff { before, after } => ok_json(inline_diff(&before, &after)),
         #[cfg(feature = "desktop-updater")]
         Request::UpdateCurrent {} => ok_json(dbm_update::current_build()),
@@ -879,6 +1012,7 @@ fn dispatch_demo(store: &mut DemoStore, request: Request) -> Result<Vec<u8>, Str
         Request::ListProfiles {} => ok_json(store.profile_summaries()),
         Request::SaveProfile { input } => ok_json(store.save_profile(&input).map_err(message)?),
         Request::DeleteProfile { profile_id } => {
+            clear_completion_catalog(profile_id);
             store.delete_profile(profile_id);
             ok_json(Value::Null)
         }
@@ -892,17 +1026,35 @@ fn dispatch_demo(store: &mut DemoStore, request: Request) -> Result<Vec<u8>, Str
         Request::ConnectDatabase {
             profile_id,
             database,
-        } => ok_json(
-            store
-                .workspace(profile_id, Some(&database))
-                .map_err(message)?,
-        ),
-        Request::Disconnect { .. } => ok_json(Value::Null),
+        } => {
+            clear_completion_catalog(profile_id);
+            ok_json(
+                store
+                    .workspace(profile_id, Some(&database))
+                    .map_err(message)?,
+            )
+        }
+        Request::Disconnect { profile_id } => {
+            clear_completion_catalog(profile_id);
+            ok_json(Value::Null)
+        }
         Request::ListDatabases { profile_id } => {
             ok_json(store.databases(profile_id).map_err(message)?)
         }
-        Request::LoadSchemaTree { profile_id } => ok_json(store.schema_tree(profile_id)),
-        Request::LoadTablePage { request } => ok_json(demo::table_page(&request)),
+        Request::LoadSchemaTree { profile_id } => {
+            let tree = store.schema_tree(profile_id);
+            seed_completion_catalog_from_tree(profile_id, &tree);
+            ok_json(tree)
+        }
+        Request::LoadCompletionCatalog { profile_id } => ok_json(set_completion_catalog(
+            profile_id,
+            store.completion_catalog(profile_id),
+        )),
+        Request::LoadTablePage { request } => {
+            let page = demo::table_page(&request);
+            merge_completion_table_metadata(request.profile_id, &page.metadata);
+            ok_json(page)
+        }
         Request::Query { request } => ok_json(store.run_query(&request)),
         Request::ListQueryHistory {
             profile_id, limit, ..
@@ -1355,5 +1507,43 @@ mod tests {
             dbm_bridge_session_free(ptr::null_mut());
             dbm_bridge_response_free(ptr::null_mut());
         }
+    }
+
+    #[test]
+    fn demo_completion_catalog_powers_complete_sql_with_utf16_offsets() {
+        let mut store = DemoStore::new();
+        let profile_id = store.profiles()[0].id;
+        let load = dispatch_demo(&mut store, Request::LoadCompletionCatalog { profile_id })
+            .expect("load completion catalog");
+        let load_json: Value = serde_json::from_slice(&load).unwrap();
+        assert_eq!(load_json["ok"], true);
+        assert!(load_json["value"]["tables"].as_u64().unwrap() > 0);
+        assert!(load_json["value"]["columns"].as_u64().unwrap() > 0);
+
+        // Include a 4-byte emoji before the dot to verify UTF-16 offset conversion.
+        let sql = "SELECT '😀', u. FROM users u";
+        let cursor_utf16 = sql[..sql.find("u.").unwrap() + 2].encode_utf16().count();
+        let bytes = serde_json::to_vec(&json!({
+            "command": "completeSql",
+            "profile_id": profile_id,
+            "engine": "postgres",
+            "text": sql,
+            "cursor": cursor_utf16,
+            "explicit": false
+        }))
+        .unwrap();
+        let request = parse_request(&bytes).expect("parse completeSql");
+        let reply: Value = serde_json::from_slice(&helper_value(request).unwrap()).unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["value"]["replaceFrom"], cursor_utf16);
+        assert_eq!(reply["value"]["replaceTo"], cursor_utf16);
+        let items = reply["value"]["items"].as_array().unwrap();
+        assert!(
+            items
+                .iter()
+                .any(|item| item["label"] == "email" && item["detail"] == "text")
+        );
+
+        clear_completion_catalog(profile_id);
     }
 }

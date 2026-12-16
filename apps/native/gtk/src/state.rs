@@ -12,9 +12,9 @@ use std::sync::atomic::AtomicU64;
 use dbm_core::cell_values::parse_cell_input;
 use dbm_core::connection_url::{engine_defaults, parse_connection_url};
 use dbm_core::models::{
-    ConnectionProfile, DatabaseEngine, EditableQueryResult, FilterCondition, FilterOperator,
-    MutationBatch, OrderSpec, QueryHistoryEntry, QueryRequest, QueryResponse, RowMutation,
-    SaveProfileInput, SchemaNode, TablePage, TablePageRequest, TlsMode, WorkspaceInfo,
+    CompletionCatalog, ConnectionProfile, DatabaseEngine, EditableQueryResult, FilterCondition,
+    FilterOperator, MutationBatch, OrderSpec, QueryHistoryEntry, QueryRequest, QueryResponse,
+    RowMutation, SaveProfileInput, SchemaNode, TablePage, TablePageRequest, TlsMode, WorkspaceInfo,
 };
 use dbm_core::sql_text::{
     csv_document_rows, describe_schema_refresh, requires_confirmation, resolve_full_table_select,
@@ -1053,6 +1053,7 @@ pub struct State {
     pub profiles: Vec<ConnectionProfile>,
     pub workspaces: HashMap<Uuid, WorkspaceInfo>,
     pub schemas: HashMap<Uuid, Vec<SchemaNode>>,
+    pub catalogs: HashMap<Uuid, Arc<CompletionCatalog>>,
     pub schema_revision: u64,
     pub schema_filters: HashMap<Uuid, String>,
     pub collapsed_profiles: HashSet<Uuid>,
@@ -1125,6 +1126,7 @@ impl State {
             profiles: vec![],
             workspaces: HashMap::new(),
             schemas: HashMap::new(),
+            catalogs: HashMap::new(),
             schema_revision: 0,
             schema_filters: HashMap::new(),
             collapsed_profiles: HashSet::new(),
@@ -1327,6 +1329,9 @@ impl State {
                 }
             }
             RequestKind::Other => {
+                if meta.label == "Loading completion catalog" {
+                    return;
+                }
                 if meta.label == "Loading history"
                     && let Some(profile) = meta.profile
                 {
@@ -1467,10 +1472,22 @@ impl State {
             Payload::Disconnected(id) => self.close_profile(id),
             Payload::Schema(id, tree) => {
                 if self.workspaces.contains_key(&id) {
+                    let engine = self.engine(id);
+                    if engine == DatabaseEngine::Redis || !self.catalogs.contains_key(&id) {
+                        self.catalogs
+                            .insert(id, Arc::new(CompletionCatalog::from_schema_tree(&tree)));
+                    }
                     let previous = self.schemas.insert(id, tree).unwrap_or_default();
                     self.schema_revision += 1;
+                    if engine != DatabaseEngine::Redis {
+                        self.send(
+                            Command::CompletionCatalog(id),
+                            "Loading completion catalog",
+                            Some(id),
+                        );
+                    }
                     if meta.label == "Refreshing schema" {
-                        let kind = if self.engine(id) == DatabaseEngine::Redis {
+                        let kind = if engine == DatabaseEngine::Redis {
                             "Keyspace"
                         } else {
                             "Schema"
@@ -1481,6 +1498,11 @@ impl State {
                     }
                 }
             }
+            Payload::CompletionCatalog(id, catalog) => {
+                if self.workspaces.contains_key(&id) {
+                    self.catalogs.insert(id, Arc::new(catalog));
+                }
+            }
             Payload::Query(result) => self.query_finished(target, result),
             Payload::History(id, database, entries) => {
                 self.loading_histories.remove(&(id, database.clone()));
@@ -1488,6 +1510,15 @@ impl State {
             }
             Payload::Table(page) => {
                 let Some(tab) = target else { return };
+                if let Some(profile_id) = self.tab(tab).map(|t| t.profile_id) {
+                    let entry = self
+                        .catalogs
+                        .entry(profile_id)
+                        .or_insert_with(|| Arc::new(CompletionCatalog::default()));
+                    let mut updated = (**entry).clone();
+                    updated.merge_table_metadata(&page.metadata);
+                    *entry = Arc::new(updated);
+                }
                 let Some(state) = self.tables.get_mut(&tab) else {
                     return;
                 };
@@ -1595,6 +1626,7 @@ impl State {
         if self.schemas.remove(&id).is_some() {
             self.schema_revision += 1;
         }
+        self.catalogs.remove(&id);
         self.mark_stale(id);
         if let Some(old) = self.profiles.iter_mut().find(|x| x.id == id) {
             *old = profile;
@@ -1622,6 +1654,7 @@ impl State {
         {
             // Table tabs were opened on the previous database.
             self.close_table_tabs(id);
+            self.catalogs.remove(&id);
         }
         if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) {
             *profile = workspace.profile.clone();
@@ -2175,6 +2208,7 @@ impl State {
         if self.schemas.remove(&id).is_some() {
             self.schema_revision += 1;
         }
+        self.catalogs.remove(&id);
         self.schema_filters.remove(&id);
         self.toggled_nodes.retain(|(profile, _)| *profile != id);
         self.histories.retain(|(profile, _), _| *profile != id);

@@ -9,10 +9,11 @@ use std::sync::Arc;
 
 use dbm_core::connection_url::{engine_defaults, parse_connection_url};
 use dbm_core::models::{
-    ConnectionProfile, DatabaseEngine, MutationBatch, QueryHistoryEntry, QueryRequest,
-    QueryResponse, RowMutation, SaveProfileInput, SchemaNode, TablePageRequest, TlsMode,
-    WorkspaceInfo,
+    CompletionCatalog, ConnectionProfile, DatabaseEngine, MutationBatch, QueryHistoryEntry,
+    QueryRequest, QueryResponse, RowMutation, SaveProfileInput, SchemaNode, TablePageRequest,
+    TlsMode, WorkspaceInfo,
 };
+use dbm_core::sql_complete::CompletionItem;
 use dbm_core::sql_text::{
     describe_schema_refresh, requires_confirmation, resolve_full_table_select, safe_file_name,
 };
@@ -340,12 +341,12 @@ pub struct ConfirmQuery {
     pub refresh: bool,
 }
 
-/// Keyword completion open in a query editor.
+/// Schema-aware completion open in a query editor.
 pub struct Completion {
     pub tab: u64,
     /// Byte offset where the completed word starts.
     pub start: usize,
-    pub items: Vec<String>,
+    pub items: Vec<CompletionItem>,
     pub selected: usize,
 }
 
@@ -422,6 +423,7 @@ pub struct Workbench {
     pub profiles: Vec<ConnectionProfile>,
     pub workspaces: HashMap<Uuid, WorkspaceInfo>,
     pub schemas: HashMap<Uuid, Vec<SchemaNode>>,
+    pub catalogs: HashMap<Uuid, Arc<CompletionCatalog>>,
     pub schema_revision: u64,
     pub schema_filters: HashMap<Uuid, String>,
     pub collapsed_profiles: HashSet<Uuid>,
@@ -500,6 +502,7 @@ impl Workbench {
             profiles: vec![],
             workspaces: HashMap::new(),
             schemas: HashMap::new(),
+            catalogs: HashMap::new(),
             schema_revision: 0,
             schema_filters: HashMap::new(),
             collapsed_profiles: HashSet::new(),
@@ -694,7 +697,11 @@ impl Workbench {
                     return;
                 }
             }
-            RequestKind::Other => {}
+            RequestKind::Other => {
+                if meta.label == "Loading completion catalog" {
+                    return;
+                }
+            }
         }
         self.show_error(error);
     }
@@ -801,10 +808,22 @@ impl Workbench {
             Payload::Disconnected(id) => self.close_profile(id),
             Payload::Schema(id, tree) => {
                 if self.workspaces.contains_key(&id) {
+                    let engine = self.engine(id);
+                    if engine == DatabaseEngine::Redis || !self.catalogs.contains_key(&id) {
+                        self.catalogs
+                            .insert(id, Arc::new(CompletionCatalog::from_schema_tree(&tree)));
+                    }
                     let previous = self.schemas.insert(id, tree).unwrap_or_default();
                     self.schema_revision = self.schema_revision.wrapping_add(1);
+                    if engine != DatabaseEngine::Redis {
+                        self.send(
+                            Command::CompletionCatalog(id),
+                            "Loading completion catalog",
+                            Some(id),
+                        );
+                    }
                     if meta.label == "Refreshing schema" {
-                        let kind = if self.engine(id) == DatabaseEngine::Redis {
+                        let kind = if engine == DatabaseEngine::Redis {
                             "Keyspace"
                         } else {
                             "Schema"
@@ -815,12 +834,29 @@ impl Workbench {
                     }
                 }
             }
+            Payload::CompletionCatalog(id, catalog) => {
+                if self.workspaces.contains_key(&id) {
+                    self.catalogs.insert(id, Arc::new(catalog));
+                }
+            }
             Payload::Query(result) => self.query_finished(target, result),
             Payload::History(id, database, entries) => {
                 let items = entries.into_iter().map(HistoryItem::from_entry).collect();
                 self.histories.insert((id, database), items);
             }
             Payload::Table(page) => {
+                if let Some(profile_id) = target
+                    .and_then(|tab| self.tabs.iter().find(|t| t.id == tab))
+                    .map(|t| t.profile_id)
+                {
+                    let entry = self
+                        .catalogs
+                        .entry(profile_id)
+                        .or_insert_with(|| Arc::new(CompletionCatalog::default()));
+                    let mut updated = (**entry).clone();
+                    updated.merge_table_metadata(&page.metadata);
+                    *entry = Arc::new(updated);
+                }
                 let embedded = target.is_some_and(|tab| {
                     self.tabs
                         .iter()
@@ -931,6 +967,7 @@ impl Workbench {
         }
         self.workspaces.remove(&id);
         self.schemas.remove(&id);
+        self.catalogs.remove(&id);
         self.schema_revision = self.schema_revision.wrapping_add(1);
         self.mark_stale(id);
         if let Some(old) = self.profiles.iter_mut().find(|x| x.id == id) {
@@ -958,6 +995,7 @@ impl Workbench {
             .is_some_and(|old| old.profile.default_database != workspace.profile.default_database)
         {
             self.close_table_tabs(id);
+            self.catalogs.remove(&id);
         }
         if let Some(profile) = self.profiles.iter_mut().find(|p| p.id == id) {
             *profile = workspace.profile.clone();
@@ -1426,6 +1464,7 @@ impl Workbench {
         }
         self.workspaces.remove(&id);
         self.schemas.remove(&id);
+        self.catalogs.remove(&id);
         self.schema_revision = self.schema_revision.wrapping_add(1);
         self.schema_filters.remove(&id);
         self.schema_toggled.retain(|(profile, _)| *profile != id);
