@@ -802,13 +802,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     private func execute(_ tab: WorkTab, sql: String, refresh: Bool) {
         running[tab.id] = refresh ? "refresh" : "run"
-        tab.queryError = nil
+        // A failed query's error stays in place until this run finishes, so
+        // the results below it don't jump up and back down.
+        let shownError = tab.queryError?.kind == .error ? tab.queryError : nil
+        if shownError == nil { tab.queryError = nil }
         reloadPane(tab)
         send(["command": "query", "request": ["profileId": tab.profileID, "sql": sql, "maxRows": 10_000]], profile: tab.profileID) { [weak self] result in
             guard let self, self.tabs.contains(where: { $0 === tab }) else { return }
             self.running[tab.id] = nil
             switch result {
             case .success(let value):
+                if let shownError, tab.queryError?.id == shownError.id { tab.queryError = nil }
                 let resultDict = dictionary(value)
                 let previousState = tab.tableState
                 tab.lastExecuted = sql

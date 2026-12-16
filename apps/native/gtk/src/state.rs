@@ -1216,11 +1216,17 @@ impl State {
     }
 
     /// What the top bar reports as running: the active connection's oldest
-    /// request, else the oldest of any connection.
+    /// request, else the oldest of any connection. The open tab shows its
+    /// own progress and the history list refreshes in place, so neither
+    /// flashes a label into the top bar.
     pub fn activity(&self) -> Option<&'static str> {
         let oldest = |active_only: bool| {
             self.pending_requests
                 .iter()
+                .filter(|(_, meta)| {
+                    (meta.tab.is_none() || meta.tab != self.active_tab)
+                        && meta.label != "Loading history"
+                })
                 .filter(|(_, meta)| {
                     !active_only || (meta.profile.is_some() && meta.profile == self.active_profile)
                 })
@@ -1678,6 +1684,9 @@ impl State {
 
     fn query_finished(&mut self, target: Option<u64>, mut result: QueryResponse) {
         let Some(tab_id) = target else { return };
+        if self.query_errors.get(&tab_id).is_some_and(|m| m.kept) {
+            self.query_errors.remove(&tab_id);
+        }
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
             return;
         };
@@ -2501,7 +2510,11 @@ impl State {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             tab.last_executed = Some(sql.clone());
         }
-        self.query_errors.remove(&tab_id);
+        // A failed query's error stays in place until this run finishes,
+        // so the results below it don't jump up and back down.
+        if !self.query_errors.get(&tab_id).is_some_and(|m| m.kept) {
+            self.query_errors.remove(&tab_id);
+        }
         self.dispatch(
             Command::Query(QueryRequest {
                 profile_id: profile,
@@ -3626,7 +3639,7 @@ pub mod tests {
     }
 
     #[test]
-    fn a_failed_querys_error_stays_until_the_next_run_or_a_dismiss() {
+    fn a_failed_querys_error_stays_until_the_next_run_finishes_or_a_dismiss() {
         let mut app = app();
         app.now = 100.0;
         app.open_query(Uuid::from_u128(1), true);
@@ -3641,8 +3654,16 @@ pub mod tests {
         app.now = 1_000.0;
         assert_eq!(app.expire_messages(), None);
         assert!(app.query_errors.contains_key(&tab));
-        // Running again clears it.
+        // It stays while the next run is in flight, so the results don't
+        // jump, and that run's result replaces it. The top bar leaves the
+        // run to the open tab's Run button.
         app.run_query(tab, "SELECT 1".into(), false, false);
+        assert!(app.query_errors.contains_key(&tab));
+        assert_eq!(app.activity(), None);
+        app.apply(
+            Payload::Query(response(vec![])),
+            &meta(Some(tab), RequestKind::Query),
+        );
         assert!(!app.query_errors.contains_key(&tab));
         // Other messages in the same slot still expire.
         app.query_errors.insert(

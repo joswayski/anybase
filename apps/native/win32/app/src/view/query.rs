@@ -201,9 +201,16 @@ impl Workbench {
             } else {
                 run_label
             };
+            // "Running…" keeps the idle label's width, so Refresh and the
+            // title don't shift while a query runs.
+            let idle_width = primary_button(run_label)
+                .icon(Icon::Play)
+                .shortcut("Ctrl+Enter")
+                .width(&row);
             let clicked = primary_button(label)
                 .icon(Icon::Play)
                 .shortcut("Ctrl+Enter")
+                .min_width(idle_width)
                 .enabled(!running && !exporting && target.is_some())
                 .id(Id::new(("run", tab_id)))
                 .show(&mut row)

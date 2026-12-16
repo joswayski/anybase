@@ -152,7 +152,7 @@ browsed.
 | Table: staged deletes, hover change preview, pending bar, conflict reload | Done | Done | Done |
 | Table: column resize, collapse, Reset columns; delayed Refreshing overlay | Done | Done | Done |
 | Messages: app error strip, inline query/table errors and notices, export result, toast | Done | Done | Done |
-| Messages: a failed query's error stays until the next run or a dismiss | Done | Done | Not implemented (it fades) |
+| Messages: a failed query's error stays until the next run finishes or a dismiss | Done | Done | Not implemented (it fades) |
 | Redis: typed key views and edits (strings, hashes, lists, sets, sorted sets), key index | Done through the shared table view | Done through the shared table view | Done through the shared table view |
 | Tabs: rename, collapse, close guards for staged edits | Done | Done | Done |
 | Keyboard: Delete stages deletion, Escape clears/reverts, Enter commits edits | Done | Done | Done |

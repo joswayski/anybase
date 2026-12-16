@@ -1162,6 +1162,13 @@ final class QueryPane: NSView, NSTextViewDelegate, NSSplitViewDelegate {
         let exporting = host?.isExporting(tab) ?? false
         let nextRunTitle = running == "run" ? "Running…"
             : target?.selection == true ? "Run selection" : engine == .redis ? "Run command" : "Run statement"
+        // "Running…" keeps the idle label's width, so Refresh and the title
+        // don't shift while a query runs.
+        if running != "run" {
+            runButton.minWidth = 0
+        } else if runButton.title != nextRunTitle {
+            runButton.minWidth = runButton.intrinsicContentSize.width
+        }
         if runButton.title != nextRunTitle { runButton.title = nextRunTitle }
         runButton.isEnabled = running == nil && !exporting && target != nil
         selectionRunButton.isHidden = target?.selection != true

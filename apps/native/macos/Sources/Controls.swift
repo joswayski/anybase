@@ -14,6 +14,8 @@ final class GButton: NSButton {
     var handler: (() -> Void)?
     var labelFont = Graphite.ui(12.5, .medium) { didSet { if labelFont != oldValue { invalidate() } } }
     var minHeight: CGFloat = 28 { didSet { if minHeight != oldValue { invalidate() } } }
+    /// Keeps the width when the label shortens, e.g. "Running…".
+    var minWidth: CGFloat = 0 { didSet { if minWidth != oldValue { invalidate() } } }
     /// Draws the icon after the title, e.g. a menu chevron.
     var iconTrailing = false { didSet { if iconTrailing != oldValue { needsDisplay = true } } }
     /// Overrides the label color, e.g. `.secondary-button.danger-text`.
@@ -136,7 +138,7 @@ final class GButton: NSButton {
         let gap: CGFloat = icon != nil && !title.isEmpty ? 6 : 0
         let hint = shortcut.map { ($0 as NSString).size(withAttributes: [.font: Graphite.ui(11, .medium)]).width + 18 } ?? 0
         let padding: CGFloat = style == .icon ? 7 : (style == .link ? 6 : 12)
-        return NSSize(width: ceil(iconWidth + gap + text + hint + padding * 2), height: minHeight)
+        return NSSize(width: max(minWidth, ceil(iconWidth + gap + text + hint + padding * 2)), height: minHeight)
     }
 
     override func updateTrackingAreas() {

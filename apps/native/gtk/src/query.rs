@@ -1039,6 +1039,15 @@ impl QueryView {
         } else {
             "Run statement"
         };
+        // "Running…" keeps the idle label's width, so Refresh and the title
+        // don't shift while a query runs.
+        if run_label == "Running…" {
+            if self.run.width_request() < 0 && self.run.width() > 0 {
+                self.run.set_width_request(self.run.width());
+            }
+        } else {
+            self.run.set_width_request(-1);
+        }
         ui::set_button_text(&self.run, run_label);
         self.run
             .set_sensitive(!running && !exporting && target.is_some());

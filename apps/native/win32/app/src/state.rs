@@ -598,11 +598,17 @@ impl Workbench {
     }
 
     /// What the top bar reports as running: the active connection's oldest
-    /// request, else the oldest of any connection.
+    /// request, else the oldest of any connection. The open tab shows its
+    /// own progress and the history list refreshes in place, so neither
+    /// flashes a label into the top bar.
     pub fn activity(&self) -> Option<&'static str> {
         let oldest = |active_only: bool| {
             self.pending_requests
                 .iter()
+                .filter(|(_, meta)| {
+                    (meta.tab.is_none() || meta.tab != self.active_tab)
+                        && meta.label != "Loading history"
+                })
                 .filter(|(_, meta)| {
                     !active_only || (meta.profile.is_some() && meta.profile == self.active_profile)
                 })
@@ -1019,6 +1025,9 @@ impl Workbench {
 
     fn query_finished(&mut self, target: Option<u64>, mut result: QueryResponse) {
         let Some(tab_id) = target else { return };
+        if self.query_errors.get(&tab_id).is_some_and(|m| m.kept) {
+            self.query_errors.remove(&tab_id);
+        }
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
             return;
         };
@@ -1617,7 +1626,11 @@ impl Workbench {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             tab.last_executed = Some(Arc::from(sql.as_str()));
         }
-        self.query_errors.remove(&tab_id);
+        // A failed query's error stays in place until this run finishes,
+        // so the results below it don't jump up and back down.
+        if !self.query_errors.get(&tab_id).is_some_and(|m| m.kept) {
+            self.query_errors.remove(&tab_id);
+        }
         self.dispatch(
             Command::Query(QueryRequest {
                 profile_id: profile,
@@ -2082,10 +2095,31 @@ mod tests {
         app.fail("boom".into(), &meta(Some(first), RequestKind::Query));
         assert!(app.query_errors.contains_key(&first));
         assert!(!app.query_errors.contains_key(&second));
-        // A failed query's error stays until the next run or a dismiss.
+        // A failed query's error stays until the next run finishes or a
+        // dismiss, so the results don't jump while the run is in flight.
         assert!(app.query_errors[&first].kept);
         app.pending_requests.clear();
         app.run_query(first, "SELECT 1".into(), false, false);
+        assert!(app.query_errors.contains_key(&first));
+        // The top bar reports a query in a background tab, not in the open
+        // tab, whose Run button already says it is running.
+        assert_eq!(app.activity(), Some("Running query"));
+        app.active_tab = Some(first);
+        assert_eq!(app.activity(), None);
+        app.active_tab = Some(second);
+        app.query_finished(
+            Some(first),
+            QueryResponse {
+                columns: vec![],
+                rows: vec![],
+                row_count: 0,
+                affected_rows: None,
+                duration_ms: 1,
+                truncated: false,
+                notices: vec![],
+                editable: None,
+            },
+        );
         assert!(!app.query_errors.contains_key(&first));
         let mut state = TableState::default();
         let p = page();
