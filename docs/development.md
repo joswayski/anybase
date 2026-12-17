@@ -34,7 +34,7 @@ Prerequisites:
   sudo apt-get install -y build-essential libssl-dev pkg-config libgtk-4-dev
   ```
 
-- Node.js 24 and npm for the website and release-script tests.
+- Node.js 26 and npm for the website and release-script tests.
 - [uv](https://docs.astral.sh/uv/getting-started/installation/) 0.12.23 for
   Python release scripts; CI uses Python 3.12 and uv can provision it. The
   standalone scripts retain their existing Python 3.10+ syntax floor.
