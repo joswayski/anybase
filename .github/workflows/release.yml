@@ -69,7 +69,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
-          node-version: 26
+          node-version: '26.15.1'
       - name: Choose the next version
         id: version
         env:
