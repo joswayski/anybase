@@ -115,11 +115,10 @@ class DemoNavigationTest {
         compose.onNodeWithTag("results").assertDoesNotExist()
         compose.onNodeWithText("Production").performClick()
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("editor").fetchSemanticsNodes().isNotEmpty() }
+        // A configuration-change recreation is not backgrounding, so the session and workspace stay.
         activity.scenario.recreate()
-        awaitConnections()
-        compose.onNodeWithTag("editor").assertDoesNotExist()
-        compose.onNodeWithText("Production").performClick()
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("editor").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("add").assertDoesNotExist()
         compose.onNodeWithTag("run").assertIsEnabled()
         compose.onNodeWithContentDescription("Disconnect").performClick()
         awaitConnections()
