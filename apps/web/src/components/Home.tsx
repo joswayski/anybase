@@ -3,7 +3,10 @@ import {
   ANDROID_TESTERS_GROUP_URL,
   detectDownload,
   detectMobile,
+  downloadFileName,
   DOWNLOADS,
+  fetchDownloadSizes,
+  formatDownloadSize,
   PLAY_TESTING_URL,
   TESTFLIGHT_URL,
   type DownloadId,
@@ -263,10 +266,24 @@ function DownloadAction({ platform, mobile }: { platform: DownloadId | null | un
       <a href={download.href} className="download-button">
         <PlatformIcon id={download.id} />
         Download for {download.platform}
+        <DownloadSize href={download.href} />
       </a>
       <SourceButton />
     </div>
   );
+}
+
+/** The file's size, shown once GitHub answers; nothing when it doesn't. */
+function DownloadSize({ href }: { href: string }) {
+  const [bytes, setBytes] = useState<number>();
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchDownloadSizes(controller.signal)
+      .then((sizes) => setBytes(sizes[downloadFileName(href)]))
+      .catch(() => {});
+    return () => controller.abort();
+  }, [href]);
+  return bytes ? <small className="download-size">{formatDownloadSize(bytes)}</small> : null;
 }
 
 // A Play closed test only admits members of its Google Group, who then opt in on

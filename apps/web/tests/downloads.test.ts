@@ -3,7 +3,10 @@ import {
   ANDROID_TESTERS_GROUP_URL,
   detectDownload,
   detectMobile,
+  downloadFileName,
   DOWNLOADS,
+  formatDownloadSize,
+  parseDownloadSizes,
   PLAY_TESTING_URL,
   TESTFLIGHT_URL,
 } from "../src/downloads";
@@ -91,5 +94,22 @@ describe("DOWNLOADS", () => {
       "https://github.com/joswayski/anybase/releases/latest/download/Anybase-Windows-x64-setup.exe",
       "https://github.com/joswayski/anybase/releases/latest/download/Anybase-Linux-x86_64.AppImage",
     ]);
+  });
+});
+
+describe("download sizes", () => {
+  it("reads each button's file size from the release's assets", () => {
+    const sizes = parseDownloadSizes({
+      assets: [
+        { name: "Anybase-macOS.dmg", size: 17_278_660 },
+        { name: "Anybase-Windows-x64-setup.exe", size: 4_949_957 },
+        { name: "DBM-macOS.dmg", size: 1 },
+      ],
+    });
+    const shown = DOWNLOADS.map((download) => {
+      const bytes = sizes[downloadFileName(download.href)];
+      return bytes && formatDownloadSize(bytes);
+    });
+    expect(shown).toEqual(["17 MB", "4.9 MB", undefined]);
   });
 });
