@@ -199,6 +199,9 @@ jobs:
         with:
           toolchain: 1.94.0
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: ./.github/actions/setup-sccache
+        with:
+          repo-prefix: anybase
       # Restores the dependency cache CI's AppKit job saves from main (same
       # universal bridge build). Workspace crates, which compile in the version
       # and build number, are never cached and always rebuild.
@@ -418,6 +421,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.94.0
+      - uses: ./.github/actions/setup-sccache
+        with:
+          repo-prefix: anybase
       # Third-party dependencies are reused. dbm-core and dbm-update still
       # rebuild: a fresh checkout's sources are newer than any cached output,
       # and Cargo tracks the DBM_NATIVE_* values they compile in. This workflow

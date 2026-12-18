@@ -83,6 +83,9 @@ jobs:
     needs: route
     runs-on: ${{ needs.route.outputs.mac == 'true' && matrix.os == 'macos-15' && fromJSON('["self-hosted","josemac"]') || needs.route.outputs.windows == 'true' && startsWith(matrix.os, 'windows') && fromJSON('["self-hosted","josewin"]') || needs.route.outputs.linux == 'true' && startsWith(matrix.os, 'ubuntu') && fromJSON('["self-hosted","joselinux"]') || matrix.os }}
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
     env:
       # CI-only: dev/test builds without debug info compile, link, and cache
       # faster. Release builds and their artifacts are unaffected.
@@ -109,6 +112,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/setup-sccache
+        with:
+          repo-prefix: anybase
+          role-arn: arn:aws:iam::395451633568:role/production-anybase-ci-cache
       - run: cargo fmt --all -- --check
       # No separate `cargo check --workspace --all-targets`: the clippy step
       # below type-checks the same targets and fails on the same errors.
@@ -121,6 +128,9 @@ jobs:
     needs: route
     runs-on: ${{ needs.route.outputs.mac == 'true' && fromJSON('["self-hosted","josemac"]') || 'macos-15' }}
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -133,6 +143,10 @@ jobs:
         with:
           shared-key: appkit-universal
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/setup-sccache
+        with:
+          repo-prefix: anybase
+          role-arn: arn:aws:iam::395451633568:role/production-anybase-ci-cache
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -167,6 +181,9 @@ jobs:
     name: Native Win32 (Windows)
     runs-on: ${{ needs.route.outputs.windows == 'true' && fromJSON('["self-hosted","josewin"]') || 'windows-2025' }}
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
@@ -179,6 +196,10 @@ jobs:
         with:
           workspaces: apps/native/win32 -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/setup-sccache
+        with:
+          repo-prefix: anybase
+          role-arn: arn:aws:iam::395451633568:role/production-anybase-ci-cache
       - run: cargo fmt --manifest-path apps/native/win32/Cargo.toml --all -- --check
       - run: cargo test --manifest-path apps/native/win32/Cargo.toml --locked
       - run: cargo clippy --manifest-path apps/native/win32/Cargo.toml --locked --all-targets -- -D warnings
@@ -194,6 +215,9 @@ jobs:
     name: Native GTK (Linux)
     runs-on: ${{ needs.route.outputs.linux == 'true' && fromJSON('["self-hosted","joselinux"]') || 'ubuntu-24.04' }}
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       RUSTFLAGS: -C link-arg=-fuse-ld=lld
@@ -211,6 +235,10 @@ jobs:
         with:
           workspaces: apps/native/gtk -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/setup-sccache
+        with:
+          repo-prefix: anybase
+          role-arn: arn:aws:iam::395451633568:role/production-anybase-ci-cache
       - run: cargo fmt --manifest-path apps/native/gtk/Cargo.toml --all -- --check
       - run: cargo test --manifest-path apps/native/gtk/Cargo.toml --locked
       - run: cargo clippy --manifest-path apps/native/gtk/Cargo.toml --locked --all-targets -- -D warnings
