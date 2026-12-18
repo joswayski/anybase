@@ -55,8 +55,24 @@ def access_token(account: dict) -> str:
 
 
 def call(
-    token: str, method: str, url: str, body: dict | bytes | None = None, content_type: str = "application/json"
+    token: str,
+    method: str,
+    url: str,
+    body: dict | bytes | None = None,
+    content_type: str = "application/json",
+    attempts: int = 4,
 ) -> tuple[int, dict]:
+    """Calls the Play API, retrying rate limits and outages (429/5xx) with backoff."""
+    for attempt in range(attempts):
+        status, result = call_once(token, method, url, body, content_type)
+        if status != 429 and status < 500 or attempt == attempts - 1:
+            return status, result
+        print(f"Play returned HTTP {status}; retrying in {5 * 2**attempt}s", file=sys.stderr)
+        time.sleep(5 * 2**attempt)
+    raise AssertionError("unreachable")
+
+
+def call_once(token: str, method: str, url: str, body: dict | bytes | None, content_type: str) -> tuple[int, dict]:
     data = body if isinstance(body, bytes) else (json.dumps(body).encode() if body is not None else None)
     request = urllib.request.Request(
         url,
@@ -112,6 +128,7 @@ def main() -> None:
                     f"{UPLOAD}/{package}/edits/{edit}/bundles?uploadType=media",
                     file.read(),
                     "application/octet-stream",
+                    attempts=1,  # A retried upload could land the same version code twice.
                 ),
                 "Uploading the bundle",
             )
