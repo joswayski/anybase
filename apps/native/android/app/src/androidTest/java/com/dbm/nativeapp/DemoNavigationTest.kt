@@ -58,7 +58,9 @@ class DemoNavigationTest {
         capture("query")
         compose.onNodeWithTag("source-toggle").performClick()
         capture("source-list")
-        compose.onNodeWithText("users").performScrollTo().performClick()
+        // The schema list is lazy, so scroll the list to the table rather than the (possibly uncomposed) row.
+        compose.onNodeWithTag("schema").performScrollToNode(hasText("users"))
+        compose.onNode(hasText("users") and hasAnyAncestor(hasTestTag("schema"))).performClick()
         compose.waitUntil(10_000) { compose.onAllNodesWithText("Rows 1–25").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("editor").assertDoesNotExist()
         compose.onNodeWithText("email").assertExists()
@@ -101,7 +103,8 @@ class DemoNavigationTest {
             compose.onNodeWithTag("database-picker").assertIsDisplayed()
             compose.onNodeWithText("Rows 1–25").assertExists()
             compose.onNodeWithTag("editor").assertDoesNotExist()
-            compose.onNode(hasText("users") and hasAnyAncestor(hasTestTag("schema"))).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("schema").performScrollToNode(hasText("users"))
+            compose.onNode(hasText("users") and hasAnyAncestor(hasTestTag("schema"))).assertIsDisplayed()
             capture("landscape-table")
         } finally { automation.setRotation(UiAutomation.ROTATION_UNFREEZE) }
 
