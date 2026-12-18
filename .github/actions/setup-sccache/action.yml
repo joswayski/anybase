@@ -76,7 +76,21 @@ runs:
     - name: Enable sccache for Cargo
       if: steps.probe.outputs.ready == 'true'
       shell: bash
+      env:
+        BACKEND: ${{ steps.probe.outputs.backend }}
       run: |
+        # GITHUB_ENV cannot unset a variable, so the R2 path leaves
+        # AWS_SESSION_TOKEN set to an empty string. sccache then sends an empty
+        # X-Amz-Security-Token header, which R2 rejects. Start the server here
+        # without it; later rustc calls reuse this server (idle timeout 0).
+        start=(sccache --start-server)
+        if [[ "$BACKEND" == "r2" ]]; then
+          start=(env -u AWS_SESSION_TOKEN "${start[@]}")
+        fi
+        if ! "${start[@]}"; then
+          echo "::warning::sccache could not reach the remote build cache; building without it."
+          exit 0
+        fi
         {
           echo "RUSTC_WRAPPER=sccache"
           echo "CARGO_INCREMENTAL=0"
