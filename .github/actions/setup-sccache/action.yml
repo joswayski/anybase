@@ -32,11 +32,22 @@ runs:
         PREFIX: ${{ inputs.repo-prefix }}
       run: |
         set -euo pipefail
+        # Reads one string field of the flat SSM JSON object in plain bash:
+        # jq is not installed on every runner (the self-hosted Windows one).
+        json_field() {
+          local pattern="\"$1\"[[:space:]]*:[[:space:]]*\"(([^\"\\\\]|\\\\.)*)\""
+          if [[ "$2" =~ $pattern ]]; then
+            local value="${BASH_REMATCH[1]}"
+            value="${value//\\\//\/}"
+            value="${value//\\\"/\"}"
+            printf '%s' "${value//\\\\/\\}"
+          fi
+        }
         if r2_json="$(MSYS_NO_PATHCONV=1 aws ssm get-parameter --name /production/ci/r2-cache --with-decryption --query Parameter.Value --output text 2>/dev/null)" && [[ -n "$r2_json" ]]; then
-          bucket="$(jq -r '.bucket // empty' <<<"$r2_json")"
-          endpoint="$(jq -r '.endpoint // empty' <<<"$r2_json")"
-          akid="$(jq -r '.access_key_id // empty' <<<"$r2_json")"
-          secret="$(jq -r '.secret_access_key // empty' <<<"$r2_json")"
+          bucket="$(json_field bucket "$r2_json")"
+          endpoint="$(json_field endpoint "$r2_json")"
+          akid="$(json_field access_key_id "$r2_json")"
+          secret="$(json_field secret_access_key "$r2_json")"
           if [[ -n "$bucket" && -n "$endpoint" && -n "$akid" && -n "$secret" ]]; then
             echo "::add-mask::$akid"
             echo "::add-mask::$secret"
