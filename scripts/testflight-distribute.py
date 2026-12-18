@@ -160,13 +160,20 @@ def main() -> None:
         if attributes.get("isInternalGroup") and attributes.get("hasAccessToAllBuilds"):
             print(f"{name}: internal group already receives every build")
             continue
-        status, body = call(
-            "POST",
-            f"/betaGroups/{group['id']}/relationships/builds",
-            {
-                "data": [{"type": "builds", "id": build_id}],
-            },
-        )
+        # A build listed as VALID can still be unknown to tester groups for a
+        # few minutes (HTTP 404), so retry that and server errors.
+        for attempt in range(10):
+            status, body = call(
+                "POST",
+                f"/betaGroups/{group['id']}/relationships/builds",
+                {
+                    "data": [{"type": "builds", "id": build_id}],
+                },
+            )
+            if status != 404 and status < 500 or attempt == 9:
+                break
+            print(f"{name}: HTTP {status} adding the build; retrying in 30s", flush=True)
+            time.sleep(30)
         if status >= 300 and status != 409:
             sys.exit(f"Adding the build to {name} failed with HTTP {status}: {json.dumps(body)[:2000]}")
         print(f"{name}: build {build_number} added")

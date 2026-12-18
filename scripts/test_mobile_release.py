@@ -375,6 +375,24 @@ class TesterDistributionTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "No TestFlight tester groups"):
                 script.main()
 
+    def test_testflight_retries_a_valid_build_tester_groups_cannot_see_yet(self):
+        script = load_script("testflight-distribute")
+        missing = {"errors": [{"status": "404", "code": "NOT_FOUND"}]}
+        replies = [
+            (200, {"data": [{"id": "app"}]}),
+            (200, {"data": [{"id": "build", "attributes": {"processingState": "VALID"}}]}),
+            (200, {"data": [{"id": "group", "attributes": {"isInternalGroup": True}}]}),
+            (404, missing),
+            (204, {}),
+        ]
+        with (
+            patch.dict(os.environ, {"BUILD_NUMBER": "9.2"}, clear=True),
+            patch.object(script, "call", side_effect=replies) as call,
+            patch.object(script.time, "sleep"),
+        ):
+            script.main()
+        self.assertEqual(call.call_count, len(replies))
+
     def test_testflight_waits_for_exact_dbm_build_and_assigns_external_group(self):
         script = load_script("testflight-distribute")
         replies = [
