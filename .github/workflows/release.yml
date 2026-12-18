@@ -308,7 +308,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --release -p dbm-sign
+          cargo build --locked --release -p dbm-sign -p dbm-delta
           target/release/dbm-sign target/native/release/DBM-macOS.zip target/native/release/DBM.app.tar.gz
           rm -f "$RUNNER_TEMP/anybase-mldsa65.seed"
       # Patch updates rebuild the app file by file from the installed copy
@@ -324,7 +324,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          cargo build --locked --release -p dbm-delta
           previous="$RUNNER_TEMP/previous"
           rm -rf "$previous" && mkdir -p "$previous"
           tag="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
@@ -415,7 +414,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config libgtk-4-dev
+          sudo apt-get install -y libssl-dev lld pkg-config libgtk-4-dev
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.94.0
@@ -428,8 +427,15 @@ jobs:
           workspaces: |
             ${{ matrix.app }} -> target
             . -> target
-      - run: cargo build --manifest-path ${{ matrix.app }}/Cargo.toml --locked --release
-      - run: cargo build --locked --release -p dbm-sign
+      - env:
+          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=lld' || '' }}
+        run: cargo build --manifest-path ${{ matrix.app }}/Cargo.toml --locked --release
+      - if: runner.os == 'Linux'
+        env:
+          RUSTFLAGS: -C link-arg=-fuse-ld=lld
+        run: cargo build --locked --release -p dbm-sign -p dbm-delta
+      - if: runner.os != 'Linux'
+        run: cargo build --locked --release -p dbm-sign
       - name: Stage and sign the executable
         shell: bash
         run: |
@@ -456,6 +462,14 @@ jobs:
         with:
           name: release-${{ runner.os }}
           path: release/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: build-tools-linux
+          path: |
+            target/release/dbm-sign
+            target/release/dbm-delta
           if-no-files-found: error
 
   windows-installer:
@@ -501,14 +515,15 @@ jobs:
         with:
           name: release-Windows
           path: windows
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/download-artifact@v4
         with:
-          toolchain: 1.94.0
-      - uses: Swatinem/rust-cache@v2
+          name: build-tools-linux
+          path: ${{ runner.temp }}/tools
       - name: Build and sign DBM-Windows-x64-setup.exe
         shell: bash
         run: |
           set -euo pipefail
+          chmod +x "$RUNNER_TEMP/tools/dbm-sign"
           sudo apt-get update
           sudo apt-get install -y nsis
           mkdir -p release
@@ -518,8 +533,7 @@ jobs:
             -DICON="$PWD/apps/native/icons/icon.ico" \
             -DOUTFILE="$PWD/release/DBM-Windows-x64-setup.exe" \
             apps/native/windows/installer.nsi
-          cargo build --locked --release -p dbm-sign
-          target/release/dbm-sign release/DBM-Windows-x64-setup.exe
+          "$RUNNER_TEMP/tools/dbm-sign" release/DBM-Windows-x64-setup.exe
           rm -f "$RUNNER_TEMP/anybase-mldsa65.seed"
       - name: Remove temporary ML-DSA-65 seed
         if: always()
@@ -533,10 +547,12 @@ jobs:
 
   # Patch updates (docs/releases.md#patch-updates): from each of the newest
   # earlier releases to this one, for every file an installed copy updates.
-  # Without them apps download whole files, so nothing here fails a release.
-  patches:
+  # Windows and Linux patches start as soon as workbench finishes without
+  # waiting for macOS notarization. Without patches apps download whole files,
+  # so nothing here fails a release.
+  patches-desktop:
     name: Patch updates (${{ matrix.asset }})
-    needs: [prepare, macos, workbench]
+    needs: [prepare, workbench]
     environment: release
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -546,7 +562,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        asset: [DBM-macOS.zip, DBM-Windows-x64.exe, DBM-Linux-x64, DBM-Linux-x86_64.AppImage]
+        asset: [DBM-Windows-x64.exe, DBM-Linux-x64, DBM-Linux-x86_64.AppImage]
     env:
       GH_TOKEN: ${{ github.token }}
       BUILD: ${{ needs.prepare.outputs.build }}
@@ -579,10 +595,10 @@ jobs:
               printf 'ANYBASE_UPDATE_MLDSA_SEED_FILE=%s\n' "$seed_path"
             } >> "$GITHUB_ENV"
           fi
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/download-artifact@v4
         with:
-          toolchain: 1.94.0
-      - uses: Swatinem/rust-cache@v2
+          name: build-tools-linux
+          path: ${{ runner.temp }}/tools
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
@@ -593,12 +609,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --release -p dbm-delta -p dbm-sign
-          bash scripts/patch-updates.sh "$ASSET" "assets/$ASSET" "$BUILD" patches
+          chmod +x "$RUNNER_TEMP/tools/dbm-delta" "$RUNNER_TEMP/tools/dbm-sign"
+          DBM_DELTA="$RUNNER_TEMP/tools/dbm-delta" bash scripts/patch-updates.sh "$ASSET" "assets/$ASSET" "$BUILD" patches
           shopt -s nullglob
           signed=(patches/*.dbmpatch)
           if (( ${#signed[@]} > 0 )); then
-            target/release/dbm-sign "${signed[@]}"
+            "$RUNNER_TEMP/tools/dbm-sign" "${signed[@]}"
           fi
           rm -f "$RUNNER_TEMP/anybase-mldsa65.seed"
       - name: Remove temporary ML-DSA-65 seed
@@ -611,9 +627,81 @@ jobs:
           path: patches/*
           if-no-files-found: ignore
 
+  patches-macos:
+    name: Patch updates (DBM-macOS.zip)
+    needs: [prepare, macos, workbench]
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUILD: ${{ needs.prepare.outputs.build }}
+      ASSET: DBM-macOS.zip
+      DBM_UPDATE_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      DBM_UPDATE_SIGNING_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: aws-actions/configure-aws-credentials@v6.2.3
+        with:
+          role-to-assume: ${{ env.RELEASE_SIGNER_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Load optional ML-DSA-65 post-quantum updater key
+        shell: bash
+        run: |
+          set -euo pipefail
+          raw="$(aws secretsmanager get-secret-value --secret-id production/signing/release --query SecretString --output text)"
+          mldsa_pub="$(jq -r '.anybase_update.mldsa65_public_key // empty' <<<"$raw" | tr -d '\r\n')"
+          mldsa_seed="$(jq -r '.anybase_update.mldsa65_seed // empty' <<<"$raw" | tr -d '\r\n')"
+          unset raw
+          if [[ -n "$mldsa_pub" && -n "$mldsa_seed" ]]; then
+            echo "::add-mask::$mldsa_seed"
+            seed_path="$RUNNER_TEMP/anybase-mldsa65.seed"
+            (umask 077 && printf '%s' "$mldsa_seed" > "$seed_path")
+            unset mldsa_seed
+            {
+              printf 'ANYBASE_UPDATE_MLDSA_PUBLIC_KEY=%s\n' "$mldsa_pub"
+              printf 'ANYBASE_UPDATE_MLDSA_SEED_FILE=%s\n' "$seed_path"
+            } >> "$GITHUB_ENV"
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-tools-linux
+          path: ${{ runner.temp }}/tools
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-macos
+          path: assets
+      - name: Build and sign patches from earlier releases
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/tools/dbm-delta" "$RUNNER_TEMP/tools/dbm-sign"
+          DBM_DELTA="$RUNNER_TEMP/tools/dbm-delta" bash scripts/patch-updates.sh "$ASSET" "assets/$ASSET" "$BUILD" patches
+          shopt -s nullglob
+          signed=(patches/*.dbmpatch)
+          if (( ${#signed[@]} > 0 )); then
+            "$RUNNER_TEMP/tools/dbm-sign" "${signed[@]}"
+          fi
+          rm -f "$RUNNER_TEMP/anybase-mldsa65.seed"
+      - name: Remove temporary ML-DSA-65 seed
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/anybase-mldsa65.seed"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patches-DBM-macOS.zip
+          path: patches/*
+          if-no-files-found: ignore
+
   publish:
     name: Validate and publish
-    needs: [prepare, macos, workbench, windows-installer, patches]
+    needs: [prepare, macos, workbench, windows-installer, patches-desktop, patches-macos]
     # Patches are optional: the release goes out with whichever were made.
     if: >-
       !cancelled() && needs.prepare.result == 'success' && needs.macos.result == 'success' &&

@@ -695,13 +695,12 @@ fn unxz(data: &[u8], limit: u64) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// xz at its strongest setting, with a dictionary no larger than the data.
+/// xz at preset 4, with a dictionary no larger than the data. Keeps patch
+/// sizes close to preset 9 while running many times faster in release CI.
 #[cfg(feature = "generate")]
 fn xz(data: &[u8]) -> io::Result<Vec<u8>> {
-    let mut options = lzma_rust2::XzOptions::with_preset(9);
+    let mut options = lzma_rust2::XzOptions::with_preset(4);
     let lzma = &mut options.lzma_options;
-    lzma.nice_len = lzma_rust2::LzmaOptions::NICE_LEN_MAX;
-    lzma.depth_limit = 512;
     lzma.dict_size = u32::try_from(data.len())
         .unwrap_or(u32::MAX)
         .clamp(4096, lzma.dict_size);
