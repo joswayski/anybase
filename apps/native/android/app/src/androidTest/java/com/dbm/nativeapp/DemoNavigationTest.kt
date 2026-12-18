@@ -3,8 +3,8 @@ package com.dbm.nativeapp
 import android.app.UiAutomation
 import android.content.Intent
 import android.graphics.Bitmap
-import android.os.ParcelFileDescriptor
 import android.text.InputType
+import android.view.inputmethod.EditorInfo
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -76,7 +76,9 @@ class DemoNavigationTest {
         compose.onNodeWithTag("results-rows").performTouchInput { swipeUp() }
         compose.onNodeWithText("id").assertIsDisplayed()
         assertEquals(headerTop, compose.onNodeWithTag("results-header").fetchSemanticsNode().boundsInRoot.top, 0.5f)
-        check(compose.onNodeWithText("Maya Okafor").fetchSemanticsNode().boundsInRoot.top < firstRowTop)
+        // The rows are lazy, so a row scrolled out of view leaves the tree instead of only moving up.
+        val scrolledFirstRowTop = compose.onAllNodesWithText("Maya Okafor").fetchSemanticsNodes().singleOrNull()?.boundsInRoot?.top
+        check(scrolledFirstRowTop == null || scrolledFirstRowTop < firstRowTop)
         capture("table-scrolled")
         compose.onNodeWithText("SQL query").performClick()
         compose.onNodeWithTag("editor").assertTextEquals("SELECT 1")
@@ -192,10 +194,14 @@ class DemoNavigationTest {
         }
     }
 
+    /** The input type the focused field hands the keyboard, read from the same EditorInfo the IME receives. */
     private fun currentInputType(): Int? {
-        val output = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("dumpsys input_method")
-        val dump = ParcelFileDescriptor.AutoCloseInputStream(output).bufferedReader().use { it.readText() }
-        return Regex("inputType=0x([0-9a-fA-F]+)").find(dump)?.groupValues?.get(1)?.toIntOrNull(16)
+        var inputType: Int? = null
+        activity.scenario.onActivity {
+            val editorInfo = EditorInfo()
+            if (it.window.decorView.findFocus()?.onCreateInputConnection(editorInfo) != null) inputType = editorInfo.inputType
+        }
+        return inputType
     }
 
     private fun capture(name: String) {
