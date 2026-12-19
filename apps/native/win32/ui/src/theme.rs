@@ -55,12 +55,12 @@ pub fn parse_color(hex: &str) -> Color32 {
     ACCENT
 }
 
-/// Red Hat Mono Regular: all UI, code and grid text.
+/// Paper Mono Regular: all UI, code and grid text.
 pub const fn ui(size: f32) -> Font {
     Font::regular(size)
 }
 
-/// Red Hat Mono Bold, for headings and primary buttons.
+/// Paper Mono Bold, for headings and primary buttons.
 pub const fn bold(size: f32) -> Font {
     Font::bold(size)
 }

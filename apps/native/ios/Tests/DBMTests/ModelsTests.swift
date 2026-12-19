@@ -4,8 +4,8 @@ import UIKit
 
 final class ModelsTests: XCTestCase {
     func testBundledFontsUseRegisteredPostScriptNames() {
-        for name in ["RedHatMono-Regular", "RedHatMono-Bold", "RedHatMono-Italic", "RedHatMono-BoldItalic"] {
-            XCTAssertEqual(UIFont(name: name, size: 15)?.familyName, "Red Hat Mono", name)
+        for name in ["PaperMono-Regular", "PaperMono-Bold"] {
+            XCTAssertEqual(UIFont(name: name, size: 15)?.familyName, "Paper Mono", name)
         }
     }
     func testAppMetadataPreservesNativeDisplayAndPrivateNetworkUsage() {

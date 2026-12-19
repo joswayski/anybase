@@ -49,11 +49,11 @@ enum Graphite {
 
     private static var fontsRegistered = false
 
-    /// Registers the bundled Red Hat Mono faces at launch.
+    /// Registers the bundled Paper Mono faces at launch.
     static func registerFonts() {
         guard !fontsRegistered else { return }
         fontsRegistered = true
-        for name in ["RedHatMono-Regular", "RedHatMono-Bold", "RedHatMono-Italic", "RedHatMono-BoldItalic"] {
+        for name in ["PaperMono-Regular", "PaperMono-Bold"] {
             if let url = Bundle.main.url(forResource: name, withExtension: "ttf") {
                 CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
             }
@@ -72,7 +72,7 @@ enum Graphite {
         let bold = weight.rawValue >= NSFont.Weight.semibold.rawValue
         let key = fontKey(style: bold ? 1 : 0, size: size)
         if let cached = fontCache[key] { return cached }
-        let name = bold ? "RedHatMono-Bold" : "RedHatMono-Regular"
+        let name = bold ? "PaperMono-Bold" : "PaperMono-Regular"
         let font = NSFont(name: name, size: size) ?? .monospacedSystemFont(ofSize: size, weight: weight)
         fontCache[key] = font
         return font
@@ -82,12 +82,13 @@ enum Graphite {
         ui(size, weight)
     }
 
+    /// Paper Mono has no italic face, so this slants the regular one about 12°.
     static func italicMono(_ size: CGFloat) -> NSFont {
         if !fontsRegistered { registerFonts() }
         let key = fontKey(style: 2, size: size)
         if let cached = fontCache[key] { return cached }
-        let font = NSFont(name: "RedHatMono-Italic", size: size)
-            ?? NSFontManager.shared.convert(ui(size), toHaveTrait: .italicFontMask)
+        var slant = CGAffineTransform(a: 1, b: 0, c: 0.2126, d: 1, tx: 0, ty: 0)
+        let font = CTFontCreateCopyWithAttributes(ui(size) as CTFont, size, &slant, nil) as NSFont
         fontCache[key] = font
         return font
     }

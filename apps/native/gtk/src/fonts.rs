@@ -1,4 +1,4 @@
-//! Bundled Red Hat Mono for Pango, through fontconfig.
+//! Bundled Paper Mono for Pango, through fontconfig.
 //!
 //! The Pango in Ubuntu 24.04 (1.52) cannot add a font file to its font map,
 //! so the bundled faces are written to the cache directory and added to the
@@ -7,33 +7,27 @@
 
 use std::path::{Path, PathBuf};
 
-const FONTS: [(&str, &[u8]); 4] = [
+/// Paper Mono has no italic faces; Pango slants the upright ones for
+/// `font-style: italic`.
+const FONTS: [(&str, &[u8]); 2] = [
     (
-        "RedHatMono-Regular.ttf",
-        include_bytes!("../../fonts/RedHatMono-Regular.ttf"),
+        "PaperMono-Regular.ttf",
+        include_bytes!("../../fonts/PaperMono-Regular.ttf"),
     ),
     (
-        "RedHatMono-Bold.ttf",
-        include_bytes!("../../fonts/RedHatMono-Bold.ttf"),
-    ),
-    (
-        "RedHatMono-Italic.ttf",
-        include_bytes!("../../fonts/RedHatMono-Italic.ttf"),
-    ),
-    (
-        "RedHatMono-BoldItalic.ttf",
-        include_bytes!("../../fonts/RedHatMono-BoldItalic.ttf"),
+        "PaperMono-Bold.ttf",
+        include_bytes!("../../fonts/PaperMono-Bold.ttf"),
     ),
 ];
 
-/// Makes Red Hat Mono available to this process. When it cannot, the app
+/// Makes Paper Mono available to this process. When it cannot, the app
 /// falls back to the system monospace font.
 pub fn prepare() {
     let Some(directory) = directory() else {
         return;
     };
     if let Err(error) = install(&directory) {
-        eprintln!("Red Hat Mono is unavailable: {error}");
+        eprintln!("Paper Mono is unavailable: {error}");
         return;
     }
     for (name, _) in FONTS {
@@ -122,7 +116,7 @@ fn add_app_font(path: &Path) {
     let added = unsafe { ffi::FcConfigAppFontAddFile(std::ptr::null_mut(), file.as_ptr()) };
     if added == 0 {
         eprintln!(
-            "Red Hat Mono is unavailable: fontconfig rejected {}",
+            "Paper Mono is unavailable: fontconfig rejected {}",
             path.display()
         );
     }

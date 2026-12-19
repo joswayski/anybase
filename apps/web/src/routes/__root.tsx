@@ -3,8 +3,8 @@
 import type { ReactNode } from "react";
 import { createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
 import appCss from "../styles.css?url";
-import redHatMono400 from "@fontsource/red-hat-mono/files/red-hat-mono-latin-400-normal.woff2?url";
-import redHatMono700 from "@fontsource/red-hat-mono/files/red-hat-mono-latin-700-normal.woff2?url";
+import paperMono400 from "../fonts/PaperMono-Regular.woff2?url";
+import paperMono700 from "../fonts/PaperMono-Bold.woff2?url";
 import { NotFound } from "../components/NotFound";
 import { PRODUCT_NAME, SITE_DESCRIPTION, SITE_URL } from "../site";
 
@@ -31,7 +31,7 @@ export const Route = createRootRoute({
     links: [
       { rel: "stylesheet", href: appCss },
       // Fetch the UI font alongside the stylesheet instead of after it.
-      ...[redHatMono400, redHatMono700].map((href) => ({
+      ...[paperMono400, paperMono700].map((href) => ({
         rel: "preload",
         href,
         as: "font",

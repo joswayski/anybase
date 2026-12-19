@@ -1,43 +1,44 @@
 @import "tailwindcss";
 
-/* Red Hat Mono is bundled with the site, never fetched from a font CDN. */
+/* Paper Mono (OFL 1.1, ./fonts) is bundled with the site, never fetched from a font CDN. It has no
+   italic faces; browsers slant the upright ones. */
 @font-face {
-  font-family: "Red Hat Mono";
+  font-family: "Paper Mono";
   font-style: normal;
   font-display: swap;
   font-weight: 400;
-  src: url("@fontsource/red-hat-mono/files/red-hat-mono-latin-400-normal.woff2") format("woff2");
+  src: url("./fonts/PaperMono-Regular.woff2") format("woff2");
 }
 
 @font-face {
-  font-family: "Red Hat Mono";
+  font-family: "Paper Mono";
   font-style: normal;
   font-display: swap;
   font-weight: 700;
-  src: url("@fontsource/red-hat-mono/files/red-hat-mono-latin-700-normal.woff2") format("woff2");
+  src: url("./fonts/PaperMono-Bold.woff2") format("woff2");
 }
 
-/* Metric-matched fallback: local Courier New (or a metric clone) given Red Hat Mono's width and
-   line box, so swapping the web font in moves nothing. */
+/* Metric-matched fallback: local Courier New (or a metric clone) given Paper Mono's width (0.606 em)
+   and line box (955 + 245 per 1000 em), so swapping the web font in moves nothing. */
 @font-face {
-  font-family: "Red Hat Mono Fallback";
+  font-family: "Paper Mono Fallback";
   font-weight: 100 550;
   src:
     local("Courier New"), local("CourierNewPSMT"), local("Liberation Mono"), local("Cousine"), local("Droid Sans Mono");
-  ascent-override: 101.82%;
-  descent-override: 30.5%;
+  ascent-override: 94.57%;
+  descent-override: 24.261%;
   line-gap-override: 0%;
-  size-adjust: 99.984%;
+  size-adjust: 100.984%;
 }
 
 @font-face {
-  font-family: "Red Hat Mono Fallback";
+  font-family: "Paper Mono Fallback";
   font-weight: 551 1000;
   src: local("Courier New Bold"), local("CourierNewPS-BoldMT"), local("Liberation Mono Bold"), local("Cousine Bold");
-  ascent-override: 101.82%;
-  descent-override: 30.5%;
+  ascent-override: 94.57%;
+  descent-override: 24.261%;
   line-gap-override: 0%;
-  size-adjust: 99.984%;
+  size-adjust: 100.984%;
 }
 
 /* Graphite tokens, from docs/design-system.md. */
@@ -62,8 +63,8 @@
 }
 
 @theme {
-  --font-sans: "Red Hat Mono", "Red Hat Mono Fallback", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --font-mono: "Red Hat Mono", "Red Hat Mono Fallback", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-sans: "Paper Mono", "Paper Mono Fallback", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-mono: "Paper Mono", "Paper Mono Fallback", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --font-weight-medium: 400;
   --font-weight-semibold: 700;
   --color-canvas: var(--bg);

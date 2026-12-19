@@ -1,5 +1,5 @@
 //! A software renderer for the display list (feature `raster`): tiny-skia
-//! for shapes and ab_glyph for Red Hat Mono, so screens can be snapshot off
+//! for shapes and ab_glyph for Paper Mono, so screens can be snapshot off
 //! Windows. It approximates Direct2D closely enough to check layout; the
 //! Windows renderer stays the reference for how text looks.
 
@@ -10,16 +10,19 @@ use crate::geom::{Color32, Pos2, Radius, Rect};
 use crate::paint::{DisplayList, Shape};
 use crate::text::{ASCENT, Font, FontBackend};
 
-static FACES: [&[u8]; 4] = [
-    include_bytes!("../../../fonts/RedHatMono-Regular.ttf"),
-    include_bytes!("../../../fonts/RedHatMono-Bold.ttf"),
-    include_bytes!("../../../fonts/RedHatMono-Italic.ttf"),
-    include_bytes!("../../../fonts/RedHatMono-BoldItalic.ttf"),
+/// Regular and bold. Paper Mono has no italic faces; italics are the upright
+/// face slanted, like DirectWrite's oblique simulation.
+static FACES: [&[u8]; 2] = [
+    include_bytes!("../../../fonts/PaperMono-Regular.ttf"),
+    include_bytes!("../../../fonts/PaperMono-Bold.ttf"),
 ];
 
+/// Horizontal shift per pixel above the baseline for simulated italics
+/// (about 11 degrees, like the platforms' synthesized obliques).
+const OBLIQUE_SLANT: f32 = 0.2;
+
 fn face(font: Font) -> FontRef<'static> {
-    let i = usize::from(font.bold) | usize::from(font.italic) << 1;
-    FontRef::try_from_slice(FACES[i]).expect("bundled Red Hat Mono parses")
+    FontRef::try_from_slice(FACES[usize::from(font.bold)]).expect("bundled Paper Mono parses")
 }
 
 /// Glyph advances from the bundled faces.
@@ -30,7 +33,7 @@ impl FontBackend for RasterMetrics {
         let f = face(font);
         let id = f.glyph_id(ch);
         if id.0 == 0 && !ch.is_ascii() {
-            return font.size * 0.600;
+            return font.size * 0.606;
         }
         f.as_scaled(PxScale::from(font.size * em_to_px(&f)))
             .h_advance(id)
@@ -326,6 +329,7 @@ fn draw_text(
     );
     let (w, h) = (pm.width() as i32, pm.height() as i32);
     let baseline = (pos.y + font.size * ASCENT) * scale;
+    let slant = if font.italic { OBLIQUE_SLANT } else { 0.0 };
     let mut x = pos.x * scale;
     let data = pm.pixels_mut();
     for ch in text.chars() {
@@ -334,8 +338,10 @@ fn draw_text(
         if let Some(outline) = f.outline_glyph(glyph) {
             let bounds = outline.px_bounds();
             outline.draw(|gx, gy, cov| {
-                let px = bounds.min.x as i32 + gx as i32;
                 let py = bounds.min.y as i32 + gy as i32;
+                let px = bounds.min.x as i32
+                    + gx as i32
+                    + ((baseline - py as f32) * slant).round() as i32;
                 if px < cl.max(0)
                     || py < ct.max(0)
                     || px >= cr.min(w)

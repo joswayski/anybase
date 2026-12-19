@@ -62,14 +62,16 @@ Connection palette offered in the profile editor: `#4c9aff`, `#ff9f43`,
 
 ## Typography
 
-- UI, data, and code: **Red Hat Mono** (OFL 1.1), with monospaced numerals in grids.
+- UI, data, and code: **Paper Mono** (OFL 1.1), with monospaced numerals in grids.
 - Use the real regular (400) and bold (700) faces: former medium roles use
   regular, and semibold roles use bold. Keep the existing size scale.
+- Paper Mono has no italic faces. The few italic roles (`NULL` cells, hints)
+  use the platform's slanted regular face, not a second family.
 - Desktop font files live in `apps/native/fonts`; macOS `build.sh`
   copies them into its bundle, the GTK app embeds them and registers them
   with fontconfig, and the Win32 app embeds them and loads them
   into DirectWrite as an in-memory font collection. Android and iPhone bundle the same TTFs in their
-  resources, and the website bundles WOFF2 faces from `@fontsource/red-hat-mono`.
+  resources, and the website bundles the matching WOFF2 faces in `apps/web/src/fonts`.
   No client fetches fonts from an external service at runtime.
 - Native system dialogs, menus, and SF Symbol icons retain platform rendering.
 

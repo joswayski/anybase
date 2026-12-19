@@ -18,7 +18,7 @@ enum Graphite {
         let key = Int((size * 100).rounded()) * 2 + (bold ? 1 : 0)
         fontLock.lock()
         if let cached = fontCache[key] { fontLock.unlock(); return cached }
-        let resolved = UIFont(name: bold ? "RedHatMono-Bold" : "RedHatMono-Regular", size: size) ?? .monospacedSystemFont(ofSize: size, weight: bold ? .bold : .regular)
+        let resolved = UIFont(name: bold ? "PaperMono-Bold" : "PaperMono-Regular", size: size) ?? .monospacedSystemFont(ofSize: size, weight: bold ? .bold : .regular)
         fontCache[key] = resolved
         fontLock.unlock()
         return resolved

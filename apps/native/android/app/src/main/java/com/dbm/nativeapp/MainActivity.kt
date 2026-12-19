@@ -39,7 +39,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -90,10 +89,8 @@ private val PrimaryButtonPadding = PaddingValues(horizontal = 13.dp, vertical = 
 private val SecondaryButtonPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp)
 private val SmallButtonPadding = PaddingValues(horizontal = 9.dp, vertical = 5.dp)
 private val UiFont = FontFamily(
-    Font(R.font.red_hat_mono_regular, FontWeight.Normal),
-    Font(R.font.red_hat_mono_bold, FontWeight.Bold),
-    Font(R.font.red_hat_mono_italic, FontWeight.Normal, FontStyle.Italic),
-    Font(R.font.red_hat_mono_bold_italic, FontWeight.Bold, FontStyle.Italic),
+    Font(R.font.paper_mono_regular, FontWeight.Normal),
+    Font(R.font.paper_mono_bold, FontWeight.Bold),
 )
 private val MonoFont = UiFont
 private val FieldUiStyle = TextStyle(Text, 13.sp, fontFamily = UiFont)
