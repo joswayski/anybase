@@ -1,4 +1,4 @@
-import { REPO_URL, REPOSITORY } from "./site";
+import { REPO_URL } from "./site";
 
 const DOWNLOAD_BASE = `${REPO_URL}/releases/latest/download`;
 
@@ -23,31 +23,28 @@ export const DOWNLOADS = [
 
 export type DownloadId = (typeof DOWNLOADS)[number]["id"];
 
-/** Bytes of each asset in the latest release, keyed by file name. */
-export type DownloadSizes = Record<string, number>;
+/** Bytes of each download, read when the site is built. */
+export type DownloadSizes = Partial<Record<DownloadId, number>>;
 
-export function parseDownloadSizes(release: unknown): DownloadSizes {
-  const assets = (release as { assets?: unknown } | null)?.assets;
-  if (!Array.isArray(assets)) throw new Error("Release has no assets");
-  const sizes: DownloadSizes = {};
-  for (const { name, size } of assets) {
-    if (typeof name === "string" && Number.isSafeInteger(size) && size > 0) sizes[name] = size;
-  }
-  return sizes;
-}
-
-/** Runs in the visitor's browser, so GitHub's hourly limit applies per visitor rather than to the site. */
-export async function fetchDownloadSizes(signal: AbortSignal): Promise<DownloadSizes> {
-  const response = await fetch(`https://api.github.com/repos/${REPOSITORY}/releases/latest`, {
-    headers: { Accept: "application/vnd.github+json" },
-    signal,
-  });
-  if (!response.ok) throw new Error(`Release request failed with ${response.status}`);
-  return parseDownloadSizes(await response.json());
-}
-
-export function downloadFileName(href: string): string {
-  return href.slice(href.lastIndexOf("/") + 1);
+/**
+ * Asks each download link for its size when the site is built, so the button
+ * renders with it rather than growing once a request answers. A HEAD request to
+ * the download link isn't held to the REST API's hourly limit per IP, which
+ * Cloudflare's shared build machines exhaust. A size GitHub doesn't give is left out.
+ */
+export async function fetchDownloadSizes(): Promise<DownloadSizes> {
+  const sizes = await Promise.all(
+    DOWNLOADS.map(async ({ id, href }) => {
+      try {
+        const response = await fetch(href, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+        const bytes = Number(response.headers.get("content-length"));
+        return response.ok && Number.isSafeInteger(bytes) && bytes > 0 ? [[id, bytes] as const] : [];
+      } catch {
+        return [];
+      }
+    }),
+  );
+  return Object.fromEntries(sizes.flat());
 }
 
 /** Decimal megabytes, as macOS and browsers' download lists show them. */
@@ -93,3 +90,20 @@ export function detectMobile({ userAgent, platform, maxTouchPoints = 0 }: Platfo
   if (/iphone|ipad|ipod/i.test(hint) || (/mac/i.test(hint) && maxTouchPoints > 1)) return "ios";
   return null;
 }
+
+/**
+ * Runs while <head> is parsed: marks <html> with `data-download` (a DownloadId,
+ * MobileId, or "other") so CSS shows the visitor's download option from the
+ * first paint. The prerendered page holds every option. Both detectors are
+ * inlined as source, so they must not refer to anything outside themselves.
+ */
+export const DOWNLOAD_TARGET_SCRIPT = `(() => {
+  const detectDownload = ${detectDownload.toString()};
+  const detectMobile = ${detectMobile.toString()};
+  const hints = {
+    userAgent: navigator.userAgent,
+    platform: navigator.userAgentData?.platform,
+    maxTouchPoints: navigator.maxTouchPoints,
+  };
+  document.documentElement.dataset.download = detectMobile(hints) ?? detectDownload(hints) ?? "other";
+})();`;

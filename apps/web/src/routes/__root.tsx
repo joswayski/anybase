@@ -6,6 +6,7 @@ import appCss from "../styles.css?url";
 import paperMono400 from "../fonts/PaperMono-Regular.woff2?url";
 import paperMono700 from "../fonts/PaperMono-Bold.woff2?url";
 import { NotFound } from "../components/NotFound";
+import { DOWNLOAD_TARGET_SCRIPT } from "../downloads";
 import { PRODUCT_NAME, SITE_DESCRIPTION, SITE_URL } from "../site";
 
 export const Route = createRootRoute({
@@ -58,9 +59,10 @@ function RootDocument() {
 
 function RootHtml({ children }: { children: ReactNode }) {
   return (
-    <html lang="en">
+    <html lang="en" suppressHydrationWarning>
       <head>
         <HeadContent />
+        <script dangerouslySetInnerHTML={{ __html: DOWNLOAD_TARGET_SCRIPT }} suppressHydrationWarning />
       </head>
       <body>
         {children}

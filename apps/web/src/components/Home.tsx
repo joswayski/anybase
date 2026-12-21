@@ -2,16 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import {
   ANDROID_TESTERS_GROUP_URL,
-  detectDownload,
-  detectMobile,
-  downloadFileName,
   DOWNLOADS,
-  fetchDownloadSizes,
   formatDownloadSize,
   PLAY_TESTING_URL,
   TESTFLIGHT_URL,
   type DownloadId,
-  type MobileId,
+  type DownloadSizes,
 } from "../downloads";
 import { formatRelativeTime, type LatestChange } from "../latestChanges";
 import {
@@ -41,25 +37,11 @@ import { ScreenshotViewer } from "./ScreenshotViewer";
 
 type HomeProps = {
   latestChanges: readonly LatestChange[];
+  downloadSizes: DownloadSizes;
   builtAt: number;
 };
 
-export function Home({ latestChanges, builtAt }: HomeProps) {
-  // undefined until the browser has been checked; null for phones and unknown systems.
-  const [platform, setPlatform] = useState<DownloadId | null | undefined>(undefined);
-  const [mobile, setMobile] = useState<MobileId | null>(null);
-
-  useEffect(() => {
-    const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
-    const hints = {
-      userAgent: nav.userAgent,
-      platform: nav.userAgentData?.platform,
-      maxTouchPoints: nav.maxTouchPoints,
-    };
-    setMobile(detectMobile(hints));
-    setPlatform(detectDownload(hints));
-  }, []);
-
+export function Home({ latestChanges, downloadSizes, builtAt }: HomeProps) {
   return (
     <main className="mx-auto w-full max-w-2xl px-6 py-16 sm:py-24">
       <header>
@@ -77,7 +59,7 @@ export function Home({ latestChanges, builtAt }: HomeProps) {
         </p>
 
         <div className="mt-8 min-h-11">
-          <DownloadAction platform={platform} mobile={mobile} />
+          <DownloadOptions sizes={downloadSizes} />
           <noscript>
             <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
               <a href={`${REPO_URL}/releases/latest`} className="download-button">
@@ -172,7 +154,7 @@ function ScreenshotGallery() {
   );
 }
 
-function LatestChanges({ latestChanges, builtAt }: HomeProps) {
+function LatestChanges({ latestChanges, builtAt }: Omit<HomeProps, "downloadSizes">) {
   const [now, setNow] = useState(builtAt);
 
   useEffect(() => {
@@ -227,14 +209,28 @@ function LatestChanges({ latestChanges, builtAt }: HomeProps) {
   );
 }
 
-/** One button for the visitor's desktop, the phone beta on iPhone and Android, or a note otherwise. */
-function DownloadAction({ platform, mobile }: { platform: DownloadId | null | undefined; mobile: MobileId | null }) {
-  // Prerendered HTML can't know the visitor's system; hold the space until it does.
-  if (platform === undefined) return null;
+/**
+ * One button for the visitor's desktop, the phone beta on iPhone and Android, or
+ * a note otherwise. The prerendered page holds all of them and CSS shows the one
+ * DOWNLOAD_TARGET_SCRIPT picked, so nothing appears or moves after it loads.
+ */
+function DownloadOptions({ sizes }: { sizes: DownloadSizes }) {
+  return (
+    <>
+      {DOWNLOADS.map((download) => (
+        <div key={download.id} data-download-option={download.id}>
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
+            <a href={download.href} className="download-button">
+              <PlatformIcon id={download.id} />
+              Download for {download.platform}
+              <DownloadSize bytes={sizes[download.id]} />
+            </a>
+            <SourceButton />
+          </div>
+        </div>
+      ))}
 
-  if (mobile === "ios") {
-    return (
-      <>
+      <div data-download-option="ios">
         <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
           <a href={TESTFLIGHT_URL} className="download-button">
             <AppleIcon className="h-[1.15rem] w-[1.15rem] shrink-0" />
@@ -243,58 +239,29 @@ function DownloadAction({ platform, mobile }: { platform: DownloadId | null | un
           <SourceButton />
         </div>
         <MobileBetaNote store="TestFlight" />
-      </>
-    );
-  }
+      </div>
 
-  if (mobile === "android") {
-    return (
-      <>
+      <div data-download-option="android">
         <AndroidBetaSteps />
         <div className="mt-3.5">
           <SourceButton />
         </div>
         <MobileBetaNote store="Google Play" />
-      </>
-    );
-  }
+      </div>
 
-  const download = DOWNLOADS.find((item) => item.id === platform);
-  if (!download) {
-    return (
-      <>
+      <div data-download-option="other">
         <p className="text-sm leading-relaxed text-ink-secondary">
           {PRODUCT_NAME} runs on macOS, Windows, and Linux. Open this page on your computer to download it.
         </p>
         <div className="mt-6">
           <SourceButton />
         </div>
-      </>
-    );
-  }
-
-  return (
-    <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
-      <a href={download.href} className="download-button">
-        <PlatformIcon id={download.id} />
-        Download for {download.platform}
-        <DownloadSize href={download.href} />
-      </a>
-      <SourceButton />
-    </div>
+      </div>
+    </>
   );
 }
 
-/** The file's size, shown once GitHub answers; nothing when it doesn't. */
-function DownloadSize({ href }: { href: string }) {
-  const [bytes, setBytes] = useState<number>();
-  useEffect(() => {
-    const controller = new AbortController();
-    fetchDownloadSizes(controller.signal)
-      .then((sizes) => setBytes(sizes[downloadFileName(href)]))
-      .catch(() => {});
-    return () => controller.abort();
-  }, [href]);
+function DownloadSize({ bytes }: { bytes: number | undefined }) {
   return bytes ? <small className="download-size">{formatDownloadSize(bytes)}</small> : null;
 }
 

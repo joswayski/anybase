@@ -10,5 +10,5 @@ export const Route = createFileRoute("/")({
 });
 
 function HomeRoute() {
-  return <Home latestChanges={__LATEST_CHANGES__} builtAt={__BUILT_AT__} />;
+  return <Home latestChanges={__LATEST_CHANGES__} downloadSizes={__DOWNLOAD_SIZES__} builtAt={__BUILT_AT__} />;
 }

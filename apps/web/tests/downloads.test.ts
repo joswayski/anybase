@@ -3,10 +3,8 @@ import {
   ANDROID_TESTERS_GROUP_URL,
   detectDownload,
   detectMobile,
-  downloadFileName,
+  DOWNLOAD_TARGET_SCRIPT,
   DOWNLOADS,
-  formatDownloadSize,
-  parseDownloadSizes,
   PLAY_TESTING_URL,
   TESTFLIGHT_URL,
 } from "../src/downloads";
@@ -97,19 +95,19 @@ describe("DOWNLOADS", () => {
   });
 });
 
-describe("download sizes", () => {
-  it("reads each button's file size from the release's assets", () => {
-    const sizes = parseDownloadSizes({
-      assets: [
-        { name: "Anybase-macOS.dmg", size: 17_278_660 },
-        { name: "Anybase-Windows-x64-setup.exe", size: 4_949_957 },
-        { name: "DBM-macOS.dmg", size: 1 },
-      ],
-    });
-    const shown = DOWNLOADS.map((download) => {
-      const bytes = sizes[downloadFileName(download.href)];
-      return bytes && formatDownloadSize(bytes);
-    });
-    expect(shown).toEqual(["17 MB", "4.9 MB", undefined]);
+describe("DOWNLOAD_TARGET_SCRIPT", () => {
+  it.each([
+    ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", 0, "macos"],
+    ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", 5, "ios"],
+    ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", 0, "windows"],
+    [ANDROID, 5, "android"],
+    ["Mozilla/5.0 (X11; CrOS armv7l 15117.111.0) AppleWebKit/537.36", 0, "other"],
+  ])("marks %s with %i touch points as %s", (userAgent, maxTouchPoints, expected) => {
+    // The script runs on its own in <head>, so it must work without this module's scope.
+    const documentElement = { dataset: {} as Record<string, string> };
+    vi.stubGlobal("navigator", { userAgent, maxTouchPoints });
+    vi.stubGlobal("document", { documentElement });
+    new Function(DOWNLOAD_TARGET_SCRIPT)();
+    expect(documentElement.dataset.download).toBe(expected);
   });
 });
