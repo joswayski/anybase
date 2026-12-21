@@ -302,8 +302,8 @@ function AndroidBetaSteps() {
 function MobileBetaNote({ store }: { store: string }) {
   return (
     <p className="mt-4 text-xs leading-relaxed text-ink-muted">
-      The phone app is a beta through {store}: read-only connections over verified TLS. For the full app on macOS,
-      Windows, or Linux, open this page on your computer.
+      The phone app is a beta through {store}. For the full app on macOS, Windows, or Linux, open this page on your
+      computer.
     </p>
   );
 }
