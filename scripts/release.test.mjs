@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 
 import {
+  desktopNotes,
   highlightNotes,
   mobileNotes,
   nextReleaseVersion,
@@ -144,6 +145,39 @@ test("the release page leads with that release's own downloads", () => {
   assert.ok(!body.includes("/releases/latest/"));
   assert.ok(body.endsWith(`## What's changed\n\n${notes}`));
   assert.ok(releaseBody("v2026.12.21.1", "").endsWith("* Maintenance release"));
+});
+
+test("desktop notes list only commits that ship in a desktop app, labelled when some get them", () => {
+  const commits = [
+    { subject: "Fix phone builds after the mobile bridge change", body: "", paths: ["apps/native/bridge/src/lib.rs"] },
+    { subject: "Let the phone apps edit data like desktop", body: "", paths: ["apps/native/bridge/src/lib.rs"] },
+    { subject: "Keep typing fast on Mac and iPhone", body: "", paths: ["apps/native/bridge/src/lib.rs"] },
+    { subject: "Update the website", body: "", paths: ["apps/web/src/index.tsx"] },
+    { subject: "Show downloads on the release page", body: "", paths: ["scripts/release.mjs", "docs/releases.md"] },
+    { subject: "Swipe to refresh", body: "", paths: ["apps/native/android/app/src/Main.kt"] },
+    { subject: "Faster Postgres connects", body: "", paths: ["crates/dbm-core/src/postgres.rs"] },
+    {
+      subject: "Selectable update notes",
+      body: "",
+      paths: ["apps/native/gtk/src/dialogs.rs", "apps/native/win32/x.rs"],
+    },
+    { subject: "Isolate Redis", body: "", paths: ["crates/dbm-core/tests/redis.rs"] },
+    {
+      subject: "Merge pull request #30 from joswayski/android",
+      body: "Fix Android sign-in\n\nDetails",
+      paths: ["crates/dbm-core/src/session.rs"],
+    },
+  ];
+  assert.equal(
+    desktopNotes(commits),
+    [
+      "* Keep typing fast on Mac and iPhone (macOS only)",
+      "* Faster Postgres connects",
+      "* Selectable update notes (Windows and Linux)",
+    ].join("\n"),
+  );
+  assert.equal(desktopNotes(commits.slice(0, 6)).split("\n").length, 1);
+  assert.equal(desktopNotes(commits.slice(3, 6)), "* Maintenance release");
 });
 
 test("mobile notes list only the commits that ship in that app", () => {

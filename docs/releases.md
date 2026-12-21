@@ -32,8 +32,13 @@ promoted to a wider audience.
    other files are for automatic updates, and one pointing phone users to
    anyba.se. Under "What's changed" come the release highlights (see
    [Release highlights](#release-highlights)) followed by the commit subjects
-   (or pull request titles, for merges) on `main` since the previous release
-   (Dependabot bumps are omitted); without highlights, just the commits.
+   (or pull request titles, for merges) on `main` since the previous release;
+   without highlights, just the commits. The commits are only those that change
+   a desktop app's code, by the same path rules the highlights use, labelled
+   "(Windows only)" or "(macOS and Linux)" when only some apps get them.
+   Website, tooling, mobile and Dependabot commits are omitted, and so are
+   commits whose title names only the phone apps (iPhone, iOS, Android, mobile,
+   phone), since the bridge and core they change are shared with macOS.
    Installed apps never read the page: they show the manifests' `notes`, which
    hold only the highlights (or commits), never the download table.
 2. **macOS** builds the universal app with `apps/native/macos/build.sh`

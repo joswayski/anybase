@@ -1,7 +1,7 @@
 // Version and release-note helpers for the per-merge release workflow.
 //
 //   node scripts/release.mjs version     # next CalVer for the commit being released
-//   node scripts/release.mjs notes       # Markdown notes since the previous release
+//   node scripts/release.mjs notes       # desktop apps' commit notes since the previous release
 //   node scripts/release.mjs highlights  # user-facing highlights and their history
 //   node scripts/release.mjs body        # the release page: downloads for $TAG, then $NOTES
 //   node scripts/release.mjs mobile-notes  # TestFlight and Play notes per mobile app
@@ -12,7 +12,7 @@
 import { appendFileSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { releaseHighlights } from "./release-highlights.mjs";
+import { pathApps, releaseHighlights } from "./release-highlights.mjs";
 
 export const RELEASE_TIME_ZONE = "America/New_York";
 const MAX_RELEASES_PER_DAY = 99;
@@ -76,24 +76,62 @@ export function nextReleaseVersion(date, tags) {
  */
 export function releaseNotes(commits) {
   const lines = [];
-  for (const { subject, body } of commits) {
+  for (const { subject, body, label = "" } of commits) {
     const merge = /^Merge pull request #(\d+) from (\S+)/u.exec(subject);
-    const title = merge
-      ? body
-          .split(/\r?\n/u)
-          .find((line) => line.trim())
-          ?.trim() || subject
-      : subject;
+    const title = commitTitle(subject, body);
     if (/^Bump \S+ from \S+ to \S+/u.test(title) || (merge && merge[2].includes("dependabot/"))) continue;
     const reference = merge && !title.includes(`#${merge[1]}`) ? ` (#${merge[1]})` : "";
-    lines.push(`* ${title}${reference}`);
+    lines.push(`* ${title}${reference}${label}`);
   }
   return lines.length > 0 ? lines.join("\n") : "* Maintenance release";
+}
+
+/** A commit as users read it: GitHub merge commits by pull request title. */
+function commitTitle(subject, body) {
+  if (!/^Merge pull request #\d+ from /u.test(subject)) return subject;
+  return (
+    body
+      .split(/\r?\n/u)
+      .find((line) => line.trim())
+      ?.trim() || subject
+  );
 }
 
 // Apps a highlight's `platforms` can name, with how notes label them. A
 // highlight without `platforms` applies to every desktop app.
 const PLATFORM_LABELS = { macos: "macOS", windows: "Windows", linux: "Linux" };
+
+/** " (Windows only)" or " (macOS and Linux)" for some desktop apps, "" for all. */
+function appsLabel(platforms) {
+  if (!platforms || platforms.length === Object.keys(PLATFORM_LABELS).length) return "";
+  const names = platforms.map((platform) => PLATFORM_LABELS[platform]).join(" and ");
+  return ` (${names}${platforms.length === 1 ? " only" : ""})`;
+}
+
+/**
+ * The desktop apps' notes when highlights can't be written: the commits that
+ * change a desktop app's code (`pathApps`), labelled when only some apps get
+ * them. The bridge and core are shared with the phone apps, so a commit whose
+ * title names only the phone apps is theirs and left out.
+ */
+export function desktopNotes(commits) {
+  return releaseNotes(
+    commits.flatMap((commit) => {
+      const apps = new Set(commit.paths.flatMap(pathApps));
+      const title = commitTitle(commit.subject, commit.body);
+      if (
+        apps.size === 0 ||
+        (/\b(?:iPhone|iPad|iOS|Android|mobile|phones?)\b/iu.test(title) &&
+          !/\b(?:macOS|Mac|Windows|Linux)\b/iu.test(title))
+      )
+        return [];
+      const platforms = Object.entries(PLATFORM_LABELS)
+        .filter(([, name]) => apps.has(name))
+        .map(([platform]) => platform);
+      return [{ ...commit, label: appsLabel(platforms) }];
+    }),
+  );
+}
 
 function validPlatforms(platforms) {
   return (
@@ -156,14 +194,7 @@ export function releaseHistory(previous, release) {
  * which every platform's older installs read: one for some apps names them.
  */
 export function highlightNotes(highlights) {
-  return highlights
-    .map(({ title, body, platforms }) => {
-      const label = platforms
-        ? ` (${platforms.map((platform) => PLATFORM_LABELS[platform]).join(" and ")}${platforms.length === 1 ? " only" : ""})`
-        : "";
-      return `* ${title}${label} — ${body}`;
-    })
-    .join("\n");
+  return highlights.map(({ title, body, platforms }) => `* ${title}${appsLabel(platforms)} — ${body}`).join("\n");
 }
 
 // First-install downloads, as the release page lists them. The publish job
@@ -299,7 +330,7 @@ async function main() {
   }
   if (command === "notes") {
     const previous = previousReleaseTag(sha);
-    const notes = releaseNotes(commitsSince(previous, sha));
+    const notes = desktopNotes(commitsSince(previous, sha));
     writeOutputs({ notes, previous_tag: previous ?? "" });
     process.stdout.write(`${notes}\n`);
     return;
