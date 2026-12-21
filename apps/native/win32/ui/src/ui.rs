@@ -289,10 +289,12 @@ impl<'a> Ui<'a> {
         self.max.max.x = right;
     }
 
+    /// Whether the pointer is over `rect` and no popup or dialog covers it.
     pub fn rect_contains_pointer(&self, rect: Rect) -> bool {
         self.ctx
             .pointer()
             .is_some_and(|p| rect.intersect(self.clip).contains(p))
+            && self.ctx.layer_on_top(self.layer)
     }
 
     // ---- placement ----------------------------------------------------------

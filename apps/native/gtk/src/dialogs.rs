@@ -335,6 +335,13 @@ fn body(text: &str, classes: &[&str]) -> gtk::Label {
     label
 }
 
+/// A [`body`] the pointer can select, so release notes can be copied.
+fn selectable(text: &str, classes: &[&str]) -> gtk::Label {
+    let label = body(text, classes);
+    label.set_selectable(true);
+    label
+}
+
 fn buttons(items: Vec<gtk::Button>) -> gtk::Box {
     let row = ui::hbox(8);
     row.add_css_class("dialog-actions");
@@ -434,8 +441,8 @@ fn version_line(version: &str) -> gtk::Label {
 /// Bold titles over muted descriptions.
 fn highlights(content: &gtk::Box, items: &[dbm_update::Highlight]) {
     for item in items {
-        content.append(&body(&item.title, &["bold", "strong"]));
-        let text = body(&item.body, &["secondary"]);
+        content.append(&selectable(&item.title, &["bold", "strong"]));
+        let text = selectable(&item.body, &["secondary"]);
         text.set_margin_bottom(8);
         content.append(&text);
     }
@@ -507,19 +514,22 @@ fn update_dialog(
     content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     match &update.highlights {
         Some(items) if items.is_empty() => {
-            content.append(&body("Behind-the-scenes fixes this time.", &["secondary"]));
+            content.append(&selectable(
+                "Behind-the-scenes fixes this time.",
+                &["secondary"],
+            ));
         }
         Some(items) => highlights(&content, items),
         None if !update.notes.trim().is_empty() => {
-            content.append(&body(update.notes.trim(), &["secondary"]));
+            content.append(&selectable(update.notes.trim(), &["secondary"]));
         }
-        None => content.append(&body(
+        None => content.append(&selectable(
             "Release highlights aren’t available for this update.",
             &["secondary"],
         )),
     }
     if tabs_open {
-        let note = body(RESTORE_NOTE, &["size-12", "muted"]);
+        let note = selectable(RESTORE_NOTE, &["size-12", "muted"]);
         note.set_margin_top(14);
         content.append(&note);
     }

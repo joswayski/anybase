@@ -173,7 +173,7 @@ impl ScrollArea {
         state.viewport = viewport.size();
         // Wheel: the innermost area under the pointer takes it, unless a
         // popup or dialog covers it there.
-        if ui.rect_contains_pointer(viewport) && ui.ctx.layer_on_top(ui.layer()) {
+        if ui.rect_contains_pointer(viewport) {
             let can_h = self.horizontal && state.content.x > viewport.width() + 0.5;
             let can_v = self.vertical && state.content.y > viewport.height() + 0.5;
             if can_h || can_v {

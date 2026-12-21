@@ -131,6 +131,8 @@ pub struct TextEdit<'t> {
     colors: Option<&'t dyn Fn(&str, Option<u64>) -> std::rc::Rc<[(usize, Color32)]>>,
     name: &'t str,
     read_only: bool,
+    /// Soft-wrap lines at the field's width instead of scrolling sideways.
+    wrap: bool,
     revision: Option<u64>,
 }
 
@@ -179,6 +181,7 @@ impl<'t> TextEdit<'t> {
             colors: None,
             name: "",
             read_only: false,
+            wrap: false,
             revision: None,
         }
     }
@@ -255,6 +258,13 @@ impl<'t> TextEdit<'t> {
     /// Selectable and copyable but not editable.
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
+        self
+    }
+
+    /// Wraps lines at the field's width, as a label does; for read-only
+    /// text sized to fit, so it never scrolls.
+    pub fn wrap(mut self) -> Self {
+        self.wrap = true;
         self
     }
 
@@ -353,6 +363,20 @@ impl<'t> TextEdit<'t> {
             }
         }
         let password = self.password;
+        let (wrap, multiline) = (self.wrap, self.multiline);
+        let layout = |fonts: &crate::text::Fonts, shown: &str| -> Vec<LineSpan> {
+            if !wrap {
+                return layout_lines(shown, multiline);
+            }
+            fonts
+                .wrap(shown, font, inner.width())
+                .into_iter()
+                .map(|l| LineSpan {
+                    start: l.range.start,
+                    end: l.range.end,
+                })
+                .collect()
+        };
         let editable = self.interactive && !self.read_only && ui.is_enabled();
         let mut submitted = false;
         let mut escaped = false;
@@ -388,7 +412,7 @@ impl<'t> TextEdit<'t> {
                 let lines_slice: &[LineSpan] = if let Some(rc) = &cached_rc {
                     rc
                 } else {
-                    owned_lines.insert(layout_lines(&shown, self.multiline))
+                    owned_lines.insert(layout(&ui.ctx.fonts, &shown))
                 };
                 if has_pointer_edit && let Some(p) = ui.ctx.pointer() {
                     let at = map_offset(
@@ -469,7 +493,7 @@ impl<'t> TextEdit<'t> {
                                     Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown
                                 )
                             {
-                                owned_lines = Some(layout_lines(self.text, true));
+                                owned_lines = Some(layout(&ui.ctx.fonts, self.text));
                                 lines_dirty = false;
                             }
                             let lines_slice: &[LineSpan] = if let Some(v) = &owned_lines {
@@ -564,7 +588,7 @@ impl<'t> TextEdit<'t> {
                 &owned_layout
             }
         } else {
-            let v = layout_lines(&shown, true);
+            let v = layout(&ui.ctx.fonts, &shown);
             if !password && effective_rev.is_some() {
                 let rc: Rc<[LineSpan]> = v.into();
                 store_lines_cache = Some(Rc::clone(&rc));
@@ -577,7 +601,7 @@ impl<'t> TextEdit<'t> {
         };
         // The wheel scrolls a multi-line field (the SQL editor). Only scan
         // every line for the widest width when horizontal scrolling is active.
-        if self.multiline && response.hovered {
+        if self.multiline && !self.wrap && response.hovered {
             let wheel = ui.ctx.wheel();
             if wheel != Vec2::ZERO {
                 let inner = rect.shrink2(self.margin);
@@ -644,7 +668,9 @@ impl<'t> TextEdit<'t> {
                 }
             }
         }
-        if !self.multiline {
+        if self.wrap {
+            vs.scroll = Vec2::ZERO;
+        } else if !self.multiline {
             if vs.scroll.x > 0.0 {
                 let w = fonts.width(&shown, font);
                 vs.scroll.x = vs.scroll.x.min((w - inner.width() + 2.0).max(0.0)).max(0.0);
@@ -1609,6 +1635,55 @@ mod tests {
         ctx.end_frame();
         assert_eq!(text, "x\ny");
         assert!(sel.1 <= 1, "caret moved to first line, got {sel:?}");
+    }
+
+    #[test]
+    fn dragging_across_wrapped_read_only_text_selects_and_copies_it() {
+        let platform = Rc::new(NullPlatform::default());
+        let mut ctx = Context::new(Fonts::new(Box::new(MonoMetrics)), platform.clone());
+        let font = Font::regular(10.0);
+        let lh = font.line_height();
+        // 70 px fits "alpha beta" (10 × 6.06 px), so "gamma" wraps below it.
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(70.0, lh * 2.0));
+        let id = Id::new("note");
+        let mut frame = |events: Vec<Event>| {
+            ctx.begin_frame(RawInput {
+                events,
+                screen: area.size(),
+                ..Default::default()
+            });
+            let mut text = String::from("alpha beta gamma");
+            let mut ui = Ui::root(&mut ctx, area, Layer::Background);
+            let out = TextEdit::multiline(id, &mut text)
+                .read_only()
+                .wrap()
+                .frameless()
+                .margin(0.0, 0.0)
+                .font(font)
+                .show_in(&mut ui, area);
+            ctx.end_frame();
+            out.selection
+        };
+        let (start, end) = (pos2(1.0, lh * 0.5), pos2(3.0 * 6.06 + 1.0, lh * 1.5));
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: crate::input::Button::Primary,
+            pressed,
+            double: false,
+        };
+        frame(vec![Event::PointerMoved(start)]);
+        frame(vec![button(start, true)]);
+        frame(vec![Event::PointerMoved(end)]);
+        assert_eq!(order(frame(vec![button(end, false)])), (0, 14));
+        frame(vec![Event::Key {
+            key: Key::C,
+            pressed: true,
+            modifiers: Modifiers::COMMAND,
+        }]);
+        assert_eq!(
+            platform.clipboard.borrow().as_deref(),
+            Some("alpha beta gam")
+        );
     }
 
     #[test]

@@ -1335,6 +1335,30 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_hides_the_pointer_from_hover_checks_behind_it() {
+        let mut c = ctx();
+        let screen = Rect::from_ltrb(0.0, 0.0, 400.0, 300.0);
+        let row = Rect::from_ltrb(0.0, 100.0, 400.0, 130.0);
+        let row_hovered = |c: &mut Context, dialog: bool| {
+            c.begin_frame(RawInput {
+                events: vec![Event::PointerMoved(pos2(200.0, 115.0))],
+                screen: screen.size(),
+                ..Default::default()
+            });
+            let hovered = crate::Ui::root(c, screen, Layer::Background).rect_contains_pointer(row);
+            if dialog {
+                let _ = button(c, "backdrop", screen, Layer::Modal);
+            }
+            c.end_frame();
+            hovered
+        };
+        row_hovered(&mut c, false);
+        assert!(row_hovered(&mut c, false));
+        row_hovered(&mut c, true);
+        assert!(!row_hovered(&mut c, true), "the row under a dialog");
+    }
+
+    #[test]
     fn hover_is_correct_on_the_first_presented_frame() {
         let mut c = ctx();
         let p = pos2(10.0, 10.0);

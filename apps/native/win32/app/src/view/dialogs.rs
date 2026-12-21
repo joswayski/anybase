@@ -113,13 +113,21 @@ fn version_line(ui: &mut Ui, version: &str) {
     });
 }
 
-/// Bold titles over short, muted descriptions.
-fn release_highlights(ui: &mut Ui, highlights: &[dbm_update::Highlight]) {
-    for h in highlights {
-        ui.label_wrapped(&h.title, theme::bold(13.0), theme::TEXT_STRONG, false);
-        ui.label_wrapped(&h.body, theme::ui(12.5), theme::SECONDARY, false);
+/// Bold titles over short, muted descriptions, selectable to copy.
+fn release_highlights(ui: &mut Ui, version: &str, highlights: &[dbm_update::Highlight]) {
+    for (i, h) in highlights.iter().enumerate() {
+        let id = ui.make_id(("release-note", version, i));
+        let (title, body) = (theme::bold(13.0), theme::ui(12.5));
+        widgets::selectable_label(ui, id.with("title"), &h.title, title, theme::TEXT_STRONG);
+        widgets::selectable_label(ui, id.with("body"), &h.body, body, theme::SECONDARY);
         ui.add_space(8.0);
     }
+}
+
+/// The update dialog's muted text, selectable to copy.
+fn update_note(ui: &mut Ui, key: &str, text: &str, size: f32, color: Color32) {
+    let id = ui.make_id(("update-note", key));
+    widgets::selectable_label(ui, id, text, theme::ui(size), color);
 }
 
 /// Cancel (Escape) and a confirm button; `Some(true)` confirms. The dialog
@@ -272,40 +280,26 @@ impl Workbench {
                 ui.label("What’s new", theme::bold(10.5), theme::FAINT);
                 ui.separator(theme::BORDER);
                 ui.add_space(4.0);
-                match &update.highlights {
-                    Some(h) if h.is_empty() => {
-                        ui.label_wrapped(
-                            "Behind-the-scenes fixes this time.",
-                            theme::ui(12.5),
-                            theme::SECONDARY,
-                            false,
-                        );
+                let notes = match &update.highlights {
+                    Some(h) if h.is_empty() => Some("Behind-the-scenes fixes this time."),
+                    Some(h) => {
+                        release_highlights(ui, &update.version, h);
+                        None
                     }
-                    Some(h) => release_highlights(ui, h),
-                    None if !update.notes.trim().is_empty() => {
-                        ui.label_wrapped(
-                            update.notes.trim(),
-                            theme::ui(12.5),
-                            theme::SECONDARY,
-                            false,
-                        );
-                    }
-                    None => {
-                        ui.label_wrapped(
-                            "Release highlights aren’t available for this update.",
-                            theme::ui(12.5),
-                            theme::SECONDARY,
-                            false,
-                        );
-                    }
+                    None if !update.notes.trim().is_empty() => Some(update.notes.trim()),
+                    None => Some("Release highlights aren’t available for this update."),
+                };
+                if let Some(notes) = notes {
+                    update_note(ui, "notes", notes, 12.5, theme::SECONDARY);
                 }
                 if tabs_open {
                     ui.add_space(14.0);
-                    ui.label_wrapped(
+                    update_note(
+                        ui,
+                        "tabs",
                         "Your open tabs will reopen after the update. Unsaved queries and staged edits are kept.",
-                        theme::ui(12.0),
+                        12.0,
                         theme::MUTED,
-                        false,
                     );
                 }
                 ui.add_space(14.0);
@@ -400,7 +394,7 @@ impl Workbench {
                         for release in &day.releases {
                             version_line(ui, &release.version);
                             ui.add_space(4.0);
-                            release_highlights(ui, &release.highlights);
+                            release_highlights(ui, &release.version, &release.highlights);
                         }
                         ui.add_space(6.0);
                     }

@@ -911,6 +911,24 @@ pub struct ModalOutput<R> {
     pub backdrop_clicked: bool,
 }
 
+/// Wrapped text, like [`Ui::label_wrapped`], that the pointer selects and
+/// Ctrl+C copies.
+pub fn selectable_label(ui: &mut Ui, id: Id, text: &str, font: Font, color: Color32) -> Rect {
+    let width = ui.available_width().max(20.0);
+    let lines = ui.ctx.fonts.wrap(text, font, width).len();
+    let rect = ui.allocate(vec2(width, font.line_height() * lines as f32));
+    let mut text = text.to_owned();
+    crate::text_edit::TextEdit::multiline(id, &mut text)
+        .read_only()
+        .wrap()
+        .frameless()
+        .margin(0.0, 0.0)
+        .font(font)
+        .text_color(color)
+        .show_in(ui, rect);
+    rect
+}
+
 /// A centred dialog over a 55% backdrop. Its height is its content's,
 /// scrolling when the window is too short.
 pub fn modal<R>(
