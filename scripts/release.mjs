@@ -3,9 +3,11 @@
 //   node scripts/release.mjs version     # next CalVer for the commit being released
 //   node scripts/release.mjs notes       # Markdown notes since the previous release
 //   node scripts/release.mjs highlights  # user-facing highlights and their history
+//   node scripts/release.mjs body        # the release page: downloads for $TAG, then $NOTES
 //   node scripts/release.mjs mobile-notes  # TestFlight and Play notes per mobile app
 //
-// Each writes its results to $GITHUB_OUTPUT when it is set.
+// Each writes its results to $GITHUB_OUTPUT when it is set; `body` prints its
+// result.
 
 import { appendFileSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -164,6 +166,36 @@ export function highlightNotes(highlights) {
     .join("\n");
 }
 
+// First-install downloads, as the release page lists them. The publish job
+// copies each from its DBM-named updater file.
+const DOWNLOADS = [
+  ["macOS 13 or newer (Apple Silicon and Intel)", "Anybase-macOS.dmg"],
+  ["Windows (x64)", "Anybase-Windows-x64-setup.exe"],
+  ["Linux (x86_64 AppImage, GTK 4.12 or newer)", "Anybase-Linux-x86_64.AppImage"],
+];
+
+/**
+ * The GitHub release page: what to download from `tag`, then `notes`. Only
+ * the page shows this; the manifests' `notes`, which installed apps show,
+ * stay the plain notes.
+ */
+export function releaseBody(tag, notes, repository = "joswayski/anybase") {
+  const base = `https://github.com/${repository}/releases/download/${tag}`;
+  return [
+    "| Platform | Download |",
+    "| --- | --- |",
+    ...DOWNLOADS.map(([platform, file]) => `| ${platform} | [${file}](${base}/${file}) |`),
+    "",
+    "The other files are for automatic updates; you don't need them.",
+    "",
+    "For iPhone or Android, join the betas at [anyba.se](https://anyba.se).",
+    "",
+    "## What's changed",
+    "",
+    notes.trim() || "* Maintenance release",
+  ].join("\n");
+}
+
 // App directories, and the shared code every app that links it ships.
 const APP_DIRS = [
   ["apps/native/ios/", "ios"],
@@ -304,6 +336,12 @@ async function main() {
     process.stdout.write(`${notes}\n`);
     return;
   }
+  if (command === "body") {
+    const { TAG: tag, NOTES: notes = "", GITHUB_REPOSITORY: repository } = process.env;
+    if (!tag) throw new Error("TAG must name the release's tag");
+    process.stdout.write(`${releaseBody(tag, notes, repository || undefined)}\n`);
+    return;
+  }
   if (command === "mobile-notes") {
     // Since the previous mobile release's commit, when it is an earlier one.
     const previous = process.env.PREVIOUS_MOBILE_SHA || "";
@@ -324,7 +362,7 @@ async function main() {
     process.stdout.write(`iPhone:\n${ios}\n\nAndroid:\n${android}\n`);
     return;
   }
-  throw new Error("usage: node scripts/release.mjs <version|notes|highlights|mobile-notes>");
+  throw new Error("usage: node scripts/release.mjs <version|notes|highlights|body|mobile-notes>");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

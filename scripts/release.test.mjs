@@ -5,6 +5,7 @@ import {
   highlightNotes,
   mobileNotes,
   nextReleaseVersion,
+  releaseBody,
   releaseDate,
   releaseHistory,
   releaseNotes,
@@ -130,6 +131,19 @@ test("highlights read as plain notes for the release page and older installs", (
     ]),
     "* Snappier tabs (Windows only) — Fast.\n* Sharper text (macOS and Linux) — Crisp.",
   );
+});
+
+test("the release page leads with that release's own downloads", () => {
+  const notes = "* Copy rows as CSV — Paste them anywhere.\n\n### Commits\n\n* Add CSV copy";
+  const body = releaseBody("v2026.12.20.1", `${notes}\n`);
+  const base = "https://github.com/joswayski/anybase/releases/download/v2026.12.20.1";
+  for (const file of ["Anybase-macOS.dmg", "Anybase-Windows-x64-setup.exe", "Anybase-Linux-x86_64.AppImage"]) {
+    assert.ok(body.includes(`[${file}](${base}/${file})`), file);
+  }
+  assert.ok(body.startsWith("| Platform | Download |\n| --- | --- |\n"));
+  assert.ok(!body.includes("/releases/latest/"));
+  assert.ok(body.endsWith(`## What's changed\n\n${notes}`));
+  assert.ok(releaseBody("v2026.12.21.1", "").endsWith("* Maintenance release"));
 });
 
 test("mobile notes list only the commits that ship in that app", () => {

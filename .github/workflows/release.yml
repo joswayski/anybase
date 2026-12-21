@@ -139,8 +139,10 @@ jobs:
           set -euo pipefail
           git tag "$TAG" "$RELEASE_SHA"
           git push origin "refs/tags/${TAG}"
+          # The page leads with this release's downloads. Installed apps never
+          # read it: they show the manifests' plain `notes` (the job output).
           notes_file="$RUNNER_TEMP/release-notes.md"
-          printf '%s\n' "$NOTES" > "$notes_file"
+          node scripts/release.mjs body > "$notes_file"
           release_id="$(
             gh api --method POST "repos/${GITHUB_REPOSITORY}/releases" \
               -f tag_name="$TAG" \

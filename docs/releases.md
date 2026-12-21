@@ -27,10 +27,15 @@ promoted to a wider audience.
 ## How a release is built
 
 1. **prepare** picks the next version and build number, pushes the tag, and
-   creates a draft release. Its notes are the release highlights (see
+   creates a draft release. Its page starts with a table linking that tag's
+   three Anybase-named installers (`scripts/release.mjs body`), a line saying the
+   other files are for automatic updates, and one pointing phone users to
+   anyba.se. Under "What's changed" come the release highlights (see
    [Release highlights](#release-highlights)) followed by the commit subjects
    (or pull request titles, for merges) on `main` since the previous release
    (Dependabot bumps are omitted); without highlights, just the commits.
+   Installed apps never read the page: they show the manifests' `notes`, which
+   hold only the highlights (or commits), never the download table.
 2. **macOS** builds the universal app with `apps/native/macos/build.sh`
    (`DBM_UNIVERSAL=1`), signs it with the Developer ID and the hardened
    runtime, notarizes and staples it, and packages it three ways. The DMG is
@@ -307,7 +312,7 @@ reads the manifest, so the update review and What's new on each app list only
 its own and untagged ones; a release with nothing left for an app drops out of
 its What's new. Builds from before tags ignore the field (no manifest struct
 rejects unknown fields) and keep showing every highlight. The plain `notes`
-(the GitHub release page, the manifests' `notes`, and what older installs show)
+(the GitHub release page under its downloads, the manifests' `notes`, and what older installs show)
 label tagged highlights, such as "Snappier tabs (Windows only) — …". The publish job stamps the entry with the publication time. A release
 with nothing user-facing has an empty list. Missing credentials, provider
 errors, or rejected output leave this release out and keep the commit-based
