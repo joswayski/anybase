@@ -23,7 +23,7 @@ use dbm_core::{
     export::{export_csv, export_table},
     models::{
         CompletionCatalog, DatabaseEngine, MutationBatch, QueryRequest, SaveProfileInput,
-        SchemaNode, TableColumn, TableMetadata, TablePageRequest, TlsMode, WorkspaceInfo,
+        SchemaNode, TableColumn, TableMetadata, TablePageRequest, WorkspaceInfo,
     },
     session::DbSession,
     sql_complete::{CompletionItem, complete as complete_sql},
@@ -651,19 +651,16 @@ impl Drop for DbmBridgeSession {
     }
 }
 
-/// Keep mobile capabilities in the core boundary, not just hidden UI controls.
+/// Phones get the desktop's capabilities except SSH tunnels (no key files or
+/// agent on a phone) and the desktop self-updater (stores update the apps).
+/// Read-only profiles stay enforced by the core, as on desktop.
 async fn dispatch_mobile(state: &AppState, request: Request) -> Result<Vec<u8>, String> {
     match &request {
-        Request::SaveProfile { input } | Request::TestProfile { input } => {
-            if !input.read_only || input.tls_mode != TlsMode::Required || input.ssh.is_some() {
-                return Err("mobile connections require read-only mode and verified TLS; SSH is not supported".into());
-            }
+        Request::SaveProfile { input } | Request::TestProfile { input } if input.ssh.is_some() => {
+            return Err("SSH tunnels are not supported on phones".into());
         }
         Request::Connect { profile_id } => {
             let profile = state.profile(*profile_id).map_err(message)?;
-            if !profile.read_only || profile.tls_mode != TlsMode::Required {
-                return Err("mobile connections require read-only mode and verified TLS".into());
-            }
             let session = state.connect(profile.clone()).await.map_err(message)?;
             let databases = match session.list_databases().await {
                 Ok(databases) => databases,
@@ -674,12 +671,6 @@ async fn dispatch_mobile(state: &AppState, request: Request) -> Result<Vec<u8>, 
             };
             return ok_json(WorkspaceInfo { profile, databases });
         }
-        Request::ConnectDatabase { profile_id, .. } => {
-            let profile = state.profile(*profile_id).map_err(message)?;
-            if !profile.read_only || profile.tls_mode != TlsMode::Required {
-                return Err("mobile connections require read-only mode and verified TLS".into());
-            }
-        }
         Request::Disconnect { profile_id } => {
             state.disconnect(*profile_id).await;
             state
@@ -688,43 +679,15 @@ async fn dispatch_mobile(state: &AppState, request: Request) -> Result<Vec<u8>, 
                 .map_err(message)?;
             return ok_json(Value::Null);
         }
-        Request::ListProfiles {}
-        | Request::DeleteProfile { .. }
-        | Request::ListDatabases { .. }
-        | Request::LoadSchemaTree { .. }
-        | Request::LoadTablePage { .. }
-        | Request::Query { .. }
-        | Request::ListQueryHistory { .. }
-        // Pure parsing for the form's URL import; it touches no database or storage.
-        | Request::ParseConnectionUrl { .. } => {}
-        _ => return Err("operation is unavailable in the read-only mobile app".into()),
-    }
-    dispatch(state, clamp_mobile_request(request)).await
-}
-
-/// Mobile query results are capped at 1,000 rows (docs/mobile.md).
-const MOBILE_QUERY_ROWS: u32 = 1_000;
-/// Mobile table and key pages show 25 rows.
-const MOBILE_PAGE_ROWS: u32 = 25;
-
-/// Applies the mobile row caps here, so a client cannot ask for more.
-fn clamp_mobile_request(request: Request) -> Request {
-    match request {
-        Request::Query { mut request } => {
-            request.max_rows = Some(
-                request
-                    .max_rows
-                    .unwrap_or(MOBILE_QUERY_ROWS)
-                    .clamp(1, MOBILE_QUERY_ROWS),
-            );
-            Request::Query { request }
+        Request::UpdateCurrent {}
+        | Request::UpdateCheck {}
+        | Request::UpdateDownload { .. }
+        | Request::WhatsNew { .. } => {
+            return Err("the phone app updates through its store".into());
         }
-        Request::LoadTablePage { mut request } => {
-            request.limit = request.limit.clamp(1, MOBILE_PAGE_ROWS);
-            Request::LoadTablePage { request }
-        }
-        other => other,
+        _ => {}
     }
+    dispatch(state, request).await
 }
 
 async fn dispatch(state: &AppState, request: Request) -> Result<Vec<u8>, String> {
@@ -1328,7 +1291,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn mobile_profiles_persist_but_credentials_do_not_and_capabilities_fail_closed() {
+    fn mobile_profiles_persist_but_credentials_do_not_and_only_ssh_and_updates_are_refused() {
         let directory = std::env::temp_dir().join(format!("dbm-mobile-{}-é", Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("profiles.sqlite3");
@@ -1343,20 +1306,19 @@ mod tests {
             response_json(unsafe { dbm_bridge_session_call(session, bytes.as_ptr(), bytes.len()) })
         };
         let input = json!({"name":"Phone 🦀", "host":"db.invalid", "port":5432,
-            "username":"reader", "defaultDatabase":"app", "readOnly":true,
-            "tlsMode":"required", "password":"fixture-session-password"});
-        for (field, value) in [("readOnly", json!(false)), ("tlsMode", json!("preferred"))] {
-            let mut unsafe_input = input.clone();
-            unsafe_input[field] = value;
-            assert_eq!(
-                call(json!({"command":"saveProfile", "input":unsafe_input}))["ok"],
-                false
-            );
-            assert_eq!(
-                call(json!({"command":"testProfile", "input":unsafe_input}))["ok"],
-                false
-            );
+            "username":"reader", "defaultDatabase":"app", "readOnly":false,
+            "tlsMode":"disabled", "password":"fixture-session-password"});
+        let mut tunneled = input.clone();
+        tunneled["ssh"] = json!({"host":"jump.invalid", "port":22, "username":"me",
+            "privateKeyPath":null, "useAgent":true, "passwordAuth":false});
+        for command in ["saveProfile", "testProfile"] {
+            let refused = call(json!({"command":command, "input":tunneled}));
+            assert_eq!(refused["ok"], false);
+            assert!(refused["error"].as_str().unwrap().contains("SSH"));
         }
+        let update = call(json!({"command":"updateCheck"}));
+        assert_eq!(update["ok"], false);
+        assert!(update["error"].as_str().unwrap().contains("store"));
         let saved = call(json!({"command":"saveProfile", "input":input}));
         assert_eq!(saved["ok"], true);
         let id: Uuid = serde_json::from_value(saved["value"]["id"].clone()).unwrap();
@@ -1383,22 +1345,9 @@ mod tests {
             call(json!({"command":"parseConnectionUrl", "url":"ftp://x"}))["ok"],
             false
         );
-        assert_eq!(
-            call(
-                json!({"command":"exportCsv", "path":directory.join("must-not-exist.csv"),
-            "columns":["id"], "request":{"profileId":id,"schema":"public","table":"items",
-            "offset":0,"limit":50,"filters":[],"orderBy":null,"includeTotal":false}})
-            )["ok"],
-            false
-        );
-        assert!(!directory.join("must-not-exist.csv").exists());
-        assert_eq!(
-            call(
-                json!({"command":"applyTableMutations", "batch":{"profileId":id,
-            "database":"app","schema":"public","table":"items","mutations":[]}})
-            )["ok"],
-            false
-        );
+        // Writable, unencrypted profiles save like on desktop.
+        assert_eq!(summaries["value"][0]["profile"]["readOnly"], false);
+        assert_eq!(summaries["value"][0]["profile"]["tlsMode"], "disabled");
         assert_eq!(
             call(json!({"command":"disconnect","profile_id":id}))["ok"],
             true
@@ -1421,38 +1370,6 @@ mod tests {
         );
         drop(reopened);
         std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn mobile_requests_are_clamped_to_the_documented_row_caps() {
-        let id = Uuid::new_v4();
-        let query = |max_rows: Value| {
-            let request = serde_json::from_value(json!({"command": "query",
-                "request": {"profileId": id, "sql": "SELECT 1", "maxRows": max_rows}}))
-            .unwrap();
-            match clamp_mobile_request(request) {
-                Request::Query { request } => request.max_rows,
-                _ => panic!("expected a query"),
-            }
-        };
-        assert_eq!(query(json!(10_000)), Some(1_000));
-        assert_eq!(query(Value::Null), Some(1_000));
-        assert_eq!(query(json!(0)), Some(1));
-        assert_eq!(query(json!(200)), Some(200));
-        let page = |limit: u32| {
-            let request = serde_json::from_value(json!({"command": "loadTablePage",
-                "request": {"profileId": id, "schema": "public", "table": "items",
-                    "offset": 50, "limit": limit, "filters": [], "orderBy": null}}))
-            .unwrap();
-            match clamp_mobile_request(request) {
-                Request::LoadTablePage { request } => (request.offset, request.limit),
-                _ => panic!("expected a table page"),
-            }
-        };
-        assert_eq!(page(500), (50, 25));
-        assert_eq!(page(25), (50, 25));
-        assert_eq!(page(10), (50, 10));
-        assert_eq!(page(0), (50, 1));
     }
 
     #[test]
