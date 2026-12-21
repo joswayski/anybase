@@ -106,7 +106,7 @@ const SCHEMA = {
     },
   },
 };
-const MAX_REQUEST = 400_000;
+const MAX_REQUEST = 100_000;
 const MAX_RESPONSE = 128 * 1024;
 
 // Desktop source roots and the apps they reach.

@@ -301,7 +301,7 @@ mobile, website, docs, and secret-looking paths are excluded), and tells the
 model which app each change reaches. Each highlight is tagged with the desktop
 apps that show it instead of naming them in its text, and
 every app it names must be one a cited commit reaches. The last three releases' highlights are
-included so they are not repeated. Requests are capped at 400,000 characters by
+included so they are not repeated. Requests are capped at 100,000 characters by
 shortening diffs evenly and marking them truncated; commit metadata is always
 kept. Every highlight must cite commits in the range and pass plain-text,
 length, and unsupported-claim checks; these checks cannot prove every sentence
