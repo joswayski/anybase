@@ -194,17 +194,13 @@ The release reads `production/signing/release` through GitHub OIDC role
   `DBM_BUILD_NUMBER`, then `bash apps/native/android/build.sh assembleRelease bundleRelease`.
   Debug `.debug` installs are separate, and CI debug keys are not stable.
 - **Google Play:** every approved Android release uploads the signed AAB to
-  `se.anyba.app` on the **internal testing** and **closed testing** (`alpha`)
-  tracks in one edit (`PLAY_TRACK: internal,alpha`), using DBM's own service
-  account in `dbm_google_play.service_account_json`. It never falls back to
-  Caper's `google_play` key. No repository opt-in variable is needed.
-  Missing credentials or denied access fail the Android job rather than silently
-  skipping Play. Testers install and update through the Play Store after joining
-  https://play.google.com/apps/testing/se.anyba.app with an enrolled account.
-  Closed-testing members opt in at the same link after joining
-  anybase-testers@googlegroups.com. If Google accepts only a draft on a track,
-  the job warns; finish that rollout in Play Console before expecting an
-  install or update.
+  `se.anyba.app` on the **internal testing** and **production** tracks in one
+  edit (`PLAY_TRACK: internal,production`), using DBM's own service account in
+  `dbm_google_play.service_account_json`. It never falls back to Caper's
+  `google_play` key. No repository opt-in variable is needed. Missing
+  credentials or denied access fail the Android job rather than silently
+  skipping Play. If Google accepts only a draft on a track, the job warns;
+  finish that rollout in Play Console before expecting an install or update.
 - **Downloads:** the signed `DBM-Android.apk`, revision/version `BUILD.json`
   and `SHA256SUMS` go in the `mobile-latest` **prerelease**, never GitHub's
   desktop `releases/latest` target. This is an alternative to Play testing.

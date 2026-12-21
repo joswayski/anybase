@@ -181,12 +181,12 @@ jobs:
           path: dist/mobile/play/DBM-Android-Play.aab
           if-no-files-found: error
           retention-days: 30
-      - name: Roll out to Google Play internal and closed testers
+      - name: Roll out to Google Play internal and production
         env:
           ANDROID_NOTES: ${{ needs.resolve.outputs.android_notes }}
-          # internal: Friends & Family, immediately. alpha: the public beta
-          # (members of anybase-testers@googlegroups.com), after Google's review.
-          PLAY_TRACK: internal,alpha
+          # internal: Friends & Family, immediately. production: Google Play
+          # store release, after Google's review.
+          PLAY_TRACK: internal,production
         run: |
           set -euo pipefail
           umask 077

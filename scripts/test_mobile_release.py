@@ -170,7 +170,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_play_rollout_requires_dbm_credentials_without_shared_fallback(self):
         step = workflow("mobile-release.yml")["jobs"]["android"]["steps"][-2]
         self.assertNotIn("if", step)
-        self.assertEqual(step["env"]["PLAY_TRACK"], "internal,alpha")
+        self.assertEqual(step["env"]["PLAY_TRACK"], "internal,production")
         executable(self.bin / "aws", '#!/bin/sh\nprintf "%s" "$SIGNING_SECRET"\n')
         python = self.directory / "mobile-python/bin/python"
         python.parent.mkdir(parents=True)
