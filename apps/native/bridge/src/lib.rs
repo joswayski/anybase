@@ -679,6 +679,7 @@ async fn dispatch_mobile(state: &AppState, request: Request) -> Result<Vec<u8>, 
                 .map_err(message)?;
             return ok_json(Value::Null);
         }
+        #[cfg(feature = "desktop-updater")]
         Request::UpdateCurrent {}
         | Request::UpdateCheck {}
         | Request::UpdateDownload { .. }
@@ -1316,8 +1317,11 @@ mod tests {
             assert_eq!(refused["ok"], false);
             assert!(refused["error"].as_str().unwrap().contains("SSH"));
         }
+        // Phone builds leave the updater out entirely; with it compiled in,
+        // a mobile session still refuses it.
         let update = call(json!({"command":"updateCheck"}));
         assert_eq!(update["ok"], false);
+        #[cfg(feature = "desktop-updater")]
         assert!(update["error"].as_str().unwrap().contains("store"));
         let saved = call(json!({"command":"saveProfile", "input":input}));
         assert_eq!(saved["ok"], true);
