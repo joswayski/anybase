@@ -771,6 +771,11 @@ pub struct RowMutation {
     pub primary_key: Vec<Value>,
     pub xmin: Option<String>,
     pub deleted: bool,
+    /// A new row for a PostgreSQL or MySQL table: every non-NULL value in
+    /// `changes` is inserted, primary key included, and columns left NULL take
+    /// their default. `original`, `primary_key` and `xmin` are unused.
+    #[serde(default)]
+    pub inserted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -949,6 +954,7 @@ impl EditableQueryResult {
             primary_key,
             xmin: None,
             deleted,
+            inserted: false,
         }
     }
 }

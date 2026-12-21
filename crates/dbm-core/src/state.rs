@@ -609,6 +609,7 @@ mod tests {
                     primary_key: vec![json!(1)],
                     xmin: None,
                     deleted: false,
+                    inserted: false,
                 }],
             })
             .await

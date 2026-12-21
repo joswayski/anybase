@@ -845,7 +845,13 @@ impl PgSession {
         let predicates = batch
             .mutations
             .iter()
-            .map(|mutation| mutation_predicate(&metadata, mutation))
+            .map(|mutation| {
+                if mutation.inserted {
+                    Ok(String::new())
+                } else {
+                    mutation_predicate(&metadata, mutation)
+                }
+            })
             .collect::<AppResult<Vec<_>>>()?;
         let column_meta: Vec<(bool, String)> = metadata
             .columns
@@ -862,7 +868,29 @@ impl PgSession {
             .collect();
         let mut statements = Vec::with_capacity(batch.mutations.len());
         for (mutation, predicate) in batch.mutations.iter().zip(predicates) {
-            let statement = if mutation.deleted {
+            let statement = if mutation.inserted {
+                let (names, values): (Vec<_>, Vec<_>) = metadata
+                    .columns
+                    .iter()
+                    .zip(&mutation.changes)
+                    .filter(|(_, value)| !value.is_null())
+                    .map(|(column, value)| {
+                        (
+                            quote_identifier(&column.name),
+                            json_to_sql_for_type(value, &column.data_type),
+                        )
+                    })
+                    .unzip();
+                if names.is_empty() {
+                    format!("INSERT INTO {table_name} DEFAULT VALUES")
+                } else {
+                    format!(
+                        "INSERT INTO {table_name} ({}) VALUES ({})",
+                        names.join(", "),
+                        values.join(", ")
+                    )
+                }
+            } else if mutation.deleted {
                 format!("DELETE FROM {table_name} WHERE {predicate}")
             } else {
                 let assignments = metadata
@@ -2058,6 +2086,7 @@ mod tests {
                 primary_key: vec![Value::from(2)],
                 xmin: None,
                 deleted: false,
+                inserted: false,
             };
             let filter = build_predicate(
                 &metadata,
@@ -2171,6 +2200,103 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn inserts_fill_defaults_and_a_failed_insert_rolls_back_the_batch() {
+            let Some(profile) = profile(false) else {
+                return;
+            };
+            let session = PgSession::connect(profile, None).await.expect("connect");
+            let table = format!("dbm_test_{}", Uuid::new_v4().simple());
+            session
+                .client
+                .batch_execute(&format!(
+                    "CREATE TABLE public.{table} (id serial PRIMARY KEY, label text NOT NULL, note text DEFAULT 'fresh');
+                     INSERT INTO public.{table} (id, label) VALUES (100, 'existing')"
+                ))
+                .await
+                .expect("fixture");
+            let insert = |values: Vec<Value>| RowMutation {
+                original: vec![Value::Null; 3],
+                changes: values,
+                primary_key: Vec::new(),
+                xmin: None,
+                deleted: false,
+                inserted: true,
+            };
+            let batch = |mutations| MutationBatch {
+                profile_id: Uuid::nil(),
+                database: session.profile().default_database.clone(),
+                schema: "public".into(),
+                table: table.clone(),
+                mutations,
+            };
+            let rows = || async {
+                session
+                    .client
+                    .query(
+                        &format!("SELECT id, label, note FROM public.{table} ORDER BY id"),
+                        &[],
+                    )
+                    .await
+                    .expect("rows")
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.get::<_, i32>(0),
+                            row.get::<_, String>(1),
+                            row.get::<_, Option<String>>(2),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            // NULL columns take their defaults; a typed key is kept.
+            let result = session
+                .apply_mutations(&batch(vec![
+                    insert(vec![Value::Null, Value::from("serial"), Value::Null]),
+                    insert(vec![
+                        Value::from("7"),
+                        Value::from("typed"),
+                        Value::from("set"),
+                    ]),
+                ]))
+                .await
+                .expect("inserts");
+            assert_eq!((result.applied, result.conflicts.len()), (2, 0));
+            assert_eq!(
+                rows().await,
+                vec![
+                    (1, "serial".into(), Some("fresh".into())),
+                    (7, "typed".into(), Some("set".into())),
+                    (100, "existing".into(), Some("fresh".into())),
+                ]
+            );
+
+            // A duplicate key fails the batch, so the edit before it is undone.
+            let error = session
+                .apply_mutations(&batch(vec![
+                    RowMutation {
+                        original: vec![Value::from(100), Value::from("existing"), Value::Null],
+                        changes: vec![Value::from(100), Value::from("edited"), Value::Null],
+                        primary_key: vec![Value::from(100)],
+                        xmin: None,
+                        deleted: false,
+                        inserted: false,
+                    },
+                    insert(vec![Value::from(7), Value::from("again"), Value::Null]),
+                ]))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("23505"), "{error}");
+            assert_eq!(rows().await[2].1, "existing");
+
+            session
+                .client
+                .batch_execute(&format!("DROP TABLE public.{table}"))
+                .await
+                .expect("cleanup");
+        }
+
+        #[tokio::test]
         async fn query_errors_say_where_in_the_statement_they_are() {
             let Some(profile) = profile(false) else {
                 return;
@@ -2222,6 +2348,7 @@ mod tests {
                     primary_key: vec![Value::from(id)],
                     xmin: None,
                     deleted: false,
+                    inserted: false,
                 }],
             };
             let labels = || async {
@@ -2349,6 +2476,7 @@ mod tests {
                         primary_key: vec![Value::from(1)],
                         xmin: None,
                         deleted: false,
+                        inserted: false,
                     },
                     RowMutation {
                         original: Vec::new(),
@@ -2356,6 +2484,7 @@ mod tests {
                         primary_key: Vec::new(),
                         xmin: None,
                         deleted: true,
+                        inserted: false,
                     },
                 ],
             };
@@ -2554,6 +2683,7 @@ mod tests {
                         primary_key: vec![first[0].clone()],
                         xmin,
                         deleted: false,
+                        inserted: false,
                     }],
                 })
                 .await
@@ -2716,6 +2846,7 @@ mod tests {
                         primary_key: vec![page.rows[1][0].clone()],
                         xmin: None,
                         deleted: false,
+                        inserted: false,
                     }],
                 })
                 .await

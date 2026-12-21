@@ -281,6 +281,11 @@ impl RedisSession {
         if self.profile.read_only {
             return Err(AppError::Unsupported("profile is read-only".into()));
         }
+        if batch.mutations.iter().any(|mutation| mutation.inserted) {
+            return Err(AppError::Unsupported(
+                "adding rows to Redis keys isn't supported; run a command instead".into(),
+            ));
+        }
         self.invalidate_key_index_cache().await;
         let mut conn = self.conn();
         if batch.schema == "keys" && batch.table == "all" {
@@ -3060,6 +3065,7 @@ mod tests {
             primary_key: vec![JsonValue::from("token")],
             xmin: None,
             deleted: false,
+            inserted: false,
         };
         let saved = session
             .apply_mutations(&MutationBatch {
@@ -3186,6 +3192,7 @@ mod tests {
                     primary_key: vec![JsonValue::String("name".into())],
                     xmin: None,
                     deleted: false,
+                    inserted: false,
                 }],
             })
             .await
@@ -3218,6 +3225,7 @@ mod tests {
                     primary_key: vec![JsonValue::String("greeting".into())],
                     xmin: None,
                     deleted: true,
+                    inserted: false,
                 }],
             })
             .await
@@ -3347,6 +3355,7 @@ mod tests {
             primary_key: vec![JsonValue::from(index)],
             xmin: None,
             deleted,
+            inserted: false,
         };
         let result = session
             .apply_mutations(&MutationBatch {
@@ -3416,6 +3425,7 @@ mod tests {
             primary_key: vec![JsonValue::from(index)],
             xmin: None,
             deleted,
+            inserted: false,
         };
         let batch = |mutations| MutationBatch {
             profile_id: session.profile().id,
@@ -3591,6 +3601,7 @@ mod tests {
                 primary_key: vec![JsonValue::from("greeting")],
                 xmin: None,
                 deleted: false,
+                inserted: false,
             }],
         };
         let mut profile = original.profile().clone();
@@ -4186,6 +4197,7 @@ mod tests {
             changes,
             xmin: None,
             deleted,
+            inserted: false,
         }
     }
 

@@ -250,6 +250,7 @@ mod tests {
             primary_key: vec![json!(id)],
             xmin: Some("100".into()),
             deleted: false,
+            inserted: false,
         }
     }
 

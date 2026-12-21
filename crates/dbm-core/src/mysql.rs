@@ -561,14 +561,37 @@ impl MysqlSession {
         let predicates = batch
             .mutations
             .iter()
-            .map(|mutation| mutation_predicate(&metadata, mutation))
+            .map(|mutation| {
+                if mutation.inserted {
+                    Ok((String::new(), Vec::new()))
+                } else {
+                    mutation_predicate(&metadata, mutation)
+                }
+            })
             .collect::<AppResult<Vec<_>>>()?;
         let mut tx = conn.start_transaction(TxOpts::default()).await?;
         let mut prepared: HashMap<String, Statement> = HashMap::new();
         let mut applied = 0;
         let mut conflicts = Vec::new();
         for (mutation, (predicate, predicate_params)) in batch.mutations.iter().zip(predicates) {
-            let (statement, params) = if mutation.deleted {
+            let (statement, params) = if mutation.inserted {
+                let mut names = Vec::new();
+                let mut params = Vec::new();
+                for (column, value) in metadata.columns.iter().zip(&mutation.changes) {
+                    if !value.is_null() {
+                        names.push(quote_identifier(&column.name));
+                        params.push(mysql_param(value, &column.data_type));
+                    }
+                }
+                (
+                    format!(
+                        "INSERT INTO {table_name} ({}) VALUES ({})",
+                        names.join(", "),
+                        vec!["?"; names.len()].join(", ")
+                    ),
+                    params,
+                )
+            } else if mutation.deleted {
                 (
                     format!("DELETE FROM {table_name} WHERE {predicate}"),
                     predicate_params,
@@ -1476,6 +1499,7 @@ mod tests {
                 primary_key: vec![JsonValue::from(1)],
                 xmin: None,
                 deleted: false,
+                inserted: false,
             },
         )
         .expect("predicate");
@@ -2047,6 +2071,7 @@ mod tests {
                             primary_key: vec![rows[1][1].clone(), rows[1][0].clone()],
                             xmin: None,
                             deleted: false,
+                            inserted: false,
                         },
                         RowMutation {
                             original: rows[0].clone(),
@@ -2054,6 +2079,7 @@ mod tests {
                             primary_key: vec![rows[0][1].clone(), rows[0][0].clone()],
                             xmin: None,
                             deleted: true,
+                            inserted: false,
                         },
                     ],
                 })
@@ -2153,6 +2179,7 @@ mod tests {
                         primary_key: vec![row[0].clone()],
                         xmin: None,
                         deleted: false,
+                        inserted: false,
                     }],
                 })
                 .await
@@ -2296,6 +2323,7 @@ mod tests {
                         primary_key: vec![row[0].clone()],
                         xmin: None,
                         deleted: false,
+                        inserted: false,
                     }],
                 })
                 .await
@@ -2316,6 +2344,7 @@ mod tests {
                         primary_key: vec![row[0].clone()],
                         xmin: None,
                         deleted: false,
+                        inserted: false,
                     }],
                 })
                 .await
@@ -2329,6 +2358,90 @@ mod tests {
             );
 
             session.close().await;
+            admin
+                .run_query(&format!("DROP DATABASE {database}"), None)
+                .await
+                .expect("cleanup");
+            admin.close().await;
+        }
+
+        #[tokio::test]
+        async fn inserts_fill_defaults_and_report_auto_increment_rows() {
+            let Some(admin) = profile("mysql", false) else {
+                return;
+            };
+            let database = format!("dbm_test_{}", Uuid::new_v4().simple());
+            let admin = MysqlSession::connect(admin, None).await.expect("connect");
+            admin
+                .run_query(&format!("CREATE DATABASE {database}"), None)
+                .await
+                .expect("create database");
+            let session = MysqlSession::connect(profile(&database, false).expect("profile"), None)
+                .await
+                .expect("connect to test database");
+            session
+                .run_query(
+                    "CREATE TABLE notes (
+                         id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                         label VARCHAR(20) NOT NULL DEFAULT 'untitled',
+                         body TEXT
+                     )",
+                    None,
+                )
+                .await
+                .expect("create table");
+            let insert = |values: Vec<JsonValue>| RowMutation {
+                original: vec![JsonValue::Null; 3],
+                changes: values,
+                primary_key: Vec::new(),
+                xmin: None,
+                deleted: false,
+                inserted: true,
+            };
+            let result = session
+                .apply_mutations(&MutationBatch {
+                    profile_id: Uuid::nil(),
+                    database: database.clone(),
+                    schema: database.clone(),
+                    table: "notes".into(),
+                    mutations: vec![
+                        insert(vec![
+                            JsonValue::Null,
+                            JsonValue::from("first"),
+                            JsonValue::from("a\\b"),
+                        ]),
+                        insert(vec![JsonValue::from("9"), JsonValue::Null, JsonValue::Null]),
+                        insert(vec![JsonValue::Null; 3]),
+                    ],
+                })
+                .await
+                .expect("inserts");
+            assert_eq!((result.applied, result.conflicts.len()), (3, 0));
+            let rows = session
+                .run_query("SELECT id, label, body FROM notes ORDER BY id", None)
+                .await
+                .expect("select")
+                .rows;
+            assert_eq!(
+                rows,
+                vec![
+                    vec![
+                        serde_json::json!("1"),
+                        serde_json::json!("first"),
+                        serde_json::json!("a\\b")
+                    ],
+                    vec![
+                        serde_json::json!("9"),
+                        serde_json::json!("untitled"),
+                        JsonValue::Null
+                    ],
+                    vec![
+                        serde_json::json!("10"),
+                        serde_json::json!("untitled"),
+                        JsonValue::Null
+                    ],
+                ]
+            );
             admin
                 .run_query(&format!("DROP DATABASE {database}"), None)
                 .await

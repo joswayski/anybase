@@ -1672,6 +1672,7 @@ impl Workbench {
                         primary_key: p.primary_key.clone(),
                         xmin: p.xmin.clone(),
                         deleted: p.deleted,
+                        inserted: false,
                     },
                 })
                 .collect(),
@@ -1967,6 +1968,7 @@ impl Workbench {
                             primary_key: p.primary_key.clone(),
                             xmin: p.xmin.clone(),
                             deleted: p.deleted,
+                            inserted: false,
                         })
                         .collect();
                     pending.extend(
