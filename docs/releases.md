@@ -324,8 +324,8 @@ errors, or rejected output leave this release out and keep the commit-based
 notes; they never fail the release.
 
 Set the repository Actions secret `ANTHROPIC_API_KEY` (it prompts privately), an
-Anthropic Console API key, to write the highlights with `claude-opus-5-5` at
-`medium` effort:
+Anthropic Console API key, to write the highlights with `claude-opus-5-6` at
+`low` effort:
 
 ```sh
 gh secret set ANTHROPIC_API_KEY --repo joswayski/anybase

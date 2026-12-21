@@ -278,9 +278,9 @@ async function askGemini(source, env, fetch) {
 
 /** Claude's answer, asked first when ANTHROPIC_API_KEY is set. */
 async function askClaude(source, env, fetch) {
-  const model = env.CLAUDE_MODEL || "claude-opus-5-5";
+  const model = env.CLAUDE_MODEL || "claude-opus-5-6";
   if (!/^[a-z0-9][a-z0-9.-]{0,63}$/u.test(model)) throw new Error("invalid model");
-  const effort = env.CLAUDE_EFFORT || "medium";
+  const effort = env.CLAUDE_EFFORT || "low";
   if (!["low", "medium", "high", "xhigh", "max"].includes(effort)) throw new Error("invalid effort");
   // The same system prompt and budgeted evidence Gemini receives. Adaptive
   // thinking is always on and shares max_tokens with the answer.

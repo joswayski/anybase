@@ -111,8 +111,8 @@ jobs:
           CLAUDE_MODEL: ${{ vars.DBM_RELEASE_NOTES_CLAUDE_MODEL }}
           CLAUDE_EFFORT: ${{ vars.DBM_RELEASE_NOTES_CLAUDE_EFFORT }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          # Empty variables fall back to the generator defaults (Claude Opus 5.5 at
-          # medium effort, Gemini 4 Hydrogen at medium thinking, and the free
+          # Empty variables fall back to the generator defaults (Claude Opus 5.6 at
+          # low effort, Gemini 4 Hydrogen at medium thinking, and the free
           # OpenRouter fallback models).
           GEMINI_MODEL: ${{ vars.DBM_RELEASE_NOTES_MODEL }}
           GEMINI_THINKING_LEVEL: ${{ vars.DBM_RELEASE_NOTES_THINKING_LEVEL }}
