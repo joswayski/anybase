@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Link } from "@tanstack/react-router";
 import {
   ANDROID_TESTERS_GROUP_URL,
   detectDownload,
@@ -16,6 +17,7 @@ import { formatRelativeTime, type LatestChange } from "../latestChanges";
 import {
   AUTHOR_URL,
   CAPER_INVITE_URL,
+  COMPANY_NAME,
   CONTACT_EMAIL,
   FEATURES,
   PRODUCT_NAME,
@@ -106,6 +108,16 @@ export function Home({ latestChanges, builtAt }: HomeProps) {
       </section>
 
       <LatestChanges latestChanges={latestChanges} builtAt={builtAt} />
+
+      <footer className="mt-14 flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-border pt-6 text-xs text-ink-faint">
+        <Link to="/privacy" className="text-ink-muted no-underline hover:text-ink-strong hover:underline">
+          Privacy
+        </Link>
+        <Link to="/terms" className="text-ink-muted no-underline hover:text-ink-strong hover:underline">
+          Terms
+        </Link>
+        <span className="ml-auto">{COMPANY_NAME}</span>
+      </footer>
     </main>
   );
 }

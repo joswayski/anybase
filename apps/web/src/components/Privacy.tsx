@@ -1,8 +1,8 @@
 import type { ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
-import { CONTACT_EMAIL, PRODUCT_NAME } from "../site";
+import { COMPANY_NAME, CONTACT_EMAIL, PRODUCT_NAME } from "../site";
 
-export const PRIVACY_UPDATED = "October 6, 2026";
+export const PRIVACY_UPDATED = "December 20, 2026";
 
 /** The privacy policy for the apps and anyba.se, linked from the app stores. */
 export function Privacy() {
@@ -20,8 +20,13 @@ export function Privacy() {
       <p className="mt-3 text-xs text-ink-faint">Last updated {PRIVACY_UPDATED}</p>
 
       <p className="mt-8 text-[0.9375rem] leading-relaxed text-ink-secondary">
-        {PRODUCT_NAME} does not collect, sell, or share your data. It has no accounts, ads, analytics, or telemetry.
-        This policy covers the {PRODUCT_NAME} apps for macOS, Windows, Linux, Android, and iPhone, and this website.
+        {PRODUCT_NAME} is provided by {COMPANY_NAME} and does not collect, sell, or share your data. It has no accounts,
+        ads, analytics, or telemetry. This policy covers the {PRODUCT_NAME} apps for macOS, Windows, Linux, Android, and
+        iPhone, and this website. See also our{" "}
+        <Link to="/terms" className="text-link">
+          Terms of service
+        </Link>
+        .
       </p>
 
       <Section title="What stays on your device">
@@ -78,7 +83,7 @@ export function Privacy() {
 
       <Section title="Changes and contact">
         <p>
-          Changes to this policy are posted on this page with a new date. Questions:{" "}
+          Changes to this policy are posted on this page with a new date. Questions: {COMPANY_NAME},{" "}
           <a href={`mailto:${CONTACT_EMAIL}`} className="text-link">
             {CONTACT_EMAIL}
           </a>
