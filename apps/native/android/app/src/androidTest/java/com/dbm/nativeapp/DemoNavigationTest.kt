@@ -35,7 +35,8 @@ class DemoNavigationTest {
         compose.onNodeWithText("shop @ db.example.com").assertExists()
         compose.onNodeWithText("3307").assertExists()
         compose.onNodeWithText("reader").assertExists()
-        compose.onNodeWithTag("url-feedback").assertTextContains("Mobile always requires verified TLS", substring = true)
+        // The URL's TLS setting is kept.
+        activity.scenario.onActivity { assertEquals("disabled", ViewModelProvider(it)[DbmViewModel::class.java].draft.tlsMode) }
         capture("connection-url-import")
         compose.onNodeWithText("Cancel").performClick()
         compose.onNodeWithTag("add").performClick()
@@ -61,22 +62,29 @@ class DemoNavigationTest {
         // The schema list is lazy, so scroll the list to the table rather than the (possibly uncomposed) row.
         compose.onNodeWithTag("schema").performScrollToNode(hasText("users"))
         compose.onNode(hasText("users") and hasAnyAncestor(hasTestTag("schema"))).performClick()
-        compose.waitUntil(10_000) { compose.onAllNodesWithText("Rows 1–25").fetchSemanticsNodes().isNotEmpty() }
+        awaitRows("Rows 1–40 of 40")
         compose.onNodeWithTag("editor").assertDoesNotExist()
         compose.onNodeWithText("email").assertExists()
+        compose.onNodeWithText("__dbm_xmin").assertDoesNotExist()
+        compose.onNodeWithTag("next").assertIsNotEnabled()
+        // A smaller page size pages through the same rows.
+        compose.onNodeWithTag("filters").performClick()
+        compose.onNode(hasText("200") and hasSetTextAction()).performTextReplacement("25")
+        compose.onNodeWithTag("apply-filters").performClick()
+        awaitRows("Rows 1–25 of 40")
         compose.onNodeWithText("Previous").assertIsNotEnabled()
         compose.onNodeWithTag("next").assertIsEnabled().performClick()
-        compose.waitUntil(10_000) { compose.onAllNodesWithText("Rows 26–40").fetchSemanticsNodes().isNotEmpty() }
+        awaitRows("Rows 26–40 of 40")
         compose.onNodeWithTag("next").assertIsNotEnabled()
         compose.onNodeWithTag("refresh-table").performClick()
-        compose.onNodeWithText("Rows 26–40").assertExists()
+        awaitRows("Rows 26–40 of 40")
         compose.onNodeWithText("Previous").performClick()
-        compose.waitUntil(10_000) { compose.onAllNodesWithText("Rows 1–25").fetchSemanticsNodes().isNotEmpty() }
+        awaitRows("Rows 1–25 of 40")
         capture("table")
         val headerTop = compose.onNodeWithTag("results-header").fetchSemanticsNode().boundsInRoot.top
         val firstRowTop = compose.onNodeWithText("Maya Okafor").fetchSemanticsNode().boundsInRoot.top
         compose.onNodeWithTag("results-rows").performTouchInput { swipeUp() }
-        compose.onNodeWithText("id").assertIsDisplayed()
+        compose.onNodeWithText("id ↑").assertIsDisplayed()
         assertEquals(headerTop, compose.onNodeWithTag("results-header").fetchSemanticsNode().boundsInRoot.top, 0.5f)
         // The rows are lazy, so a row scrolled out of view leaves the tree instead of only moving up.
         val scrolledFirstRowTop = compose.onAllNodesWithText("Maya Okafor").fetchSemanticsNodes().singleOrNull()?.boundsInRoot?.top
@@ -93,7 +101,7 @@ class DemoNavigationTest {
         compose.onNodeWithTag("editor").assertTextEquals("SELECT 1")
         compose.onNodeWithText("paid_total").assertExists()
         compose.onNodeWithTag("tab-users").performClick()
-        compose.onNodeWithText("Rows 1–25").assertExists()
+        compose.onNodeWithTag("row-range").assertTextEquals("Rows 1–25 of 40")
 
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
         try {
@@ -101,7 +109,7 @@ class DemoNavigationTest {
             compose.waitUntil(10_000) { compose.onAllNodesWithTag("source-toggle").fetchSemanticsNodes().isEmpty() }
             compose.onNodeWithTag("tree-filter").assertExists()
             compose.onNodeWithTag("database-picker").assertIsDisplayed()
-            compose.onNodeWithText("Rows 1–25").assertExists()
+            compose.onNodeWithTag("row-range").assertTextEquals("Rows 1–25 of 40")
             compose.onNodeWithTag("editor").assertDoesNotExist()
             compose.onNodeWithTag("schema").performScrollToNode(hasText("users"))
             compose.onNode(hasText("users") and hasAnyAncestor(hasTestTag("schema"))).assertIsDisplayed()
@@ -187,6 +195,125 @@ class DemoNavigationTest {
         compose.onAllNodesWithText("Delete")[0].performClick()
         compose.onNodeWithText("Delete connection").performClick()
         compose.waitUntil(10_000) { compose.onAllNodesWithText("Production").fetchSemanticsNodes().isEmpty() }
+    }
+
+    @Test fun editingStagesReviewsAndExports() {
+        awaitConnections()
+        // A read-only connection from a URL, which keeps the URL's TLS mode.
+        compose.onNodeWithTag("import-url").performClick()
+        compose.onNodeWithTag("connection-url").performTextInput("postgresql://reader@db.example.com:5432/shop?sslmode=prefer")
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("db.example.com").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("profile-form").performScrollToNode(hasTestTag("read-only"))
+        compose.onNodeWithTag("read-only").assertIsOff().performClick().assertIsOn()
+        screen("connection-form")
+        compose.onNodeWithTag("profile-form").performScrollToNode(hasTestTag("save"))
+        compose.onNodeWithTag("save").performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("shop @ db.example.com").fetchSemanticsNodes().isNotEmpty() }
+        compose.onAllNodesWithText("Read-only").assertCountEquals(1)
+        screen("connections-read-only")
+
+        compose.onNodeWithText("Production").performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("editor").fetchSemanticsNodes().isNotEmpty() }
+        // Writes without WHERE ask first; the second statement is the one under the cursor.
+        compose.onNodeWithTag("editor").performTextReplacement("SELECT 1;\nUPDATE users SET plan = 'pro'")
+        compose.onNodeWithTag("run").performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("Run this query?").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("UPDATE users SET plan = 'pro'").assertExists()
+        screen("query-confirm")
+        compose.onNodeWithText("Cancel").performClick()
+        compose.onNodeWithTag("history").performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("history-list").fetchSemanticsNodes().isNotEmpty() }
+        screen("query-history")
+        compose.onNodeWithText("SELECT plan, count(*) FROM users GROUP BY plan;").performClick()
+        compose.onNodeWithTag("editor").assertTextEquals("SELECT plan, count(*) FROM users GROUP BY plan;")
+
+        compose.onNodeWithTag("source-toggle").performClick()
+        compose.onNodeWithTag("schema").performScrollToNode(hasText("users"))
+        compose.onNode(hasText("users") and hasAnyAncestor(hasTestTag("schema"))).performClick()
+        awaitRows("Rows 1–40 of 40")
+        // Edit a cell, delete two rows and add one, near the end so one screen shows them all.
+        compose.onNodeWithTag("results-rows").performScrollToIndex(35)
+        compose.onNodeWithTag("cell-35-1").performClick()
+        compose.onNodeWithTag("cell-editor").performTextReplacement("billing@acme.test")
+        compose.onNodeWithTag("cell-done").performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("billing@acme.test").fetchSemanticsNodes().isNotEmpty() }
+        hideKeyboard()
+        compose.onNodeWithTag("results-rows").performScrollToIndex(36)
+        compose.onNodeWithTag("select-36").performClick()
+        compose.onNodeWithTag("select-37").performClick()
+        compose.onNodeWithTag("delete-selected").performClick()
+        compose.onNodeWithTag("add-row").performClick()
+        compose.onNodeWithTag("results-rows").performScrollToIndex(40)
+        compose.onNodeWithTag("cell-40-1").performClick()
+        compose.onNodeWithTag("cell-editor").performTextInput("new.user@example.com")
+        compose.onNodeWithTag("cell-done").performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("new.user@example.com").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("pending-count").assertTextEquals("4 pending changes")
+        screen("table-staged")
+        compose.onNodeWithTag("review").performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("review-list").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(hasText("billing@acme.test") and hasAnyAncestor(hasTestTag("review-list"))).assertExists()
+        screen("review")
+        // The demo refuses writes, so the changes stay staged with the reason.
+        compose.onNodeWithTag("apply-changes").performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("review-list").fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithTag("pending-count").assertTextEquals("4 pending changes")
+        compose.onNodeWithTag("discard-changes").performClick()
+        compose.onNodeWithTag("pending-count").assertDoesNotExist()
+
+        compose.onNodeWithTag("export").performClick()
+        // The system share sheet takes over the screen until it is dismissed.
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val focused = {
+            android.os.ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand("dumpsys window"))
+                .bufferedReader().use { r -> r.lineSequence().firstOrNull { "mCurrentFocus" in it } ?: "" }
+        }
+        val chooser = { focused().let { "intentresolver" in it || "Chooser" in it || "Resolver" in it } }
+        val deadline = System.currentTimeMillis() + 15_000
+        // Idling lets the test clock run the effect that opens the sheet; once it covers the app there is nothing to idle.
+        while (!chooser() && System.currentTimeMillis() < deadline) {
+            runCatching { compose.waitForIdle() }
+            Thread.sleep(250)
+        }
+        check(chooser()) { "The share sheet didn't open: ${focused()}" }
+        Thread.sleep(2_500)
+        screen("share-sheet")
+        automation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("Exported 40 rows.").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("results-rows").performScrollToIndex(0)
+        compose.onNodeWithTag("select-0").performClick()
+        compose.onNodeWithTag("select-1").performClick()
+        compose.onNodeWithTag("copy-selected").performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("Copied 2 rows as CSV.").fetchSemanticsNodes().isNotEmpty() }
+        activity.scenario.onActivity {
+            val clip = (it.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager).primaryClip
+            assertEquals("id,email", clip?.getItemAt(0)?.text?.lines()?.first()?.split(",")?.take(2)?.joinToString(","))
+        }
+    }
+
+    private fun hideKeyboard() {
+        activity.scenario.onActivity { androidx.core.view.WindowCompat.getInsetsController(it.window, it.window.decorView).hide(androidx.core.view.WindowInsetsCompat.Type.ime()) }
+        compose.waitForIdle()
+        Thread.sleep(500)
+    }
+
+    private fun awaitRows(text: String) {
+        compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag("row-range") and hasText(text)).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    /** A full-screen capture, including dialogs, sheets and the system share sheet. */
+    private fun screen(name: String) {
+        hideKeyboard()
+        compose.waitForIdle()
+        Thread.sleep(600)
+        val directory = File(requireNotNull(InstrumentationRegistry.getArguments().getString("additionalTestOutputDir")))
+        check(directory.mkdirs() || directory.isDirectory)
+        // Screenshots are rate-limited, so a capture right after another can come back empty.
+        var shot: Bitmap? = null
+        repeat(10) { if (shot == null) shot = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: run { Thread.sleep(500); null } }
+        val image = requireNotNull(shot)
+        try { File(directory, "$name.png").outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) } }
+        finally { image.recycle() }
     }
 
     private fun awaitConnections() {
