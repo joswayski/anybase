@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import {
-  ANDROID_TESTERS_GROUP_URL,
   DOWNLOADS,
   formatDownloadSize,
-  PLAY_TESTING_URL,
+  PLAY_STORE_URL,
   TESTFLIGHT_URL,
   type DownloadId,
   type DownloadSizes,
@@ -27,6 +26,7 @@ import {
   CopyIcon,
   ExternalLinkIcon,
   GitHubIcon,
+  GooglePlayIcon,
   HashIcon,
   LinuxIcon,
   MailIcon,
@@ -242,11 +242,16 @@ function DownloadOptions({ sizes }: { sizes: DownloadSizes }) {
       </div>
 
       <div data-download-option="android">
-        <AndroidBetaSteps />
-        <div className="mt-3.5">
+        <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
+          <a href={PLAY_STORE_URL} className="download-button">
+            <GooglePlayIcon className="h-[1.05rem] w-[1.05rem] shrink-0" />
+            Get on Google Play
+          </a>
           <SourceButton />
         </div>
-        <MobileBetaNote store="Google Play" />
+        <p className="mt-4 text-xs leading-relaxed text-ink-muted">
+          For the desktop app on macOS, Windows, or Linux, open this page on your computer.
+        </p>
       </div>
 
       <div data-download-option="other">
@@ -263,40 +268,6 @@ function DownloadOptions({ sizes }: { sizes: DownloadSizes }) {
 
 function DownloadSize({ bytes }: { bytes: number | undefined }) {
   return bytes ? <small className="download-size">{formatDownloadSize(bytes)}</small> : null;
-}
-
-// A Play closed test only admits members of its Google Group, who then opt in on
-// Google Play. Google can't chain those two pages, so the steps are numbered here;
-// the group opens in a new tab so this page is still waiting for step 2.
-function AndroidBetaSteps() {
-  return (
-    <ol className="beta-steps">
-      <li>
-        <a className="download-button" href={ANDROID_TESTERS_GROUP_URL} target="_blank" rel="noreferrer">
-          <span className="beta-step-number" aria-hidden="true">
-            1
-          </span>
-          Join the testers group
-          <ExternalLinkIcon className="h-4 w-4 shrink-0" />
-        </a>
-        <p>
-          Tap <strong>Join group</strong>, then come back here.
-        </p>
-      </li>
-      <li>
-        <a className="download-button" href={PLAY_TESTING_URL}>
-          <span className="beta-step-number" aria-hidden="true">
-            2
-          </span>
-          Install from Google Play
-          <ExternalLinkIcon className="h-4 w-4 shrink-0" />
-        </a>
-        <p>
-          Tap <strong>Become a tester</strong>, then install {PRODUCT_NAME}.
-        </p>
-      </li>
-    </ol>
-  );
 }
 
 function MobileBetaNote({ store }: { store: string }) {

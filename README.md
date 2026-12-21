@@ -45,11 +45,11 @@ planned.
 ## Mobile status
 
 Both native mobile apps edit like desktop. Open [anyba.se/mobile](https://anyba.se/mobile)
-on your phone to join.
+on your phone to install.
 
 | Platform | Availability |
 | --- | --- |
-| Android 8.0+ (Kotlin/Compose) | Join the [testers group](https://groups.google.com/g/anybase-testers), then [opt in on Google Play](https://play.google.com/apps/testing/se.anyba.app), or [download the signed APK](https://github.com/joswayski/anybase/releases/download/mobile-latest/DBM-Android.apk) |
+| Android 8.0+ (Kotlin/Compose) | [Google Play](https://play.google.com/store/apps/details?id=se.anyba.app), or [download the signed APK](https://github.com/joswayski/anybase/releases/download/mobile-latest/DBM-Android.apk) |
 | iPhone, iOS 17+ (UIKit) | [TestFlight public beta](https://testflight.apple.com/join/mFPKjTcv) |
 
 Browse and edit PostgreSQL, MySQL, and Redis, run any SQL/Redis command, and

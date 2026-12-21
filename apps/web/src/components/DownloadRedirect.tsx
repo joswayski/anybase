@@ -1,18 +1,18 @@
 import { useEffect } from "react";
 import { Link } from "@tanstack/react-router";
-import { detectDownload, detectMobile, DOWNLOADS, TESTFLIGHT_URL } from "../downloads";
+import { detectDownload, detectMobile, DOWNLOADS, PLAY_STORE_URL, TESTFLIGHT_URL } from "../downloads";
 import { PRODUCT_NAME } from "../site";
 
 /**
  * anyba.se/download and /mobile send each visitor straight to their install:
- * the iPhone TestFlight beta or the desktop app for their system. Android's beta
- * takes two steps, so Android and unrecognized visitors land on the homepage,
- * which shows them. The site is static, so this runs in the browser.
+ * Google Play on Android, the TestFlight beta on iPhone, or the desktop app for
+ * their system. Unrecognized visitors land on the homepage. The site is static,
+ * so this runs in the browser.
  */
 export function downloadTarget(hints: { userAgent: string; platform?: string; maxTouchPoints?: number }): string {
   const mobile = detectMobile(hints);
   if (mobile === "ios") return TESTFLIGHT_URL;
-  if (mobile === "android") return "/";
+  if (mobile === "android") return PLAY_STORE_URL;
   return DOWNLOADS.find((item) => item.id === detectDownload(hints))?.href ?? "/";
 }
 

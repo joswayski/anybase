@@ -54,14 +54,11 @@ export function formatDownloadSize(bytes: number): string {
 }
 
 /**
- * Public phone betas. iPhone uses the TestFlight public link of the "Public
- * Testing" group, which admits testers once Apple approves a build. Android
- * takes two steps: a Play closed test only admits members of its Google Group,
- * who then opt in on Google Play.
+ * Mobile downloads. iPhone uses the TestFlight public link of the "Public
+ * Testing" group, and Android links directly to Google Play.
  */
 export const TESTFLIGHT_URL = "https://testflight.apple.com/join/mFPKjTcv";
-export const ANDROID_TESTERS_GROUP_URL = "https://groups.google.com/g/anybase-testers";
-export const PLAY_TESTING_URL = "https://play.google.com/apps/testing/se.anyba.app";
+export const PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=se.anyba.app";
 
 export type MobileId = "ios" | "android";
 

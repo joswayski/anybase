@@ -16,6 +16,14 @@ export function AppleIcon({ className }: IconProps) {
   );
 }
 
+export function GooglePlayIcon({ className }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className={className}>
+      <path d="M3.61 1.814 13.793 12 3.61 22.186a1.96 1.96 0 0 1-.61-1.43V3.244c0-.558.234-1.062.61-1.43Zm1.662-.77 11.49 6.53-2.164 2.164L5.272 1.044Zm13.095 7.442 2.91 1.653c.964.548.964 1.946 0 2.494l-2.91 1.653-2.456-2.456 2.456-3.344ZM14.598 14.262l2.164 2.164-11.49 6.53 9.326-8.694Z" />
+    </svg>
+  );
+}
+
 export function WindowsIcon({ className }: IconProps) {
   return (
     <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className={className}>

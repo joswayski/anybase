@@ -1,11 +1,10 @@
 import { downloadTarget } from "../src/components/DownloadRedirect";
 import {
-  ANDROID_TESTERS_GROUP_URL,
   detectDownload,
   detectMobile,
   DOWNLOAD_TARGET_SCRIPT,
   DOWNLOADS,
-  PLAY_TESTING_URL,
+  PLAY_STORE_URL,
   TESTFLIGHT_URL,
 } from "../src/downloads";
 
@@ -38,18 +37,17 @@ describe("detectMobile", () => {
   });
 });
 
-describe("mobile betas", () => {
-  it("point at the se.anyba.app betas", () => {
+describe("mobile downloads", () => {
+  it("point at the se.anyba.app store and beta links", () => {
     expect(TESTFLIGHT_URL).toBe("https://testflight.apple.com/join/mFPKjTcv");
-    expect(ANDROID_TESTERS_GROUP_URL).toBe("https://groups.google.com/g/anybase-testers");
-    expect(PLAY_TESTING_URL).toBe("https://play.google.com/apps/testing/se.anyba.app");
+    expect(PLAY_STORE_URL).toBe("https://play.google.com/store/apps/details?id=se.anyba.app");
   });
 });
 
 describe("downloadTarget", () => {
   it.each([
     [IPHONE, "https://testflight.apple.com/join/mFPKjTcv"],
-    [ANDROID, "/"],
+    [ANDROID, "https://play.google.com/store/apps/details?id=se.anyba.app"],
     [
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
       "https://github.com/joswayski/anybase/releases/latest/download/Anybase-Windows-x64-setup.exe",

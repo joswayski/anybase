@@ -1,30 +1,24 @@
 # Mobile development clients
 
-Anybase has browser-free **Kotlin/Compose Android** and **UIKit iPhone** development
-clients available for early-access testing. They reuse the desktop Rust database
-adapters in-process through JNI and the C ABI. These are not public Play Store/App
-Store releases or desktop-parity apps.
+Anybase has browser-free **Kotlin/Compose Android** and **UIKit iPhone**
+clients. They reuse the desktop Rust database adapters in-process through JNI
+and the C ABI, and edit like desktop without SSH tunnels or the desktop updater.
 
 The setup follows Caper's separate native UI/build approach, not its hosted API.
 Anybase has no server, account, pairing service, telemetry, or connection sync.
 
 ## Distribution status
 
-Both apps are public betas, linked from the phone view of anyba.se and from
+Both apps are linked from the phone view of anyba.se and from
 [anyba.se/mobile](https://anyba.se/mobile):
 
+- **Android:** published on Google Play at
+  https://play.google.com/store/apps/details?id=se.anyba.app (`production`
+  track, reviewed by Google; internal testing gets the same bundle immediately).
 - **iPhone:** the TestFlight **Public Testing** group's public link,
   https://testflight.apple.com/join/mFPKjTcv. It admits testers once Apple's
   beta review approves a build; the internal **Personal** group gets every build
   without review.
-- **Android:** Google Play **closed testing** (`alpha`), whose testers are the
-  members of [anybase-testers@googlegroups.com](https://groups.google.com/g/anybase-testers).
-  Testers join the group, then opt in at
-  https://play.google.com/apps/testing/se.anyba.app. Google reviews each closed
-  testing release; internal testing (the Friends & Family list) gets the same
-  bundle immediately.
-
-Neither link works until the first build passes that platform's review.
 
 The [mobile release on 7 October 2026 (UTC)](https://github.com/joswayski/anybase/actions/runs/37552184568)
 completed both platform jobs:
