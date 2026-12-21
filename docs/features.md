@@ -198,13 +198,13 @@ What the app does today, what is deliberately not built yet, and what it stores 
 
 ## Mobile development clients
 
-The Android Compose and iPhone UIKit clients are development builds, not
-shipped store apps. They provide direct in-process Rust connections for
-PostgreSQL, MySQL, and Redis, with read-only profiles and verified Required TLS.
-Queries are capped at 1,000 rows and read-only table/key pages at 25 rows.
+The Android Compose and iPhone UIKit clients provide direct in-process Rust
+connections for PostgreSQL, MySQL, and Redis with the desktop's table edits
+(including new rows), writes, history, CSV export, TLS modes, per-connection
+read-only and row limits.
 
-They intentionally omit writes, exports, the updater, custom-CA UI, SSH, and
-sync, and keep passwords in memory rather than the desktop OS keyring. See the
+They omit the updater, custom-CA UI, SSH, and sync, and keep passwords in
+memory rather than the desktop OS keyring. See the
 [mobile contract](mobile.md) for exact capabilities, private-network guidance,
 lifecycle behavior, build workflows, and outstanding validation.
 

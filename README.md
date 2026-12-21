@@ -44,8 +44,7 @@ planned.
 
 ## Mobile status
 
-Both native mobile apps are **read-only public betas**, not Play Store/App Store
-releases or desktop-parity clients. Open [anyba.se/mobile](https://anyba.se/mobile)
+Both native mobile apps edit like desktop. Open [anyba.se/mobile](https://anyba.se/mobile)
 on your phone to join.
 
 | Platform | Availability |
@@ -53,9 +52,10 @@ on your phone to join.
 | Android 8.0+ (Kotlin/Compose) | Join the [testers group](https://groups.google.com/g/anybase-testers), then [opt in on Google Play](https://play.google.com/apps/testing/se.anyba.app), or [download the signed APK](https://github.com/joswayski/anybase/releases/download/mobile-latest/DBM-Android.apk) |
 | iPhone, iOS 17+ (UIKit) | [TestFlight public beta](https://testflight.apple.com/join/mFPKjTcv) |
 
-Browse PostgreSQL, MySQL, and Redis and run read-only SQL/Redis commands through
-the in-process Rust core. Mobile requires verified TLS, keeps passwords only in
-memory, and has no editing or exports. Physical-device and live TLS database
+Browse and edit PostgreSQL, MySQL, and Redis, run any SQL/Redis command, and
+export CSV through the in-process Rust core. Phones choose TLS and read-only per
+connection like desktop, keep passwords only in memory, and have no SSH tunnels.
+Physical-device and live TLS database
 validation remain outstanding. See [the mobile guide](docs/mobile.md) for
 release evidence, capabilities, safe networking, builds, and validation status.
 

@@ -45,14 +45,20 @@ verified-TLS database validation; both remain outstanding.
   New connection is the main screen's primary button; Import URL beside it
   opens the form with a Connection URL field focused. Pasting a URL (or
   tapping Import) fills the form with the desktop's Rust parser, including
-  a session-only password. The URL's TLS setting is ignored: mobile always
-  requires verified TLS.
-- Direct, verified TLS connections, with read-only profiles required by the
-  mobile Rust bridge. Use a database user/Redis ACL that actually forbids writes:
-  the app's read-only mode is a safeguard, not an authorization boundary.
-- Connect opens the SQL/Redis workbench. Query results are capped at 1,000 rows;
-  schema/key exploration and read-only table/key pages use 25 rows per page.
-  The mobile Rust bridge clamps larger requests to these caps.
+  a session-only password and the URL's TLS setting.
+- Direct connections with a TLS picker (Required by default, Preferred,
+  Disabled) and a Read-only switch (off by default), as on desktop. The core
+  enforces read-only; for real protection use a database user/Redis ACL that
+  forbids writes. The mobile bridge refuses only SSH tunnels and the desktop
+  updater.
+- Connect opens the SQL/Redis workbench. Writes run, statements the desktop
+  confirms ask first, and History loads past statements. Results use the
+  desktop's 10,000-row limit; table/key pages show 200 rows with filters,
+  sorting and Refresh.
+- On writable connections, tables edit like desktop: tap a cell to edit, add
+  rows (PostgreSQL and MySQL), delete rows, review each change, then Apply in
+  one transaction, which reports rows another writer changed. Export CSV opens
+  the share sheet; Copy CSV copies selected rows.
 - Database selection, refresh, loading/errors, and explicit local demo fixtures.
 - The desktop Graphite workbench layout and bundled Paper Mono fonts:
   connection identity, colored tab edges, compact controls and dense grids.
@@ -71,8 +77,8 @@ verified-TLS database validation; both remain outstanding.
   disable autocorrection; Android also tells the keyboard the password field
   is a password, rather than only masking its display.
 
-No row editing, exports, desktop history browser, custom CA import,
-SSH tunnel, biometric unlock, profile sync or background queries are implemented.
+No custom CA import, SSH tunnel, biometric unlock, profile sync or background
+queries are implemented.
 Native CI and device acceptance are required before relying on these clients.
 
 ## Access away from home

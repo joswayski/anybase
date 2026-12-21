@@ -3,9 +3,9 @@
 ## Product
 
 - Anybase (formerly DBM) is a database client. AppKit macOS, Win32 Windows, and
-  GTK 4 Linux are released desktop apps; Compose Android and UIKit iPhone are read-only
-  public betas (TestFlight and Google Play closed testing), not store releases or
-  desktop-parity products.
+  GTK 4 Linux are released desktop apps; Compose Android (Google Play) and UIKit
+  iPhone (TestFlight beta) edit like desktop, without SSH tunnels or the desktop
+  updater.
 - The current milestone is PostgreSQL, MySQL, and Redis: saved connections, schema or keyspace exploration, paginated table and key browsing, SQL/Redis workbench tabs, PK-backed or key-backed edits, and safe local profile storage.
 - Clearly separate current features from roadmap ideas. Do not present Redis Sentinel/Cluster, SSH jump hosts, encrypted profile sync, or other follow-ups as shipped unless the repository already implements them.
 - Prefer TablePlus/DataGrip-like defaults when UX is ambiguous: fast path to query, obvious refresh, non-destructive confirms for bulk writes.
@@ -63,9 +63,10 @@
 - **Query tabs:** run statement under cursor or selection (⌘/Ctrl+Enter), history per profile+database, results capped (10k rows). Simple `SELECT * FROM table` can open the editable table viewer. Redis connections use a command workbench instead of SQL.
 - **Refresh:** table and query result views should be re-fetchable without re-authoring filters or SQL (toolbar Refresh).
 - SSH jump hosts, Redis Sentinel/Cluster, and encrypted profile sync are intentional non-goals until documented otherwise.
-- Mobile additionally requires read-only profiles and verified Required TLS,
-  caps query results at 1,000 rows and table pages at 25, and has no writes,
-  exports, updater, custom-CA UI, SSH, or sync. Backgrounding invalidates UI and
+- Mobile has the desktop's writes, table edits (including new rows), CSV
+  export, history, TLS modes and per-connection read-only, with the desktop's
+  row limits. It has no updater, custom-CA UI, SSH, or sync, and keeps
+  passwords in memory only. Backgrounding invalidates UI and
   queues disposal behind active calls; it does not cancel server work. Keep
   networking guidance in `docs/mobile.md` and never suggest exposing a database
   port publicly.
