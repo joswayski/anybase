@@ -72,11 +72,14 @@ final class ConnectionsViewController: UIViewController {
     }
 
     private func row(_ profile: Profile) -> UIView {
-        let details = vstack([label(profile.name), label("\(profile.engine.title) · \(profile.host):\(profile.port)", size: 11, color: Graphite.faint)], spacing: 2, alignment: .leading)
+        var title: [UIView] = [label(profile.name)]
+        if profile.readOnly { title.append(badge("Read-only")) }
+        let details = vstack([hstack(title, spacing: 6), label("\(profile.engine.title) · \(profile.host):\(profile.port)", size: 11, color: Graphite.faint)], spacing: 2, alignment: .leading)
         details.isUserInteractionEnabled = false
         let editButton = UIButton(primaryAction: UIAction { [weak self] _ in self?.edit(ProfileDraft(profile)) })
         editButton.addSubview(details); details.pin(to: editButton)
         editButton.accessibilityLabel = profile.name; editButton.accessibilityIdentifier = "edit-\(profile.id)"
+        if profile.readOnly { editButton.accessibilityValue = "Read-only" }
         editButton.setContentHuggingPriority(.init(1), for: .horizontal)
         let connect = button("Connect", style: .secondary, height: 40) { [weak self] in
             guard let self else { return }
@@ -113,13 +116,15 @@ final class ConnectionsViewController: UIViewController {
 }
 
 /// Add or edit a profile. The password lives only in this sheet's draft and is
-/// cleared when it closes; the profile is always read-only with required TLS.
+/// cleared when it closes.
 @MainActor
 final class ProfileFormViewController: UIViewController, UITextFieldDelegate {
     let model: AppModel
     private var draft: ProfileDraft
     private var renderer: ModelRenderer?
     private let engine = UISegmentedControl(items: Engine.allCases.map(\.title))
+    private let tls = UISegmentedControl(items: TlsMode.allCases.map(\.title))
+    private let readOnly = UISwitch()
     private let name = GraphiteTextField(placeholder: "Connection name", identifier: "name")
     private let colorField = GraphiteTextField(placeholder: "#RRGGBB", size: 11)
     private let host = GraphiteTextField(placeholder: "localhost", identifier: "host")
@@ -163,6 +168,22 @@ final class ProfileFormViewController: UIViewController, UITextFieldDelegate {
             guard let self else { return }
             draft.select(Engine.allCases[engine.selectedSegmentIndex]); fill()
         }, for: .valueChanged)
+        tls.accessibilityIdentifier = "tls-mode"; tls.accessibilityLabel = "TLS"
+        tls.setTitleTextAttributes([.font: Graphite.font(12), .foregroundColor: Graphite.text], for: .normal)
+        tls.selectedSegmentTintColor = Graphite.controlActive; tls.backgroundColor = Graphite.control
+        tls.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            draft.tlsMode = TlsMode.allCases[tls.selectedSegmentIndex]
+        }, for: .valueChanged)
+        readOnly.onTintColor = Graphite.accentStrong; readOnly.accessibilityIdentifier = "read-only"
+        readOnly.accessibilityLabel = "Read-only (blocks edits and writes)"
+        readOnly.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            draft.readOnly = readOnly.isOn
+        }, for: .valueChanged)
+        let readOnlyText = label("Read-only (blocks edits and writes)", size: 12)
+        readOnlyText.numberOfLines = 0; readOnlyText.isAccessibilityElement = false
+        let readOnlyRow = hstack([readOnlyText, spacer(), readOnly], spacing: 10)
         for hex in Graphite.palette {
             let swatch = UIButton(primaryAction: UIAction { [weak self] _ in self?.draft.color = hex; self?.fill() })
             let circle = dot(UIColor(hex: hex), size: 23); circle.isUserInteractionEnabled = false
@@ -194,13 +215,11 @@ final class ProfileFormViewController: UIViewController, UITextFieldDelegate {
         hostRow.arrangedSubviews[1].size(105, nil)
         let userRow = hstack([field(usernameLabel, username), field(databaseLabel, database)], spacing: 10, alignment: .top)
         userRow.distribution = .fillEqually
-        let notice = label("Connections are read-only and need TLS with a certificate your phone trusts.", size: 11, color: Graphite.faint)
-        notice.numberOfLines = 0
         status.accessibilityIdentifier = "form-status"; status.numberOfLines = 0; status.isHidden = true
 
         let form = vstack([field("Connection URL · paste to fill the fields", urlRow), field("Database engine", engine), field("Name", name),
                            field("Connection color", vstack([swatchScroll, colorField], spacing: 5)),
-                           hostRow, userRow, field("Password", password), notice, status], spacing: 13)
+                           hostRow, userRow, field("Password", password), field("TLS", tls), readOnlyRow, status], spacing: 13)
         scroll.alwaysBounceVertical = true; scroll.keyboardDismissMode = .interactive
         scroll.addSubview(form); form.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -286,8 +305,7 @@ final class ProfileFormViewController: UIViewController, UITextFieldDelegate {
             case .success(let imported):
                 draft.apply(imported: imported); fill()
                 url.text = ""; previousURL = ""; importURL.isEnabled = false; url.resignFirstResponder()
-                let tls = imported["tlsMode"] as? String == "required" ? "" : " Mobile always requires verified TLS."
-                urlStatus.text = "Imported. Review the details, then save and connect.\(tls)"; urlStatus.textColor = Graphite.success
+                urlStatus.text = "Imported. Review the details, then save and connect."; urlStatus.textColor = Graphite.success
             case .failure(let error):
                 urlStatus.text = error.localizedDescription; urlStatus.textColor = Graphite.danger
             }
@@ -301,6 +319,8 @@ final class ProfileFormViewController: UIViewController, UITextFieldDelegate {
     /// Copies the draft into the controls (after an engine or color change).
     private func fill() {
         engine.selectedSegmentIndex = Engine.allCases.firstIndex(of: draft.engine) ?? 0
+        tls.selectedSegmentIndex = TlsMode.allCases.firstIndex(of: draft.tlsMode) ?? 0
+        readOnly.isOn = draft.readOnly
         usernameLabel.text = draft.engine == .redis ? "Username (optional)" : "Username"
         databaseLabel.text = draft.engine == .redis ? "Database number" : "Database"
         name.text = draft.name; colorField.text = draft.color; host.text = draft.host; port.text = String(draft.port)

@@ -13,7 +13,36 @@ final class DBMUITests: XCTestCase {
         let username = app.textFields["username"]; username.tap(); username.typeText("demo_user")
         let password = app.secureTextFields["password"]; password.tap(); password.typeText("memory-only")
         XCTAssertTrue(app.buttons["test-connection"].isEnabled)
+        let tls = app.segmentedControls["tls-mode"]
+        XCTAssertTrue(tls.buttons["Required"].isSelected, "new connections require TLS")
+        let readOnly = app.switches["read-only"]
+        XCTAssertEqual(readOnly.value as? String, "0", "new connections are writable")
+        XCTAssertFalse(app.staticTexts["Connections are read-only and need TLS with a certificate your phone trusts."].exists)
+        app.staticTexts["Database engine"].tap()
+        app.swipeUp()
+        tls.buttons["Preferred"].tap()
+        XCTAssertTrue(tls.buttons["Preferred"].isSelected)
         retainScreenshot(named: "iphone-connection-form")
+    }
+
+    func testReadOnlyConnectionsShowABadge() {
+        let app = launchDemo()
+        XCTAssertTrue(app.staticTexts["Production"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["Read-only"].exists, "writable connections have no badge")
+        app.buttons["add-connection"].tap()
+        XCTAssertTrue(app.staticTexts["New connection"].waitForExistence(timeout: 5))
+        let name = app.textFields["name"]; name.tap(); name.typeText("Reporting replica")
+        let username = app.textFields["username"]; username.tap(); username.typeText("reader")
+        app.staticTexts["Database engine"].tap()
+        app.swipeUp()
+        app.switches["read-only"].tap()
+        XCTAssertEqual(app.switches["read-only"].value as? String, "1")
+        app.buttons["save-connection"].tap()
+        XCTAssertTrue(app.staticTexts["Reporting replica"].waitForExistence(timeout: 10))
+        let replica = app.buttons.matching(NSPredicate(format: "label == %@", "Reporting replica")).firstMatch
+        XCTAssertEqual(replica.value as? String, "Read-only")
+        XCTAssertNotEqual(app.buttons.matching(NSPredicate(format: "label == %@", "Production")).firstMatch.value as? String, "Read-only")
+        retainScreenshot(named: "iphone-connections-read-only")
     }
 
     func testImportConnectionURLFillsTheForm() {
@@ -31,7 +60,7 @@ final class DBMUITests: XCTestCase {
         XCTAssertEqual(app.textFields["database"].value as? String, "shop")
         XCTAssertEqual(app.textFields["name"].value as? String, "shop @ db.example.com")
         XCTAssertTrue(app.segmentedControls["engine"].buttons["MySQL"].isSelected)
-        XCTAssertTrue(app.staticTexts["connection-url-status"].label.contains("Mobile always requires verified TLS"))
+        XCTAssertTrue(app.segmentedControls["tls-mode"].buttons["Disabled"].isSelected, "the URL's TLS mode is kept")
         retainScreenshot(named: "iphone-connection-url-import")
     }
 
@@ -49,13 +78,9 @@ final class DBMUITests: XCTestCase {
         publicSchema.tap()
         app.scrollViews["source-list-scroll"].swipeUp()
         app.buttons["schema-item-users"].tap()
-        XCTAssertTrue(app.staticTexts["Rows 1–25"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Rows 1–40 of 40"].waitForExistence(timeout: 10))
         XCTAssertFalse(app.textViews["query-editor"].exists)
-        XCTAssertTrue(app.buttons["Next"].isHittable)
-        app.buttons["Next"].tap()
-        XCTAssertTrue(app.staticTexts["Rows 26–40"].waitForExistence(timeout: 10))
-        app.buttons["Previous"].tap()
-        XCTAssertTrue(app.staticTexts["Rows 1–25"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Next"].exists, "one 200-row page needs no paging")
         retainScreenshot(named: "iphone-landscape-sidebar")
         XCUIDevice.shared.orientation = .portrait
     }
@@ -94,7 +119,15 @@ final class DBMUITests: XCTestCase {
         retainScreenshot(named: "iphone-schema-refreshed")
         users.tap()
         XCTAssertFalse(app.textViews["query-editor"].exists)
-        XCTAssertTrue(app.staticTexts["Rows 1–25"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Rows 1–40 of 40"].waitForExistence(timeout: 10))
+        // The desktop page size is 200; a smaller one pages through the rest.
+        app.buttons["table-filters"].tap()
+        let perPage = app.textFields["rows-per-page"]
+        XCTAssertTrue(perPage.waitForExistence(timeout: 5))
+        XCTAssertEqual(perPage.value as? String, "200")
+        perPage.tap(); perPage.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 3) + "25")
+        app.buttons["apply-filters"].tap()
+        XCTAssertTrue(app.staticTexts["Rows 1–25 of 40"].waitForExistence(timeout: 10))
         let firstTableRow = app.otherElements["result-row-1"]
         XCTAssertTrue(firstTableRow.label.contains("email:"), firstTableRow.label)
         XCTAssertFalse(app.buttons["Previous"].isEnabled)
@@ -110,7 +143,7 @@ final class DBMUITests: XCTestCase {
         retainScreenshot(named: "iphone-table-scrolled")
 
         app.buttons["Next"].tap()
-        XCTAssertTrue(app.staticTexts["Rows 26–40"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Rows 26–40 of 40"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Previous"].isEnabled)
         XCTAssertFalse(app.buttons["Next"].isEnabled)
         retainScreenshot(named: "iphone-table-page-2")
@@ -122,7 +155,7 @@ final class DBMUITests: XCTestCase {
         XCTAssertFalse(app.otherElements["result-row-1"].label.contains("email:"))
         app.buttons["users"].tap()
         XCTAssertFalse(app.textViews["query-editor"].exists)
-        XCTAssertTrue(app.staticTexts["Rows 26–40"].exists)
+        XCTAssertTrue(app.staticTexts["Rows 26–40 of 40"].exists)
     }
 
     func testQueryRefreshKeepsTheLastExecutedStatementAndEditorDraft() {

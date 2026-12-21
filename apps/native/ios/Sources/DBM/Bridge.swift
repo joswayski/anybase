@@ -8,11 +8,6 @@ enum BridgeError: LocalizedError {
 /// Owns the Rust session. Creation, calls and disposal are confined to one queue.
 /// The MainActor model discards completions from prior foreground sessions.
 final class Bridge: @unchecked Sendable {
-    private static let allowedCommands: Set<String> = [
-        "listProfiles", "saveProfile", "deleteProfile", "testProfile", "connect", "disconnect",
-        "connectDatabase", "listDatabases", "loadSchemaTree", "loadTablePage", "query", "listQueryHistory",
-        "parseConnectionUrl",
-    ]
     private let queue = DispatchQueue(label: "app.dbm.bridge", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private var session: OpaquePointer?
     let demo: Bool
@@ -55,9 +50,6 @@ final class Bridge: @unchecked Sendable {
 
     func call(_ request: [String: Any], completion: @escaping @MainActor (Result<Any, Error>) -> Void) {
         queue.async { [self] in
-            guard let command = request["command"] as? String, Self.allowedCommands.contains(command) else {
-                return finish(.failure(BridgeError.message("This operation is unavailable in the read-only mobile app.")), completion)
-            }
             guard let session else { return finish(.failure(BridgeError.message("Session is closed.")), completion) }
             do {
                 let data = try JSONSerialization.data(withJSONObject: request)
@@ -73,19 +65,20 @@ final class Bridge: @unchecked Sendable {
     /// open database session and do not block on the serialized session queue.
     func helper(_ request: [String: Any], completion: @escaping @MainActor (Result<Any, Error>) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
-            autoreleasepool {
-                guard let command = request["command"] as? String, Self.allowedCommands.contains(command) else {
-                    return finish(.failure(BridgeError.message("This operation is unavailable in the read-only mobile app.")), completion)
-                }
-                do {
-                    let data = try JSONSerialization.data(withJSONObject: request)
-                    let pointer = data.withUnsafeBytes { bytes in
-                        dbm_bridge_helper_call(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
-                    }
-                    finish(.success(try Self.decode(pointer)), completion)
-                } catch { finish(.failure(error), completion) }
-            }
+            autoreleasepool { finish(Self.helper(request), completion) }
         }
+    }
+
+    /// Editor and grid helpers (`executionTarget`, `parseCell`, `csv`, ...)
+    /// that touch no database; cheap enough to call on the main thread, as macOS does.
+    static func helper(_ request: [String: Any]) -> Result<Any, Error> {
+        do {
+            let data = try JSONSerialization.data(withJSONObject: request)
+            let pointer = data.withUnsafeBytes { bytes in
+                dbm_bridge_helper_call(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+            }
+            return .success(try decode(pointer))
+        } catch { return .failure(error) }
     }
 
     private static func decode(_ pointer: UnsafeMutablePointer<CChar>?) throws -> Any {

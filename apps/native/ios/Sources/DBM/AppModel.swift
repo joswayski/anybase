@@ -15,18 +15,22 @@ final class AppModel: ObservableObject {
     var sql = ""
     @Published private(set) var lastExecuted: String?
     @Published var queryGrid = GridData()
-    @Published var tableGrid = GridData()
+    /// The open table or Redis key view; its changes are announced with `tableChanged()`.
+    @Published var table: TableState?
     @Published var showingTable = false
-    @Published var selectedTable: (schema: String, table: String)?
+    @Published var history: [[String: Any]] = []
     @Published var loading = false
     @Published var error: String?
-    @Published var notice: String?
     @Published var privacyEpoch = 0
     private var started = false
     private var disposeTaskID: UIBackgroundTaskIdentifier = .invalid
     let bridge = Bridge()
     var isDemo: Bool { bridge.demo }
-    var grid: GridData { showingTable ? tableGrid : queryGrid }
+    var readOnly: Bool { active?.readOnly ?? true }
+    /// Rows can be edited and deleted: a writable connection and a table with a primary key.
+    var tableEditable: Bool { !readOnly && !(table?.page?.primaryKey.isEmpty ?? true) }
+    /// Redis keys are added with commands, not rows.
+    var canAddRows: Bool { tableEditable && active?.engine != .redis }
 
     func start() {
         guard !started else { return }; started = true; loading = true
@@ -92,7 +96,7 @@ final class AppModel: ObservableObject {
                 self.database = connected.database
                 self.route = .workspace
                 self.sql = connected.engine == .redis ? "PING" : "SELECT 1"
-                self.lastExecuted = nil; self.queryGrid = GridData(); self.tableGrid = GridData(); self.showingTable = false; self.selectedTable = nil; self.schema = []
+                self.lastExecuted = nil; self.queryGrid = GridData(); self.table = nil; self.showingTable = false; self.history = []; self.schema = []
                 self.loadSchema()
                 completion?(true)
             } failure: { _ in
@@ -103,8 +107,8 @@ final class AppModel: ObservableObject {
             send(["command": "disconnect", "profile_id": previousID]) { [weak self] _ in
                 if self?.active?.id == previousID {
                     self?.active = nil; self?.databases = []; self?.database = ""
-                    self?.schema = []; self?.queryGrid = GridData(); self?.tableGrid = GridData()
-                    self?.showingTable = false; self?.selectedTable = nil; self?.lastExecuted = nil
+                    self?.schema = []; self?.queryGrid = GridData(); self?.table = nil; self?.history = []
+                    self?.showingTable = false; self?.lastExecuted = nil
                     self?.route = .connections
                 }
                 doConnect()
@@ -115,29 +119,108 @@ final class AppModel: ObservableObject {
             doConnect()
         }
     }
-    func switchDatabase(_ name: String) { guard let active else { return }; send(["command": "connectDatabase", "profile_id": active.id, "database": name]) { [weak self] _ in self?.database = name; self?.lastExecuted = nil; self?.queryGrid = GridData(); self?.tableGrid = GridData(); self?.showingTable = false; self?.selectedTable = nil; self?.schema = []; self?.loadSchema() } }
+    func switchDatabase(_ name: String) {
+        guard let active else { return }
+        if table?.dirty == true { error = "Save or discard pending row changes before switching databases."; return }
+        send(["command": "connectDatabase", "profile_id": active.id, "database": name]) { [weak self] _ in
+            guard let self else { return }
+            database = name; lastExecuted = nil; queryGrid = GridData(); table = nil; showingTable = false; history = []; schema = []
+            loadSchema()
+        }
+    }
     func loadSchema() { guard let active else { return }; send(["command": "loadSchemaTree", "profile_id": active.id]) { [weak self] value in self?.schema = (value as? [[String: Any]] ?? []).map(SchemaItem.init) } }
-    func run() { run(sql) }
-    private func run(_ statement: String) {
+
+    /// Runs one statement (the editor's execution target) with the desktop result limit.
+    func run(_ statement: String) {
         guard let active, !statement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        send(["command": "query", "request": ["profileId": active.id, "sql": statement, "maxRows": 1000]]) { [weak self] value in
+        send(["command": "query", "request": ["profileId": active.id, "sql": statement, "maxRows": maxQueryRows]]) { [weak self] value in
             self?.lastExecuted = statement; self?.queryGrid = GridData(query: value as? [String: Any] ?? [:])
         }
     }
-    func browse(schema: String, table: String, offset: Int = 0) {
+    /// The connection's recent statements on this database, newest first.
+    func loadHistory(_ completion: @escaping () -> Void) {
         guard let active else { return }
-        let request: [String: Any] = ["profileId": active.id, "schema": schema, "table": table, "offset": max(0, offset), "limit": GridData.pageSize, "filters": [], "orderBy": NSNull(), "includeTotal": false]
-        send(["command": "loadTablePage", "request": request]) { [weak self] value in guard let self else { return }; tableGrid = GridData(page: value as? [String: Any] ?? [:]); selectedTable = (schema, table); showingTable = true }
+        send(["command": "listQueryHistory", "profile_id": active.id, "database": database, "limit": 100]) { [weak self] value in
+            self?.history = value as? [[String: Any]] ?? []
+            completion()
+        }
     }
+
+    /// Opens a table or key view; it replaces the open one once its first page loads.
+    func browse(schema: String, table name: String) {
+        if let table, table.schema == schema, table.table == name { showingTable = true; return }
+        if table?.dirty == true { error = "Save or discard pending row changes before opening another table."; return }
+        loadTable(TableState(schema: schema, table: name))
+    }
+    /// Loads `state`'s page with its paging, filters and sort.
+    func loadTable(_ state: TableState? = nil) {
+        guard let active, let state = state ?? table else { return }
+        guard !state.dirty else { state.message = (pendingRefreshError, true); tableChanged(); return }
+        if state.message?.error == false { state.message = nil }
+        let request = state.request(profileID: active.id)
+        state.requested = request
+        send(["command": "loadTablePage", "request": request]) { [weak self] value in
+            guard let self else { return }
+            state.loaded(TablePage(value as? [String: Any] ?? [:]))
+            if table !== state { table = state }
+            showingTable = true
+            tableChanged()
+        } failure: { [weak self] _ in
+            state.restoreLoaded(); self?.tableChanged()
+        }
+    }
+    func tableChanged() { objectWillChange.send() }
     func showQuery() { showingTable = false }
-    func showTable() { guard selectedTable != nil else { return }; showingTable = true }
-    func previous() { if let target = selectedTable { browse(schema: target.schema, table: target.table, offset: grid.offset - grid.limit) } }
-    func next() { if let target = selectedTable { browse(schema: target.schema, table: target.table, offset: grid.offset + grid.limit) } }
-    func refresh() { if showingTable, let target = selectedTable { browse(schema: target.schema, table: target.table, offset: grid.offset) } else if let lastExecuted { run(lastExecuted) } }
+    func showTable() { guard table != nil else { return }; showingTable = true }
+    func previous() { page(-1) }
+    func next() { page(1) }
+    private func page(_ delta: Int) {
+        guard let table, !table.dirty else { return }
+        table.pageIndex = max(0, table.pageIndex + delta)
+        loadTable()
+    }
+    func refresh() { if showingTable { loadTable() } else if let lastExecuted { run(lastExecuted) } }
+
+    /// Writes the staged edits, deletes and new rows in one batch, then
+    /// reloads the page so rows another writer changed show their current values.
+    func applyChanges(_ completion: @escaping (Bool) -> Void) {
+        guard let active, let state = table, state.dirty, !readOnly else { completion(false); return }
+        let batch: [String: Any] = ["profileId": active.id, "database": database, "schema": state.schema,
+                                    "table": state.table, "mutations": state.mutations]
+        send(["command": "applyTableMutations", "batch": batch]) { [weak self] value in
+            guard let self else { return }
+            let reply = value as? [String: Any] ?? [:]
+            let conflicts = (reply["conflicts"] as? [Any])?.count ?? 0
+            let applied = (reply["applied"] as? NSNumber)?.intValue ?? 0
+            state.discardAll()
+            loadTable(state)
+            let saved = "\(formatCount(applied)) \(applied == 1 ? "change" : "changes") saved."
+            state.message = conflicts == 0 ? (saved, false)
+                : ("\(applied > 0 ? saved + " " : "")\(formatCount(conflicts)) \(conflicts == 1 ? "row was" : "rows were") changed elsewhere and not saved; the table was refreshed.", true)
+            tableChanged()
+            completion(true)
+        } failure: { _ in completion(false) }
+    }
+
+    /// Writes every row matching the table's filters and sort to a CSV file in
+    /// the app's temporary directory, for the share sheet. `removeExports` deletes it.
+    func exportTable(_ completion: @escaping (URL) -> Void) {
+        guard let state = table, let page = state.page, let request = state.loaded else { return }
+        guard !state.dirty else { state.message = (pendingExportError, true); tableChanged(); return }
+        let safe = { (value: String) in String(value.map { "\\/:*?\"<>|".contains($0) ? "_" : $0 }) }
+        let url = Self.exportDirectory.appending(path: "\(safe(state.schema)).\(safe(state.table)).csv")
+        Self.removeExports()
+        try? FileManager.default.createDirectory(at: Self.exportDirectory, withIntermediateDirectories: true)
+        send(["command": "exportCsv", "request": request, "columns": page.columns.map(\.name), "path": url.path]) { _ in completion(url) }
+    }
+    static let exportDirectory = FileManager.default.temporaryDirectory.appending(path: "Exports", directoryHint: .isDirectory)
+    static func removeExports() { try? FileManager.default.removeItem(at: exportDirectory) }
+
     func background() {
         privacyEpoch += 1; started = false; loading = false
-        active = nil; sql = ""; lastExecuted = nil; queryGrid = GridData(); tableGrid = GridData(); showingTable = false; schema = []; databases = []; database = ""
-        selectedTable = nil; error = nil; notice = nil; route = .connections
+        active = nil; sql = ""; lastExecuted = nil; queryGrid = GridData(); table = nil; showingTable = false; schema = []; databases = []; database = ""
+        history = []; error = nil; route = .connections
+        Self.removeExports()
         endDisposeBackgroundTask()
         let epoch = privacyEpoch
         disposeTaskID = UIApplication.shared.beginBackgroundTask(withName: "DisposeDatabaseSession") { [weak self] in

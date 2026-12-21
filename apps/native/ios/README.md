@@ -1,8 +1,15 @@
 # Anybase for iPhone
 
-Native UIKit client for iOS 17+. It invokes `dbm-native-bridge` in-process: no HTTP server, web view, telemetry, or cloud sync. Profile metadata and history use a protected SQLite file under Application Support (excluded from iCloud backup). Passwords are passed to Rust only for the current session and are cleared when the form/session closes.
+Native UIKit client for iOS 17+. It invokes `dbm-native-bridge` in-process: no HTTP server, web view, telemetry, or cloud sync. Profile metadata and history use a protected SQLite file under Application Support (excluded from iCloud backup). Passwords are passed to Rust only for the current session and are cleared when the form/session closes or the app goes to the background.
 
-Mobile connections are deliberately **read-only**, require TLS with Apple platform CA trust, and cap query results at 1,000 rows. Mutation, export and updater commands are not exposed by this app.
+The app does what the desktop table and query views do, laid out for a phone:
+
+- **Connections** choose their TLS mode (Required for new connections, Preferred, or Disabled; a pasted URL keeps its own) and can be marked **Read-only (blocks edits and writes)**, which the core enforces. TLS verifies against Apple platform CA trust; there is no custom-CA field. SSH tunnels are not available on phones.
+- **Query tab:** Run executes the statement under the cursor or the selection, asking first when a statement may change or remove many rows. History lists the connection's recent statements on the database and puts one back in the editor. Results stop at 10,000 rows, as on desktop.
+- **Table tab** (and Redis key views): 200-row pages by default, filters, sort (tap a column header or use Filters and sort), and Refresh. On writable connections, tap a cell to edit it, add rows (PostgreSQL and MySQL), and delete rows from Select or a row's long-press menu. Staged edits, deletes and new rows are marked in the design system's modified, danger and success colors; Review shows each change's before and after, and Apply writes them in one batch. Rows another writer changed are reported as conflicts and the page reloads. Read-only connections show no edit controls.
+- **CSV:** Select rows to copy them as CSV (the clipboard stays on this phone), or export every row matching the filters and send the file with the share sheet. Export files live in the app's temporary directory and are deleted after sharing and when the app goes to the background.
+
+There is no updater; TestFlight delivers new builds.
 
 ## Build on macOS
 
@@ -16,7 +23,13 @@ DBM_IOS_BUNDLE_ID=com.example.dbm DEVELOPMENT_TEAM=TEAMID bash apps/native/ios/b
 
 Install a matching Simulator runtime through Xcode's Components settings or `xcodebuild -downloadPlatform iOS -buildVersion "$(xcrun --sdk iphonesimulator --show-sdk-version)"`, then create/select a simulator in Xcode. CI provisions an SDK-matched runtime and a dedicated test simulator; it does not depend on preinstalled device names.
 
-For the explicitly labelled, Debug-only Rust `DemoStore` launch, set the `DBM_DEMO=1` environment variable in the test plan or scheme. Release builds ignore it. The UI test does this and retains an `iphone-connection-form` screenshot in its `.xcresult`.
+For the explicitly labelled, Debug-only Rust `DemoStore` launch, set the `DBM_DEMO=1` environment variable in the test plan or scheme. Release builds ignore it. The UI tests do this and retain screenshots (connection form, staged table, review, history, share sheet) in the `.xcresult`. The demo refuses saves, so Apply there only shows its refusal.
+
+`DBMEditingUITests.testLivePostgresAppliesChangesAndReportsConflicts` applies edits, a delete and a new row against a real PostgreSQL, then checks conflict handling. It is skipped unless the test runner sees `DBM_TEST_POSTGRES_PORT`: start a local PostgreSQL that trusts `postgres` on 127.0.0.1, create the table described in the test, and run
+
+```sh
+TEST_RUNNER_DBM_TEST_POSTGRES_PORT=5432 bash apps/native/ios/build.sh test
+```
 
 `DBMBenchmarks` (launch, idle CPU/memory, and CPU while scrolling a query result on the demo) is skipped unless the test runner sees `DBM_BENCH=1`. After `build.sh simulator` has generated the project, run it on a booted simulator with an optimized Debug build (the demo is Debug-only):
 

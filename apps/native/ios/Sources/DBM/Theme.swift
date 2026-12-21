@@ -9,6 +9,11 @@ enum Graphite {
     static let muted = UIColor(hex: "a0a0a6"), faint = UIColor(hex: "808087")
     static let accent = UIColor(hex: "4c9aff"), accentStrong = UIColor(hex: "3b78c7"), danger = UIColor(hex: "ff8a80")
     static let success = UIColor(hex: "5ad394")
+    /// Staged-change colors, as on desktop: edits, deletes, new rows, and their row washes.
+    static let modified = UIColor(hex: "f0b14c"), modifiedSoft = UIColor(hex: "f0b14c").withAlphaComponent(0.12)
+    static let modifiedRowSoft = UIColor(hex: "f0b14c").withAlphaComponent(0.05)
+    static let dangerSoft = UIColor(hex: "ff6b61").withAlphaComponent(0.09), successSoft = UIColor(hex: "5ad394").withAlphaComponent(0.08)
+    static let selection = UIColor(hex: "4c9aff").withAlphaComponent(0.16)
     static let palette = ["#4c9aff", "#ff9f43", "#3dd6c6", "#b48cff", "#ff6b8a", "#7ed957", "#f0b14c", "#8e8e93"]
 
     private static let fontLock = NSLock()
@@ -74,6 +79,16 @@ func hstack(_ views: [UIView], spacing: CGFloat = 8, alignment: UIStackView.Alig
 func vstack(_ views: [UIView], spacing: CGFloat = 0, alignment: UIStackView.Alignment = .fill) -> UIStackView {
     let stack = UIStackView(arrangedSubviews: views); stack.axis = .vertical; stack.spacing = spacing; stack.alignment = alignment
     return stack
+}
+
+/// A small outlined chip for exceptional state, such as a read-only connection.
+func badge(_ text: String, color: UIColor = Graphite.muted) -> UIView {
+    let title = label(text, size: 10, color: color)
+    let chip = title.padded(.init(top: 2, left: 6, bottom: 2, right: 6))
+    chip.layer.cornerRadius = 4; chip.layer.borderWidth = 1; chip.layer.borderColor = color.withAlphaComponent(0.5).cgColor
+    chip.setContentHuggingPriority(.required, for: .horizontal); chip.setContentCompressionResistancePriority(.required, for: .horizontal)
+    chip.isAccessibilityElement = true; chip.accessibilityLabel = text
+    return chip
 }
 
 func spacer() -> UIView {
